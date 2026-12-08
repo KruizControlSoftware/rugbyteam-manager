@@ -1,0 +1,35 @@
+{
+  "name": "rugbyteam-manager",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "ready": "vp check && vp run -r test && vp run -r build",
+    "dev": "vp run website#dev",
+    "prepare": "vp config"
+  },
+  "dependencies": {
+    "aws-amplify": "catalog:"
+  },
+  "devDependencies": {
+    "@aws-amplify/backend": "catalog:",
+    "@aws-amplify/backend-cli": "catalog:",
+    "@cloudflare/oxlint-config": "^0.2.0",
+    "aws-cdk-lib": "2.268.0",
+    "constructs": "catalog:",
+    "esbuild": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "^5.9.3",
+    "vite-plus": "catalog:"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.26.0",
+      "onFail": "download"
+    }
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

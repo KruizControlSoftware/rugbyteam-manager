@@ -1,0 +1,64 @@
+packages:
+  - apps/*
+  - packages/*
+  - tools/*
+  - packages/sim-engine/*
+
+catalogMode: prefer
+
+catalog:
+  "@aws-amplify/backend": ^1.25.1
+  "@aws-amplify/backend-cli": ^1.10.1
+  "@rugbyteam-manager/schemas": workspace:*
+  "@rugbyteam-manager/sim-engine": workspace:*
+  "@tailwindcss/vite": ^4.1.18
+  "@tanstack/react-query": 5.108.7
+  "@tanstack/react-table": 9.3.1
+  "@types/node": ^26.6.5
+  aws-amplify: ^6.22.2
+  aws-cdk-lib: ^2.278.0
+  constructs: ^10.8.1
+  esbuild: ^0.28.2
+  tailwindcss: ^4.1.18
+  tsx: ^4.23.15
+  typescript: ^7.0.2
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.0
+  vite-plus: 1.9.0
+  zod: ^4.6.7
+overrides:
+  vite@*: "catalog:"
+minimumReleaseAgeExclude:
+  - "@tanstack/query-core@5.108.7"
+  - "@tanstack/query-devtools@5.108.7"
+  - "@tanstack/react-query-devtools@5.108.7"
+  - "@tanstack/react-query@5.108.7"
+permissions:
+  "@aws-amplify/hosting":
+    build: true
+  "@cloudflare/oxlint-config":
+    skills: true
+  "@tanstack/devtools-vite":
+    skills: true
+  "@tanstack/match-sorter-utils":
+    skills: true
+  "@tanstack/react-db":
+    skills: true
+  "@tanstack/react-router":
+    skills: [migrate-from-react-router, react-router, router-query]
+  "@tanstack/react-start":
+    skills: [migrate-from-nextjs, react-start]
+  "@tanstack/react-table":
+    skills: [getting-started, migrate-v8-to-v9, table-state]
+skills:
+  dirs:
+    - .agent/skills
+    - .agents/skills
+    - .claude/skills
+    - .cursor/skills
+    - .gemini/skills
+    - .github/skills
+
+allowBuilds:
+  esbuild: true
+  "@parcel/watcher": true
+  core-js: true

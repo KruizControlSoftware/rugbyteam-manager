@@ -1,0 +1,63 @@
+{
+  "name": "@rugbyteam-manager/web",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#/*": "./src/*"
+  },
+  "scripts": {
+    "dev": "vp dev --port 3000",
+    "generate-routes": "vp build",
+    "build": "vp build",
+    "preview": "vp preview"
+  },
+  "dependencies": {
+    "@faker-js/faker": "^10.3.0",
+    "@rugbyteam-manager/schemas": "catalog:",
+    "@rugbyteam-manager/sim-engine": "catalog:",
+    "@tailwindcss/vite": "catalog:",
+    "@tanstack/match-sorter-utils": "9.2.6",
+    "@tanstack/query-db-collection": "1.5.4",
+    "@tanstack/react-db": "1.0.0-rc.1.7",
+    "@tanstack/react-devtools": "0.10.15",
+    "@tanstack/react-form": "1.33.6",
+    "@tanstack/react-query": "catalog:",
+    "@tanstack/react-query-devtools": "5.108.7",
+    "@tanstack/react-router": "1.171.0",
+    "@tanstack/react-router-devtools": "1.167.5",
+    "@tanstack/react-router-ssr-query": "1.167.3",
+    "@tanstack/react-start": "1.170.1",
+    "@tanstack/react-table": "catalog:",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "cn": "^0.5.2",
+    "lucide-react": "^0.577.0",
+    "nitro": "3.0.260610-beta",
+    "radix-ui": "^1.8.3",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tailwind-merge": "^3.0.2",
+    "tailwindcss": "catalog:",
+    "tw-animate-css": "^1.3.6",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@rolldown/plugin-babel": "^0.2.3",
+    "@tailwindcss/typography": "^0.5.16",
+    "@tanstack/devtools-vite": "0.8.7",
+    "@types/node": "^22.10.2",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^6.0.1",
+    "babel-plugin-react-compiler": "^1.0.0",
+    "typescript": "^6.0.2",
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "lightningcss"
+    ]
+  }
+}
