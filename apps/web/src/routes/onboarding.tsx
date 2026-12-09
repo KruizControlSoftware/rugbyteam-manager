@@ -1,0 +1,347 @@
+import { useState } from "react";
+import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
+import { useForm } from "@tanstack/react-form";
+import { getCurrentUser, signOut } from "aws-amplify/auth";
+import { uploadData } from "aws-amplify/storage";
+import { TeamOnboardingSchema } from "@rugbyteam-manager/schemas";
+import type { SupportedLanguage } from "@rugbyteam-manager/schemas";
+import { client } from "@/lib/amplify";
+import { DEFAULT_AVATAR_128, resizeImageTo128Jpeg } from "@/lib/avatar";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+
+const UI_LANGUAGES: ReadonlyArray<{ code: SupportedLanguage; label: string }> = [
+  { code: "en", label: "English" },
+  { code: "fr", label: "Français (French)" },
+  { code: "de", label: "Deutsch (German)" },
+  { code: "es", label: "Español (Spanish)" },
+  { code: "it", label: "Italiano (Italian)" },
+  { code: "nl", label: "Nederlands (Dutch)" },
+];
+
+const RUGBY_NATIONS = [
+  { code: "NL", name: "Netherlands" },
+  { code: "NZ", name: "New Zealand" },
+  { code: "ZA", name: "South Africa" },
+  { code: "IE", name: "Ireland" },
+  { code: "FR", name: "France" },
+  { code: "GB", name: "United Kingdom" },
+  { code: "AU", name: "Australia" },
+  { code: "AR", name: "Argentina" },
+  { code: "JP", name: "Japan" },
+  { code: "IT", name: "Italy" },
+  { code: "FJ", name: "Fiji" },
+  { code: "DE", name: "Germany" },
+  { code: "BE", name: "Belgium" },
+] as const;
+
+export const Route = createFileRoute("/onboarding")({
+  beforeLoad: async () => {
+    try {
+      await getCurrentUser();
+    } catch {
+      throw redirect({ to: "/auth" });
+    }
+
+    const { data: profiles } = await client.models.ManagerProfile.list();
+    if (profiles.length > 0) {
+      throw redirect({ to: "/" });
+    }
+  },
+  component: OnboardingPage,
+});
+
+function OnboardingPage() {
+  const navigate = useNavigate();
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [avatarBlob, setAvatarBlob] = useState<Blob | null>(null);
+  const [avatarPreviewUrl, setAvatarPreviewUrl] = useState<string>(DEFAULT_AVATAR_128);
+
+  const form = useForm({
+    defaultValues: {
+      alias: "",
+      teamName: "",
+      nationality: "NL",
+      preferredLanguage: "en" as SupportedLanguage,
+    },
+    validators: {
+      onSubmit: TeamOnboardingSchema.omit({ avatarKey: true }),
+    },
+    onSubmit: async ({ value }) => {
+      setServerError(null);
+      try {
+        // 1. Check if alias is already claimed by another MMO manager (case-insensitive)
+        // Once your MMO scales beyond a few hundred managers, you can move that uniqueness check into
+        // your createInitialSquad Lambda using DynamoDB conditional writes attribute_not_exists(alias)
+        // so the client doesn't download the full list.
+        const normalizedAlias = value.alias.trim().toLowerCase();
+        const { data: existingProfiles } = await client.models.ManagerProfile.list();
+        const isAliasTaken = existingProfiles.some(
+          (p) => String(p.alias).toLowerCase() === normalizedAlias,
+        );
+        if (isAliasTaken) {
+          throw new Error("That manager alias is already taken. Please choose another.");
+        }
+
+        // 2. Upload 128x128 JPEG avatar to S3 if provided
+        let uploadedAvatarKey: string | undefined;
+        if (avatarBlob) {
+          const uploadResult = await uploadData({
+            path: ({ identityId }) => `avatars/${identityId}/avatar-128.jpg`,
+            data: avatarBlob,
+            options: { contentType: "image/jpeg" },
+          }).result;
+          uploadedAvatarKey = uploadResult.path;
+        }
+
+        // 3. Validate & initialize club via serverless Lambda
+        const { data: initializedClub, errors } = await client.mutations.registerTeam({
+          alias: value.alias.trim(),
+          teamName: value.teamName.trim(),
+          nationality: value.nationality,
+          preferredLanguage: value.preferredLanguage,
+          avatarKey: uploadedAvatarKey,
+        });
+
+        if (errors?.length || !initializedClub) {
+          throw new Error(errors?.[0]?.message ?? "Failed to initialize rugby club.");
+        }
+
+        // 4. Persist ManagerProfile to DynamoDB
+        const { errors: createErrors } = await client.models.ManagerProfile.create({
+          alias: initializedClub.alias,
+          teamName: initializedClub.teamName,
+          nationality: initializedClub.nationality,
+          preferredLanguage: value.preferredLanguage,
+          avatarKey: uploadedAvatarKey,
+          division: initializedClub.division ?? 1,
+          budget: initializedClub.budget ?? 500_000,
+          isSquadInitialized: true,
+        });
+
+        if (createErrors?.length) {
+          throw new Error(createErrors[0]?.message ?? "Could not save club profile.");
+        }
+
+        await navigate({ to: "/" });
+      } catch (error) {
+        setServerError(error instanceof Error ? error.message : "Something went wrong.");
+      }
+    },
+  });
+
+  async function handleAvatarFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) {
+      return;
+    }
+
+    if (!file.type.startsWith("image/")) {
+      setServerError("Please select a valid image file (JPG/PNG/WebP).");
+      return;
+    }
+
+    try {
+      setServerError(null);
+      const resized = await resizeImageTo128Jpeg(file);
+      setAvatarBlob(resized);
+      setAvatarPreviewUrl(URL.createObjectURL(resized));
+    } catch (error) {
+      setServerError(error instanceof Error ? error.message : "Could not process avatar image.");
+    }
+  }
+
+  async function handleSignOut() {
+    await signOut();
+    await navigate({ to: "/auth" });
+  }
+
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-slate-950 px-4 py-8">
+      <Card className="w-full max-w-md border-slate-800 bg-slate-900 text-slate-100">
+        <CardHeader>
+          <CardTitle className="text-2xl font-bold">Found Your Rugby Club</CardTitle>
+          <CardDescription className="text-slate-400">
+            Set up your public manager identity, club details, and UI language.
+          </CardDescription>
+        </CardHeader>
+
+        <CardContent>
+          {serverError && (
+            <div className="mb-4 rounded-md border border-red-500/40 bg-red-950/50 p-3 text-sm text-red-300">
+              {serverError}
+            </div>
+          )}
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void form.handleSubmit();
+            }}
+            className="space-y-5"
+          >
+            {/* 128x128 Avatar Upload + Live Preview */}
+            <div className="flex items-center gap-4">
+              <img
+                src={avatarPreviewUrl}
+                alt="Manager avatar preview"
+                width={128}
+                height={128}
+                className="h-20 w-20 rounded-xl border border-slate-700 object-cover"
+              />
+              <div className="space-y-1.5">
+                <Label htmlFor="avatar-upload">Manager Avatar (Optional, 128×128 JPG)</Label>
+                <Input
+                  id="avatar-upload"
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={(e) => {
+                    void handleAvatarFileChange(e);
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* Public Manager Alias */}
+            <form.Field name="alias">
+              {(field) => (
+                <div className="space-y-1.5">
+                  <Label htmlFor="manager-alias">Manager Alias (Public ID)</Label>
+                  <Input
+                    id="manager-alias"
+                    maxLength={30}
+                    placeholder="e.g., ScrumMaster_NL"
+                    value={field.state.value}
+                    onBlur={field.handleBlur}
+                    onChange={(e) => field.handleChange(e.target.value)}
+                  />
+                  <p className="text-xs text-slate-400">
+                    Max 30 chars. Letters, numbers, - and _ only.
+                  </p>
+                  {field.state.meta.errors[0] && (
+                    <p className="text-xs text-red-400">
+                      {String(field.state.meta.errors[0].message ?? field.state.meta.errors[0])}
+                    </p>
+                  )}
+                </div>
+              )}
+            </form.Field>
+
+            {/* Team Name */}
+            <form.Field name="teamName">
+              {(field) => (
+                <div className="space-y-1.5">
+                  <Label htmlFor="team-name">Team Name</Label>
+                  <Input
+                    id="team-name"
+                    placeholder="e.g., Haagsche Rugby Club"
+                    value={field.state.value}
+                    onBlur={field.handleBlur}
+                    onChange={(e) => field.handleChange(e.target.value)}
+                  />
+                  {field.state.meta.errors[0] && (
+                    <p className="text-xs text-red-400">
+                      {String(field.state.meta.errors[0].message ?? field.state.meta.errors[0])}
+                    </p>
+                  )}
+                </div>
+              )}
+            </form.Field>
+
+            {/* Club Nationality */}
+            <form.Field name="nationality">
+              {(field) => (
+                <div className="space-y-1.5">
+                  <Label htmlFor="nationality">Club Nationality</Label>
+                  <Select
+                    value={field.state.value}
+                    onValueChange={(val) => field.handleChange(val)}
+                  >
+                    <SelectTrigger id="nationality" className="w-full">
+                      <SelectValue placeholder="Select a nation" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {RUGBY_NATIONS.map((nation) => (
+                        <SelectItem key={nation.code} value={nation.code}>
+                          {nation.name} ({nation.code})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  {field.state.meta.errors[0] && (
+                    <p className="text-xs text-red-400">
+                      {String(field.state.meta.errors[0].message ?? field.state.meta.errors[0])}
+                    </p>
+                  )}
+                </div>
+              )}
+            </form.Field>
+
+            {/* Preferred Interface Language */}
+            <form.Field name="preferredLanguage">
+              {(field) => (
+                <div className="space-y-1.5">
+                  <Label htmlFor="preferred-language">Interface Language</Label>
+                  <Select
+                    value={field.state.value}
+                    onValueChange={(val) => {
+                      if (
+                        val === "en" ||
+                        val === "fr" ||
+                        val === "de" ||
+                        val === "es" ||
+                        val === "it" ||
+                        val === "nl"
+                      ) {
+                        field.handleChange(val);
+                      }
+                    }}
+                  >
+                    <SelectTrigger id="preferred-language" className="w-full">
+                      <SelectValue placeholder="Select language" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {UI_LANGUAGES.map((lang) => (
+                        <SelectItem key={lang.code} value={lang.code}>
+                          {lang.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+            </form.Field>
+
+            <form.Subscribe selector={(s) => s.isSubmitting}>
+              {(isSubmitting) => (
+                <Button type="submit" className="w-full" disabled={isSubmitting}>
+                  {isSubmitting ? "Creating Club..." : "Establish Club & Enter Dashboard"}
+                </Button>
+              )}
+            </form.Subscribe>
+
+            <Button
+              type="button"
+              variant="ghost"
+              className="w-full text-xs text-slate-400"
+              onClick={() => {
+                void handleSignOut();
+              }}
+            >
+              Sign out
+            </Button>
+          </form>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

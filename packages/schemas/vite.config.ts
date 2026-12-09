@@ -8,9 +8,9 @@ export default defineConfig({
       // https://tsdown.dev/options/dependencies#deps-resolvedepsubpath
       resolveDepSubpath: true,
     },
-    dts: {
-      generator: "tsgo",
-    },
+    entry: ["src/index.ts"],
+    dts: true,
+    clean: true,
     exports: true,
   },
 });

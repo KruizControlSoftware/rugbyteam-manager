@@ -1,18 +1,40 @@
 import { a, defineData } from "@aws-amplify/backend";
 import type { ClientSchema } from "@aws-amplify/backend";
 
-/*== STEP 1 ===============================================================
-The section below creates a Todo database table with a "content" field. Try
-adding a new "isDone" field as a boolean. The authorization rule below
-specifies that any unauthenticated user can "create", "read", "update", 
-and "delete" any "Todo" records.
-=========================================================================*/
+import { createInitialSquad } from "../functions/create-initial-squad/resource";
+
 const schema = a.schema({
-  Todo: a
+  SupportedLanguage: a.enum(["en", "fr", "de", "es", "it", "nl"]),
+
+  ManagerProfile: a
     .model({
-      content: a.string(),
+      alias: a.string().required(),
+      teamName: a.string().required(),
+      nationality: a.string().required(), // ISO-3166 alpha-2 code (e.g., 'NL')
+      preferredLanguage: a.string().required(),
+      avatarKey: a.string(),
+      division: a.integer().default(1),
+      budget: a.integer().default(500_000),
+      isSquadInitialized: a.boolean().default(false),
     })
-    .authorization((allow) => [allow.guest()]),
+    .authorization((allow) => [
+      allow.owner(),
+      allow.authenticated().to(["read"]), // Other MMO managers can scout your team name/nationality
+    ]),
+
+  // Custom mutation backed by a serverless Lambda to validate & initialize the team
+  registerTeam: a
+    .mutation()
+    .arguments({
+      alias: a.string().required(),
+      teamName: a.string().required(),
+      nationality: a.string().required(),
+      preferredLanguage: a.string().required(),
+      avatarKey: a.string(),
+    })
+    .returns(a.ref("ManagerProfile"))
+    .authorization((allow) => [allow.authenticated()])
+    .handler(a.handler.function(createInitialSquad)),
 });
 
 export type Schema = ClientSchema<typeof schema>;
@@ -20,35 +42,6 @@ export type Schema = ClientSchema<typeof schema>;
 export const data = defineData({
   schema,
   authorizationModes: {
-    defaultAuthorizationMode: "identityPool",
+    defaultAuthorizationMode: "userPool",
   },
 });
-
-/*== STEP 2 ===============================================================
-Go to your frontend source code. From your client-side code, generate a
-Data client to make CRUDL requests to your table. (THIS SNIPPET WILL ONLY
-WORK IN THE FRONTEND CODE FILE.)
-
-Using JavaScript or Next.js React Server Components, Middleware, Server 
-Actions or Pages Router? Review how to generate Data clients for those use
-cases: https://docs.amplify.aws/gen2/build-a-backend/data/connect-to-API/
-=========================================================================*/
-
-/*
-"use client"
-import { generateClient } from "aws-amplify/data";
-import type { Schema } from "@/amplify/data/resource";
-
-const client = generateClient<Schema>() // use this Data client for CRUDL requests
-*/
-
-/*== STEP 3 ===============================================================
-Fetch records from the database and use them in your frontend component.
-(THIS SNIPPET WILL ONLY WORK IN THE FRONTEND CODE FILE.)
-=========================================================================*/
-
-/* For example, in a React component, you can use this snippet in your
-  function's RETURN statement */
-// const { data: todos } = await client.models.Todo.list()
-
-// return <ul>{todos.map(todo => <li key={todo.id}>{todo.content}</li>)}</ul>

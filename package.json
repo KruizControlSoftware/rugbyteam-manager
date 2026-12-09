@@ -9,6 +9,8 @@
     "prepare": "vp config"
   },
   "dependencies": {
+    "@rugbyteam-manager/schemas": "workspace:*",
+    "@rugbyteam-manager/sim-engine": "workspace:*",
     "aws-amplify": "catalog:"
   },
   "devDependencies": {

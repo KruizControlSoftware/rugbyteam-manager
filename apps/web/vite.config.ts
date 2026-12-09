@@ -19,8 +19,28 @@ const config = defineConfig({
     babel({ presets: [reactCompilerPreset()] }),
   ]),
   lint: {
+    overrides: [
+      {
+        files: ["src/routes/**/*.{ts,tsx}"],
+        rules: {
+          "typescript/only-throw-error": "off",
+          "@typescript-eslint/only-throw-error": "off",
+        },
+      },
+    ],
     rules: {
       "import/no-namespace": "off",
+      "typescript/only-throw-error": "off",
+    },
+  },
+  build: {
+    rolldownOptions: {
+      onwarn(warning, defaultHandler) {
+        if (warning.code === "MODULE_LEVEL_DIRECTIVE") {
+          return;
+        }
+        defaultHandler(warning);
+      },
     },
   },
 });

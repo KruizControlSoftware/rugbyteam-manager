@@ -22,6 +22,25 @@ export default defineConfig({
       "typescript/no-non-null-assertion": "off",
       "vite-plus/prefer-vite-plus-imports": "error",
       "import/no-namespace": "off",
+      "typescript/only-throw-error": "off",
+    },
+    overrides: [
+      {
+        files: ["**/routes/**/*.{ts,tsx}"],
+        rules: {
+          "typescript/only-throw-error": "off",
+        },
+      },
+    ],
+  },
+  build: {
+    rolldownOptions: {
+      onwarn(warning, defaultHandler) {
+        if (warning.code === "MODULE_LEVEL_DIRECTIVE") {
+          return;
+        }
+        defaultHandler(warning);
+      },
     },
   },
   run: {
