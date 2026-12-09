@@ -4,6 +4,7 @@ import { data } from "./data/resource";
 
 import { storage } from "./storage/resource";
 import { createInitialSquad } from "./functions/create-initial-squad/resource";
+import { createPlayer } from "./functions/create-player/resource";
 
 /**
  * @see https://docs.amplify.aws/react/build-a-backend/ to add storage, functions, and more
@@ -13,4 +14,5 @@ defineBackend({
   data,
   storage,
   createInitialSquad,
+  createPlayer,
 });

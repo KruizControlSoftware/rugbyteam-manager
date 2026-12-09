@@ -1,11 +1,8 @@
 import { useState } from "react";
-import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, redirect, useNavigate, useRouter } from "@tanstack/react-router";
 import { signOut } from "aws-amplify/auth";
 import { getUrl } from "aws-amplify/storage";
-import { SupportedLanguageSchema } from "@rugbyteam-manager/schemas";
-import type { SupportedLanguage } from "@rugbyteam-manager/schemas";
 import { client } from "@/lib/amplify";
-import { DEFAULT_AVATAR_128 } from "@/lib/avatar";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -15,6 +12,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+
+import { DEFAULT_AVATAR_128 } from "@/lib/avatar";
+import { SupportedLanguageSchema, VirtualPlayerSchema } from "@rugbyteam-manager/schemas";
+import type { SupportedLanguage, VirtualPlayer } from "@rugbyteam-manager/schemas";
+import { CreatePlayerForm } from "@/components/CreatePlayerForm";
+import { SquadRosterTable } from "@/components/SquadRosterTable";
 
 const LANGUAGE_OPTIONS: ReadonlyArray<{ code: SupportedLanguage; label: string }> = [
   { code: "en", label: "English" },
@@ -30,12 +33,12 @@ export const Route = createFileRoute("/_authenticated/")({
     const { data: profiles } = await client.models.ManagerProfile.list();
     const rawProfile = profiles[0];
 
-    const parsedLang = SupportedLanguageSchema.safeParse(rawProfile.preferredLanguage);
-    const language: SupportedLanguage = parsedLang.success ? parsedLang.data : "en";
-
     if (!rawProfile) {
       throw redirect({ to: "/onboarding" });
     }
+
+    const parsedLang = SupportedLanguageSchema.safeParse(rawProfile.preferredLanguage);
+    const language: SupportedLanguage = parsedLang.success ? parsedLang.data : "en";
 
     let avatarUrl = DEFAULT_AVATAR_128;
     if (typeof rawProfile.avatarKey === "string" && rawProfile.avatarKey.length > 0) {
@@ -46,6 +49,34 @@ export const Route = createFileRoute("/_authenticated/")({
         avatarUrl = DEFAULT_AVATAR_128;
       }
     }
+
+    const { data: rawPlayers } = await client.models.Player.list();
+    const players: Array<VirtualPlayer> = rawPlayers
+      .filter((p) => String(p.managerProfileId) === String(rawProfile.id))
+      .map((p) =>
+        VirtualPlayerSchema.parse({
+          id: String(p.id),
+          name: String(p.name),
+          age: Number(p.age ?? 15),
+          constitution: Number(p.constitution ?? 60),
+          height: Number(p.height ?? 0),
+          strength: Number(p.strength ?? 40),
+          speed: Number(p.speed ?? 40),
+          agility: Number(p.agility ?? 40),
+          stamina: Number(p.stamina ?? 50),
+          handling: Number(p.handling ?? 30),
+          tackling: Number(p.tackling ?? 30),
+          rucking: Number(p.rucking ?? 30),
+          kicking: Number(p.kicking ?? 20),
+          vision: Number(p.vision ?? 20),
+          composure: Number(p.composure ?? 20),
+          discipline: Number(p.discipline ?? 20),
+          aggression: Number(p.aggression ?? 75),
+          energy: Number(p.energy ?? 100),
+          morale: Number(p.morale ?? 0),
+          availableTrainingPoints: Number(p.availableTrainingPoints ?? 5000),
+        }),
+      );
 
     return {
       profile: {
@@ -58,14 +89,17 @@ export const Route = createFileRoute("/_authenticated/")({
         budget: Number(rawProfile.budget ?? 500_000),
         avatarUrl,
       },
+      players,
     };
   },
   component: ManagerDashboard,
 });
 
 function ManagerDashboard() {
-  const { profile } = Route.useLoaderData();
+  const { profile, players } = Route.useLoaderData();
   const navigate = useNavigate();
+  const router = useRouter();
+
   const [language, setLanguage] = useState<SupportedLanguage>(profile.preferredLanguage);
   const [isSavingLang, setIsSavingLang] = useState(false);
 
@@ -204,6 +238,14 @@ function ManagerDashboard() {
             Ready to connect to `@rugbyteam-manager/sim-engine`.
           </CardContent>
         </Card>
+        <SquadRosterTable players={players} />
+
+        <CreatePlayerForm
+          managerProfileId={profile.id}
+          onPlayerCreated={() => {
+            void router.invalidate();
+          }}
+        />
       </main>
     </div>
   );
