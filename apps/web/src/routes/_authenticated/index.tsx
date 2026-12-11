@@ -14,10 +14,20 @@ import {
 } from "@/components/ui/select";
 
 import { DEFAULT_AVATAR_128 } from "@/lib/avatar";
-import { SupportedLanguageSchema, VirtualPlayerSchema } from "@rugbyteam-manager/schemas";
-import type { SupportedLanguage, VirtualPlayer } from "@rugbyteam-manager/schemas";
-import { CreatePlayerForm } from "@/components/CreatePlayerForm";
+import {
+  PositionGroupSchema,
+  SupportedLanguageSchema,
+  TeamChemistryInputSchema,
+  VirtualPlayerSchema,
+} from "@rugbyteam-manager/schemas";
+import type {
+  SupportedLanguage,
+  TeamChemistryInput,
+  VirtualPlayer,
+} from "@rugbyteam-manager/schemas";
+import { TeamChemistryCard } from "@/components/TeamChemistryCard";
 import { SquadRosterTable } from "@/components/SquadRosterTable";
+import { MatchdayLineupPitch } from "@/components/MatchdayLineupPitch";
 
 const LANGUAGE_OPTIONS: ReadonlyArray<{ code: SupportedLanguage; label: string }> = [
   { code: "en", label: "English" },
@@ -36,6 +46,11 @@ export const Route = createFileRoute("/_authenticated/")({
     if (!rawProfile) {
       throw redirect({ to: "/onboarding" });
     }
+    if (!rawProfile.isSquadInitialized) {
+      throw redirect({
+        to: rawProfile.isPlayersLocked ? "/onboarding-chemistry" : "/onboarding-squad",
+      });
+    }
 
     const parsedLang = SupportedLanguageSchema.safeParse(rawProfile.preferredLanguage);
     const language: SupportedLanguage = parsedLang.success ? parsedLang.data : "en";
@@ -53,11 +68,15 @@ export const Route = createFileRoute("/_authenticated/")({
     const { data: rawPlayers } = await client.models.Player.list();
     const players: Array<VirtualPlayer> = rawPlayers
       .filter((p) => String(p.managerProfileId) === String(rawProfile.id))
-      .map((p) =>
-        VirtualPlayerSchema.parse({
+      .map((p) => {
+        const parsedGroup = PositionGroupSchema.safeParse(p.positionGroup);
+        return VirtualPlayerSchema.parse({
           id: String(p.id),
           name: String(p.name),
           age: Number(p.age ?? 15),
+          status: p.status === "youth" ? "youth" : "active",
+          positionGroup: parsedGroup.success ? parsedGroup.data : "Front Row",
+          lineupSlot: typeof p.lineupSlot === "number" ? p.lineupSlot : null,
           constitution: Number(p.constitution ?? 60),
           height: Number(p.height ?? 0),
           strength: Number(p.strength ?? 40),
@@ -75,8 +94,17 @@ export const Route = createFileRoute("/_authenticated/")({
           energy: Number(p.energy ?? 100),
           morale: Number(p.morale ?? 0),
           availableTrainingPoints: Number(p.availableTrainingPoints ?? 5000),
-        }),
-      );
+        });
+      });
+
+    const teamSkills: TeamChemistryInput = TeamChemistryInputSchema.parse({
+      scrumCohesion: Number(rawProfile.scrumCohesion ?? 0),
+      lineoutSynchronisation: Number(rawProfile.lineoutSynchronisation ?? 0),
+      halfbackLink: Number(rawProfile.halfbackLink ?? 0),
+      defensiveLineChemistry: Number(rawProfile.defensiveLineChemistry ?? 0),
+      setPieceRoutines: Number(rawProfile.setPieceRoutines ?? 0),
+      phasePlayStructure: Number(rawProfile.phasePlayStructure ?? 0),
+    });
 
     return {
       profile: {
@@ -89,6 +117,7 @@ export const Route = createFileRoute("/_authenticated/")({
         budget: Number(rawProfile.budget ?? 500_000),
         avatarUrl,
       },
+      teamSkills,
       players,
     };
   },
@@ -96,7 +125,7 @@ export const Route = createFileRoute("/_authenticated/")({
 });
 
 function ManagerDashboard() {
-  const { profile, players } = Route.useLoaderData();
+  const { profile, teamSkills, players } = Route.useLoaderData();
   const navigate = useNavigate();
   const router = useRouter();
 
@@ -238,11 +267,11 @@ function ManagerDashboard() {
             Ready to connect to `@rugbyteam-manager/sim-engine`.
           </CardContent>
         </Card>
+        <TeamChemistryCard skills={teamSkills} />
         <SquadRosterTable players={players} />
-
-        <CreatePlayerForm
-          managerProfileId={profile.id}
-          onPlayerCreated={() => {
+        <MatchdayLineupPitch
+          players={players}
+          onSaved={() => {
             void router.invalidate();
           }}
         />

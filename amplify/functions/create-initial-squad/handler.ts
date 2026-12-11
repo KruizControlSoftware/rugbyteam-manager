@@ -22,7 +22,7 @@ export const handler: Schema["registerTeam"]["functionHandler"] = async (event) 
     avatarKey: validated.avatarKey ?? null,
     division: 1,
     budget: 500_000,
-    isSquadInitialized: true,
+    isSquadInitialized: false,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };

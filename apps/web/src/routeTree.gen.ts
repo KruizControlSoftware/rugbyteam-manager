@@ -14,6 +14,8 @@ import { Route as AboutRouteImport } from "./routes/about";
 import { Route as AuthRouteImport } from "./routes/auth";
 import { Route as OnboardingRouteImport } from "./routes/onboarding";
 import { Route as AuthenticatedIndexRouteImport } from "./routes/_authenticated/index";
+import { Route as AuthenticatedOnboardingChemistryRouteImport } from "./routes/_authenticated/onboarding-chemistry";
+import { Route as AuthenticatedOnboardingSquadRouteImport } from "./routes/_authenticated/onboarding-squad";
 
 const AuthenticatedRoute = AuthenticatedRouteImport.update({
   id: "/_authenticated",
@@ -39,17 +41,31 @@ const AuthenticatedIndexRoute = AuthenticatedIndexRouteImport.update({
   path: "/",
   getParentRoute: () => AuthenticatedRoute,
 } as any);
+const AuthenticatedOnboardingChemistryRoute = AuthenticatedOnboardingChemistryRouteImport.update({
+  id: "/onboarding-chemistry",
+  path: "/onboarding-chemistry",
+  getParentRoute: () => AuthenticatedRoute,
+} as any);
+const AuthenticatedOnboardingSquadRoute = AuthenticatedOnboardingSquadRouteImport.update({
+  id: "/onboarding-squad",
+  path: "/onboarding-squad",
+  getParentRoute: () => AuthenticatedRoute,
+} as any);
 
 export interface FileRoutesByFullPath {
   "/": typeof AuthenticatedIndexRoute;
   "/about": typeof AboutRoute;
   "/auth": typeof AuthRoute;
   "/onboarding": typeof OnboardingRoute;
+  "/onboarding-chemistry": typeof AuthenticatedOnboardingChemistryRoute;
+  "/onboarding-squad": typeof AuthenticatedOnboardingSquadRoute;
 }
 export interface FileRoutesByTo {
   "/about": typeof AboutRoute;
   "/auth": typeof AuthRoute;
   "/onboarding": typeof OnboardingRoute;
+  "/onboarding-chemistry": typeof AuthenticatedOnboardingChemistryRoute;
+  "/onboarding-squad": typeof AuthenticatedOnboardingSquadRoute;
   "/": typeof AuthenticatedIndexRoute;
 }
 export interface FileRoutesById {
@@ -58,14 +74,30 @@ export interface FileRoutesById {
   "/about": typeof AboutRoute;
   "/auth": typeof AuthRoute;
   "/onboarding": typeof OnboardingRoute;
+  "/_authenticated/onboarding-chemistry": typeof AuthenticatedOnboardingChemistryRoute;
+  "/_authenticated/onboarding-squad": typeof AuthenticatedOnboardingSquadRoute;
   "/_authenticated/": typeof AuthenticatedIndexRoute;
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath;
-  fullPaths: "/" | "/about" | "/auth" | "/onboarding";
+  fullPaths:
+    | "/"
+    | "/about"
+    | "/auth"
+    | "/onboarding"
+    | "/onboarding-chemistry"
+    | "/onboarding-squad";
   fileRoutesByTo: FileRoutesByTo;
-  to: "/about" | "/auth" | "/onboarding" | "/";
-  id: "__root__" | "/_authenticated" | "/about" | "/auth" | "/onboarding" | "/_authenticated/";
+  to: "/about" | "/auth" | "/onboarding" | "/onboarding-chemistry" | "/onboarding-squad" | "/";
+  id:
+    | "__root__"
+    | "/_authenticated"
+    | "/about"
+    | "/auth"
+    | "/onboarding"
+    | "/_authenticated/onboarding-chemistry"
+    | "/_authenticated/onboarding-squad"
+    | "/_authenticated/";
   fileRoutesById: FileRoutesById;
 }
 export interface RootRouteChildren {
@@ -112,14 +144,32 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof AuthenticatedIndexRouteImport;
       parentRoute: typeof AuthenticatedRoute;
     };
+    "/_authenticated/onboarding-chemistry": {
+      id: "/_authenticated/onboarding-chemistry";
+      path: "/onboarding-chemistry";
+      fullPath: "/onboarding-chemistry";
+      preLoaderRoute: typeof AuthenticatedOnboardingChemistryRouteImport;
+      parentRoute: typeof AuthenticatedRoute;
+    };
+    "/_authenticated/onboarding-squad": {
+      id: "/_authenticated/onboarding-squad";
+      path: "/onboarding-squad";
+      fullPath: "/onboarding-squad";
+      preLoaderRoute: typeof AuthenticatedOnboardingSquadRouteImport;
+      parentRoute: typeof AuthenticatedRoute;
+    };
   }
 }
 
 interface AuthenticatedRouteChildren {
+  AuthenticatedOnboardingChemistryRoute: typeof AuthenticatedOnboardingChemistryRoute;
+  AuthenticatedOnboardingSquadRoute: typeof AuthenticatedOnboardingSquadRoute;
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute;
 }
 
 const AuthenticatedRouteChildren: AuthenticatedRouteChildren = {
+  AuthenticatedOnboardingChemistryRoute: AuthenticatedOnboardingChemistryRoute,
+  AuthenticatedOnboardingSquadRoute: AuthenticatedOnboardingSquadRoute,
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,
 };
 

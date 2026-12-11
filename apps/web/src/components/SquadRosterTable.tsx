@@ -9,11 +9,23 @@ import {
   tableFeatures,
   useTable,
 } from "@tanstack/react-table";
-import { HEIGHT_LABELS } from "@rugbyteam-manager/schemas";
-import type { VirtualPlayer } from "@rugbyteam-manager/schemas";
+import {
+  HEIGHT_LABELS,
+  MAX_ACTIVE_PLAYERS,
+  MAX_YOUTH_PLAYERS,
+  PositionGroupSchema,
+} from "@rugbyteam-manager/schemas";
+import type { PlayerStatus, PositionGroup, VirtualPlayer } from "@rugbyteam-manager/schemas";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   Table,
   TableBody,
@@ -38,6 +50,9 @@ const features = tableFeatures({
 
 const columnHelper = createColumnHelper<typeof features, VirtualPlayer>();
 
+type StatusFilter = "ALL" | PlayerStatus;
+type PositionFilter = "ALL" | PositionGroup;
+
 type CategoryFilter =
   | "ALL"
   | "Core Physical"
@@ -47,21 +62,52 @@ type CategoryFilter =
 
 export function SquadRosterTable({ players }: SquadRosterTableProps) {
   const [nameFilter, setNameFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+  const [positionFilter, setPositionFilter] = useState<PositionFilter>("ALL");
   const [categoryView, setCategoryView] = useState<CategoryFilter>("ALL");
+
+  const activeCount = useMemo(() => players.filter((p) => p.status === "active").length, [players]);
+
+  const youthCount = useMemo(() => players.filter((p) => p.status === "youth").length, [players]);
 
   const filteredData = useMemo(() => {
     const query = nameFilter.trim().toLowerCase();
-    if (!query) {
-      return [...players];
-    }
-    return players.filter((p) => p.name.toLowerCase().includes(query));
-  }, [players, nameFilter]);
+    return players.filter((p) => {
+      const matchesStatus = statusFilter === "ALL" || p.status === statusFilter;
+      const matchesPosition = positionFilter === "ALL" || p.positionGroup === positionFilter;
+      const matchesName = !query || p.name.toLowerCase().includes(query);
+      return matchesStatus && matchesPosition && matchesName;
+    });
+  }, [players, nameFilter, statusFilter, positionFilter]);
 
   const columns = useMemo(() => {
     const baseCols = columnHelper.columns([
       columnHelper.accessor("name", {
         header: "Player",
         cell: (info) => <span className="font-semibold text-slate-100">{info.getValue()}</span>,
+      }),
+      columnHelper.accessor("status", {
+        header: "Status",
+        cell: (info) => {
+          const status = info.getValue();
+          return status === "active" ? (
+            <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-950/60 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+              Active
+            </span>
+          ) : (
+            <span className="inline-flex items-center rounded-full border border-amber-500/30 bg-amber-950/60 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+              Youth Academy
+            </span>
+          );
+        },
+      }),
+      columnHelper.accessor("positionGroup", {
+        header: "Position Group",
+        cell: (info) => (
+          <span className="inline-flex items-center rounded bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300">
+            {info.getValue()}
+          </span>
+        ),
       }),
       columnHelper.accessor("age", {
         header: "Age",
@@ -140,21 +186,88 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
 
   return (
     <Card className="border-slate-800 bg-slate-900 text-slate-100">
-      <CardHeader className="flex flex-col gap-4 border-b border-slate-800 pb-4 md:flex-row md:items-center md:justify-between">
-        <div>
-          <CardTitle className="text-xl font-bold">Club Squad Roster ({players.length})</CardTitle>
-          <CardDescription className="text-slate-400">
-            Click any column header to sort, or filter by player name and attribute group.
-          </CardDescription>
+      <CardHeader className="space-y-4 border-b border-slate-800 pb-4">
+        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+          <div>
+            <CardTitle className="text-xl font-bold">
+              Club Squad Roster ({players.length})
+            </CardTitle>
+            <CardDescription className="text-slate-400">
+              Active Squad: {activeCount}/{MAX_ACTIVE_PLAYERS} • Youth Academy: {youthCount}/
+              {MAX_YOUTH_PLAYERS}
+            </CardDescription>
+          </div>
+
+          {/* Status Filter Toggle: All / Active / Youth Academy */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant={statusFilter === "ALL" ? "default" : "outline"}
+              className="h-8 px-3 text-xs"
+              onClick={() => setStatusFilter("ALL")}
+            >
+              All ({players.length})
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={statusFilter === "active" ? "default" : "outline"}
+              className="h-8 px-3 text-xs"
+              onClick={() => setStatusFilter("active")}
+            >
+              Active ({activeCount})
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={statusFilter === "youth" ? "default" : "outline"}
+              className="h-8 px-3 text-xs"
+              onClick={() => setStatusFilter("youth")}
+            >
+              Youth Academy ({youthCount})
+            </Button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Input
-            placeholder="Search player name..."
-            value={nameFilter}
-            onChange={(e) => setNameFilter(e.target.value)}
-            className="h-8 w-52 border-slate-700 bg-slate-950 text-xs"
-          />
+        {/* Search, Position Group Filter & Attribute Category Filter Row */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              placeholder="Search player name..."
+              value={nameFilter}
+              onChange={(e) => setNameFilter(e.target.value)}
+              className="h-8 w-48 border-slate-700 bg-slate-950 text-xs"
+            />
+
+            <Select
+              value={positionFilter}
+              onValueChange={(val) => {
+                if (val === "ALL") {
+                  setPositionFilter("ALL");
+                  return;
+                }
+                const parsed = PositionGroupSchema.safeParse(val);
+                if (parsed.success) {
+                  setPositionFilter(parsed.data);
+                }
+              }}
+            >
+              <SelectTrigger className="h-8 w-44 border-slate-700 bg-slate-950 text-xs">
+                <SelectValue placeholder="Position Group" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="ALL" className="text-xs">
+                  All Position Groups
+                </SelectItem>
+                {PositionGroupSchema.options.map((group) => (
+                  <SelectItem key={group} value={group} className="text-xs">
+                    {group}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
 
           <div className="flex flex-wrap gap-1">
             {categories.map((cat) => (
@@ -174,9 +287,9 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
       </CardHeader>
 
       <CardContent className="pt-4">
-        {players.length === 0 ? (
+        {filteredData.length === 0 ? (
           <div className="rounded-lg border border-dashed border-slate-800 py-10 text-center text-sm text-slate-400">
-            No players signed yet. Use the Academy Prospect form above to recruit your first player.
+            No players match the current filter.
           </div>
         ) : (
           <div className="overflow-x-auto rounded-md border border-slate-800">

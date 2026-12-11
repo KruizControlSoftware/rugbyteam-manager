@@ -1,9 +1,9 @@
 import type { Schema } from "../../data/resource";
 import {
   CreatePlayerInputSchema,
-  INITIAL_TRAINING_POINTS_POOL,
   VirtualPlayerSchema,
   calculateInitialPointsSpent,
+  getInitialTrainingPointsPool,
 } from "@rugbyteam-manager/schemas";
 
 export const handler: Schema["createCustomPlayer"]["functionHandler"] = async (event) => {
@@ -12,16 +12,14 @@ export const handler: Schema["createCustomPlayer"]["functionHandler"] = async (e
     throw new Error("Unauthorized");
   }
 
-  // 1. Validate inputs & enforce the 5,000-point budget on the server
   const validatedInput = CreatePlayerInputSchema.parse(event.arguments);
+  const pool = getInitialTrainingPointsPool(validatedInput.status, validatedInput.age);
   const pointsSpent = calculateInitialPointsSpent(validatedInput);
-  const remainingPoints = INITIAL_TRAINING_POINTS_POOL - pointsSpent;
+  const remainingPoints = pool - pointsSpent;
 
-  // 2. Construct the full 19-attribute player with canonical defaults
   const player = VirtualPlayerSchema.parse({
     id: crypto.randomUUID(),
     ...validatedInput,
-    age: 15,
     aggression: 75,
     energy: 100,
     morale: 0,

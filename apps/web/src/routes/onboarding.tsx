@@ -54,7 +54,7 @@ export const Route = createFileRoute("/onboarding")({
 
     const { data: profiles } = await client.models.ManagerProfile.list();
     if (profiles.length > 0) {
-      throw redirect({ to: "/" });
+      throw redirect({ to: profiles[0]?.isSquadInitialized ? "/" : "/onboarding-squad" });
     }
   },
   component: OnboardingPage,
@@ -118,21 +118,21 @@ function OnboardingPage() {
 
         // 4. Persist ManagerProfile to DynamoDB
         const { errors: createErrors } = await client.models.ManagerProfile.create({
-          alias: initializedClub.alias,
-          teamName: initializedClub.teamName,
-          nationality: initializedClub.nationality,
+          alias: String(initializedClub.alias),
+          teamName: String(initializedClub.teamName),
+          nationality: String(initializedClub.nationality),
           preferredLanguage: value.preferredLanguage,
           avatarKey: uploadedAvatarKey,
-          division: initializedClub.division ?? 1,
-          budget: initializedClub.budget ?? 500_000,
-          isSquadInitialized: true,
+          division: Number(initializedClub.division ?? 1),
+          budget: Number(initializedClub.budget ?? 500_000),
+          isSquadInitialized: false,
         });
 
         if (createErrors?.length) {
           throw new Error(createErrors[0]?.message ?? "Could not save club profile.");
         }
 
-        await navigate({ to: "/" });
+        await navigate({ to: "/onboarding-squad" });
       } catch (error) {
         setServerError(error instanceof Error ? error.message : "Something went wrong.");
       }

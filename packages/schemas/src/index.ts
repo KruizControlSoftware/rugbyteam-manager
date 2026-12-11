@@ -44,6 +44,105 @@ export const TeamOnboardingSchema = z.object({
   avatarKey: z.string().optional(),
 });
 
+export const TeamSkillKeySchema = z.enum([
+  "scrumCohesion",
+  "lineoutSynchronisation",
+  "halfbackLink",
+  "defensiveLineChemistry",
+  "setPieceRoutines",
+  "phasePlayStructure",
+]);
+
+export type TeamSkillKey = z.infer<typeof TeamSkillKeySchema>;
+
+export interface TeamSkillRule {
+  label: string;
+  category: "Connection & Chemistry" | "Tactical Routine Mastery";
+  description: string;
+  min: 0;
+  max: 100;
+  initialValue: 0;
+  pointCost: number;
+}
+
+export const TEAM_SKILL_RULES: Record<TeamSkillKey, TeamSkillRule> = {
+  scrumCohesion: {
+    label: "Scrum Cohesion",
+    category: "Connection & Chemistry",
+    description: "Shared synergy of the Tight Five. Dictates the baseline force push.",
+    min: 0,
+    max: 100,
+    initialValue: 0,
+    pointCost: 60,
+  },
+  lineoutSynchronisation: {
+    label: "Line-out Synchronisation",
+    category: "Connection & Chemistry",
+    description: "Hookers throwing synergy + Locks jumping/lifting timing.",
+    min: 0,
+    max: 100,
+    initialValue: 0,
+    pointCost: 40,
+  },
+  halfbackLink: {
+    label: "Halfback Link",
+    category: "Connection & Chemistry",
+    description:
+      "Chemistry between Scrum-half (9) and Fly-half (10). Dictates ball distribution speed.",
+    min: 0,
+    max: 100,
+    initialValue: 0,
+    pointCost: 60,
+  },
+  defensiveLineChemistry: {
+    label: "Defensive Line Chemistry",
+    category: "Connection & Chemistry",
+    description: "How well the team moves as a cohesive, connected wall to prevent gaps.",
+    min: 0,
+    max: 100,
+    initialValue: 0,
+    pointCost: 80,
+  },
+  setPieceRoutines: {
+    label: "Set-Piece Routines",
+    category: "Tactical Routine Mastery",
+    description: "Mastery of pre-planned plays (e.g., 5m Maul Drive, Inside-Switch Move).",
+    min: 0,
+    max: 100,
+    initialValue: 0,
+    pointCost: 80,
+  },
+  phasePlayStructure: {
+    label: "Phase Play Structure",
+    category: "Tactical Routine Mastery",
+    description:
+      "Familiarity with structural systems (e.g., 1-3-3-1 pod system or 15-man wide play).",
+    min: 0,
+    max: 100,
+    initialValue: 0,
+    pointCost: 80,
+  },
+};
+
+export const TeamChemistryInputSchema = z.object({
+  scrumCohesion: z.number().int().min(0).max(100),
+  lineoutSynchronisation: z.number().int().min(0).max(100),
+  halfbackLink: z.number().int().min(0).max(100),
+  defensiveLineChemistry: z.number().int().min(0).max(100),
+  setPieceRoutines: z.number().int().min(0).max(100),
+  phasePlayStructure: z.number().int().min(0).max(100),
+});
+
+export type TeamChemistryInput = z.infer<typeof TeamChemistryInputSchema>;
+
+export function calculateTeamSkillsPointsSpent(skills: TeamChemistryInput): number {
+  let total = 0;
+  for (const key of TeamSkillKeySchema.options) {
+    total += skills[key] * TEAM_SKILL_RULES[key].pointCost;
+  }
+  return total;
+}
+
 export type LoginInput = z.infer<typeof LoginSchema>;
 export type RegisterInput = z.infer<typeof RegisterSchema>;
 export type ResetPasswordInput = z.infer<typeof ResetPasswordSchema>;
