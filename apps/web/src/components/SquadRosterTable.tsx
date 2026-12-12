@@ -10,15 +10,29 @@ import {
   useTable,
 } from "@tanstack/react-table";
 import {
+  ATTUNEMENT_LABELS,
   HEIGHT_LABELS,
   MAX_ACTIVE_PLAYERS,
   MAX_YOUTH_PLAYERS,
+  PLAYER_ATTRIBUTE_RULES,
   PositionGroupSchema,
 } from "@rugbyteam-manager/schemas";
-import type { PlayerStatus, PositionGroup, VirtualPlayer } from "@rugbyteam-manager/schemas";
+import type {
+  AttunementLevel,
+  PlayerStatus,
+  PositionGroup,
+  VirtualPlayer,
+} from "@rugbyteam-manager/schemas";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Select,
   SelectContent,
@@ -34,6 +48,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 interface SquadRosterTableProps {
   players: ReadonlyArray<VirtualPlayer>;
@@ -60,11 +75,48 @@ type CategoryFilter =
   | "Mental Skill"
   | "Dynamic & Points";
 
+function getAttunementBadgeClass(level: AttunementLevel): string {
+  if (level === 3) {
+    return "border-emerald-500/40 bg-emerald-950/70 text-emerald-300";
+  }
+  if (level === 2) {
+    return "border-sky-500/40 bg-sky-950/70 text-sky-300";
+  }
+  if (level === 1) {
+    return "border-amber-500/40 bg-amber-950/70 text-amber-300";
+  }
+  return "border-rose-500/40 bg-rose-950/70 text-rose-300";
+}
+
+function AttributeHeader({
+  shortCode,
+  ruleKey,
+}: {
+  shortCode: string;
+  ruleKey: keyof typeof PLAYER_ATTRIBUTE_RULES;
+}) {
+  const rule = PLAYER_ATTRIBUTE_RULES[ruleKey];
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="cursor-help underline decoration-slate-600 decoration-dotted underline-offset-4">
+          {shortCode}
+        </span>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs border-slate-700 bg-slate-950 p-2.5 text-left font-normal text-slate-200">
+        <div className="font-semibold text-sky-400">{rule.label}</div>
+        <p className="mt-1 text-xs leading-relaxed text-slate-300">{rule.description}</p>
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
 export function SquadRosterTable({ players }: SquadRosterTableProps) {
   const [nameFilter, setNameFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
   const [positionFilter, setPositionFilter] = useState<PositionFilter>("ALL");
   const [categoryView, setCategoryView] = useState<CategoryFilter>("ALL");
+  const [synergyPlayer, setSynergyPlayer] = useState<VirtualPlayer | null>(null);
 
   const activeCount = useMemo(() => players.filter((p) => p.status === "active").length, [players]);
 
@@ -112,40 +164,96 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
       columnHelper.accessor("age", {
         header: "Age",
       }),
+      columnHelper.accessor("managerAttunement", {
+        header: "Manager Rapport",
+        cell: (info) => {
+          const level = info.getValue();
+          return (
+            <span
+              className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${getAttunementBadgeClass(level)}`}
+            >
+              {ATTUNEMENT_LABELS[level]}
+            </span>
+          );
+        },
+      }),
+      columnHelper.display({
+        id: "synergies",
+        header: "Synergy",
+        cell: (info) => (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-6 px-2 text-[11px]"
+            onClick={() => setSynergyPlayer(info.row.original)}
+          >
+            Matrix
+          </Button>
+        ),
+      }),
     ]);
 
     const physicalCols = columnHelper.columns([
-      columnHelper.accessor("constitution", { header: "CON" }),
+      columnHelper.accessor("constitution", {
+        header: () => <AttributeHeader shortCode="CON" ruleKey="constitution" />,
+      }),
       columnHelper.accessor("height", {
-        header: "Height",
+        header: () => <AttributeHeader shortCode="Height" ruleKey="height" />,
         cell: (info) => HEIGHT_LABELS[info.getValue()],
       }),
-      columnHelper.accessor("strength", { header: "STR" }),
-      columnHelper.accessor("speed", { header: "SPD" }),
-      columnHelper.accessor("agility", { header: "AGI" }),
-      columnHelper.accessor("stamina", { header: "STA" }),
+      columnHelper.accessor("strength", {
+        header: () => <AttributeHeader shortCode="STR" ruleKey="strength" />,
+      }),
+      columnHelper.accessor("speed", {
+        header: () => <AttributeHeader shortCode="SPD" ruleKey="speed" />,
+      }),
+      columnHelper.accessor("agility", {
+        header: () => <AttributeHeader shortCode="AGI" ruleKey="agility" />,
+      }),
+      columnHelper.accessor("stamina", {
+        header: () => <AttributeHeader shortCode="STA" ruleKey="stamina" />,
+      }),
     ]);
 
     const technicalCols = columnHelper.columns([
-      columnHelper.accessor("handling", { header: "HND" }),
-      columnHelper.accessor("tackling", { header: "TCK" }),
-      columnHelper.accessor("rucking", { header: "RCK" }),
-      columnHelper.accessor("kicking", { header: "KCK" }),
+      columnHelper.accessor("handling", {
+        header: () => <AttributeHeader shortCode="HND" ruleKey="handling" />,
+      }),
+      columnHelper.accessor("tackling", {
+        header: () => <AttributeHeader shortCode="TCK" ruleKey="tackling" />,
+      }),
+      columnHelper.accessor("rucking", {
+        header: () => <AttributeHeader shortCode="RCK" ruleKey="rucking" />,
+      }),
+      columnHelper.accessor("kicking", {
+        header: () => <AttributeHeader shortCode="KCK" ruleKey="kicking" />,
+      }),
     ]);
 
     const mentalCols = columnHelper.columns([
-      columnHelper.accessor("vision", { header: "VIS" }),
-      columnHelper.accessor("composure", { header: "CMP" }),
-      columnHelper.accessor("discipline", { header: "DSC" }),
-      columnHelper.accessor("aggression", { header: "AGG" }),
+      columnHelper.accessor("vision", {
+        header: () => <AttributeHeader shortCode="VIS" ruleKey="vision" />,
+      }),
+      columnHelper.accessor("composure", {
+        header: () => <AttributeHeader shortCode="CMP" ruleKey="composure" />,
+      }),
+      columnHelper.accessor("discipline", {
+        header: () => <AttributeHeader shortCode="DSC" ruleKey="discipline" />,
+      }),
+      columnHelper.accessor("aggression", {
+        header: () => <AttributeHeader shortCode="AGG" ruleKey="aggression" />,
+      }),
     ]);
 
     const dynamicCols = columnHelper.columns([
       columnHelper.accessor("energy", {
-        header: "NRG",
+        header: () => <AttributeHeader shortCode="NRG" ruleKey="energy" />,
         cell: (info) => `${info.getValue()}%`,
       }),
-      columnHelper.accessor("morale", { header: "MOR" }),
+      columnHelper.accessor("morale", {
+        header: () => <AttributeHeader shortCode="MOR" ruleKey="morale" />,
+      }),
       columnHelper.accessor("availableTrainingPoints", {
         header: "Train Pts",
         cell: (info) => (
@@ -184,6 +292,12 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
     "Dynamic & Points",
   ];
 
+  const teammates = useMemo(() => {
+    if (!synergyPlayer) {
+      return [];
+    }
+    return players.filter((p) => p.id !== synergyPlayer.id);
+  }, [players, synergyPlayer]);
   return (
     <Card className="border-slate-800 bg-slate-900 text-slate-100">
       <CardHeader className="space-y-4 border-b border-slate-800 pb-4">
@@ -198,7 +312,6 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
             </CardDescription>
           </div>
 
-          {/* Status Filter Toggle: All / Active / Youth Academy */}
           <div className="flex flex-wrap items-center gap-1.5">
             <Button
               type="button"
@@ -230,7 +343,6 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
           </div>
         </div>
 
-        {/* Search, Position Group Filter & Attribute Category Filter Row */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <Input
@@ -345,6 +457,59 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
           </div>
         )}
       </CardContent>
+
+      {/* Teammate Synergy Matrix Dialog */}
+      <Dialog
+        open={synergyPlayer !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setSynergyPlayer(null);
+          }
+        }}
+      >
+        <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto border-slate-800 bg-slate-900 text-slate-100">
+          <DialogHeader>
+            <DialogTitle className="text-lg font-bold">
+              {synergyPlayer?.name} — Teammate Synergy Matrix
+            </DialogTitle>
+            <DialogDescription className="text-slate-400">
+              Manager Rapport:{" "}
+              <strong className="text-slate-200">
+                {synergyPlayer ? ATTUNEMENT_LABELS[synergyPlayer.managerAttunement] : "Poor"}
+              </strong>{" "}
+              • Paired drills raise teammate attunement from Poor (0) to Excellent (3).
+            </DialogDescription>
+          </DialogHeader>
+
+          {synergyPlayer && (
+            <div className="grid gap-2 pt-2 sm:grid-cols-2">
+              {teammates.map((mate) => {
+                const level: AttunementLevel = synergyPlayer.playerSynergies[mate.id] ?? 0;
+
+                return (
+                  <div
+                    key={mate.id}
+                    className="flex items-center justify-between rounded-md border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0 pr-2">
+                      <div className="truncate font-semibold text-slate-100">{mate.name}</div>
+                      <div className="text-[11px] text-slate-400">
+                        {mate.positionGroup} • {mate.status === "active" ? "Active" : "Youth"}
+                      </div>
+                    </div>
+
+                    <span
+                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${getAttunementBadgeClass(level)}`}
+                    >
+                      {ATTUNEMENT_LABELS[level]}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </Card>
   );
 }

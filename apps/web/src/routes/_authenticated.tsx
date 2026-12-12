@@ -1,4 +1,5 @@
 import { createFileRoute, Outlet, redirect } from "@tanstack/react-router";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { getCurrentUser } from "aws-amplify/auth";
 
 export const Route = createFileRoute("/_authenticated")({
@@ -14,5 +15,9 @@ export const Route = createFileRoute("/_authenticated")({
 });
 
 function AuthenticatedLayout() {
-  return <Outlet />;
+  return (
+    <TooltipProvider delayDuration={200}>
+      <Outlet />
+    </TooltipProvider>
+  );
 }

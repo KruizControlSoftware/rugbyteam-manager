@@ -51,6 +51,8 @@ const schema = a.schema({
       energy: a.integer().required(),
       morale: a.integer().required(),
       availableTrainingPoints: a.integer().required(),
+      managerAttunement: a.integer().default(1),
+      playerSynergies: a.json(),
     })
     .authorization((allow) => [allow.owner(), allow.authenticated().to(["read"])]),
 

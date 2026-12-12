@@ -1,5 +1,9 @@
 import { useMemo, useState } from "react";
-import { HEIGHT_LABELS, STARTING_POSITIONS } from "@rugbyteam-manager/schemas";
+import {
+  HEIGHT_LABELS,
+  isPlayerSuitableForPosition,
+  STARTING_POSITIONS,
+} from "@rugbyteam-manager/schemas";
 import type { VirtualPlayer } from "@rugbyteam-manager/schemas";
 import { client } from "@/lib/amplify";
 import { Button } from "@/components/ui/button";
@@ -319,17 +323,18 @@ export function MatchdayLineupPitch({ players, onSaved }: MatchdayLineupPitchPro
               const assignedId = starters[pos.number] ?? null;
               const assignedPlayer = assignedId ? playerById.get(assignedId) : undefined;
               const isOver = dragOverSlot === pos.number;
-              const matchesGroup =
-                draggedPlayer !== undefined && draggedPlayer.positionGroup === pos.unit;
+              const isSuitable =
+                draggedPlayer !== undefined &&
+                isPlayerSuitableForPosition(draggedPlayer, pos.number);
 
               let borderClass = "border-dashed border-white/50 bg-slate-950/70";
-              if (isOver && matchesGroup) {
+              if (isOver && isSuitable) {
                 borderClass =
                   "scale-105 border-emerald-400 bg-emerald-950/95 ring-2 ring-emerald-400";
-              } else if (isOver) {
-                borderClass = "scale-105 border-amber-400 bg-slate-900/95 ring-2 ring-amber-400";
-              } else if (matchesGroup) {
-                borderClass = "border-emerald-400/80 bg-slate-900/90 ring-1 ring-emerald-400/50";
+              } else if (isOver && !isSuitable) {
+                borderClass = "scale-105 border-rose-500 bg-rose-950/90 ring-2 ring-rose-500";
+              } else if (isSuitable) {
+                borderClass = "border-emerald-400/75 bg-slate-900/90 ring-1 ring-emerald-400/40";
               } else if (assignedPlayer) {
                 borderClass = "border-slate-700 bg-slate-900/95 hover:border-sky-400";
               }

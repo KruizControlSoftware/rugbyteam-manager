@@ -18,6 +18,7 @@ import {
   PositionGroupSchema,
   SupportedLanguageSchema,
   TeamChemistryInputSchema,
+  PlayerSynergyMapSchema,
   VirtualPlayerSchema,
 } from "@rugbyteam-manager/schemas";
 import type {
@@ -70,6 +71,24 @@ export const Route = createFileRoute("/_authenticated/")({
       .filter((p) => String(p.managerProfileId) === String(rawProfile.id))
       .map((p) => {
         const parsedGroup = PositionGroupSchema.safeParse(p.positionGroup);
+        const parsedAttunement =
+          p.managerAttunement === 0 || p.managerAttunement === 2 || p.managerAttunement === 3
+            ? p.managerAttunement
+            : 1;
+
+        let parsedSynergies: Record<string, 0 | 1 | 2 | 3> = {};
+        if (typeof p.playerSynergies === "string") {
+          try {
+            const rawJson: unknown = JSON.parse(p.playerSynergies);
+            const validated = PlayerSynergyMapSchema.safeParse(rawJson);
+            if (validated.success) {
+              parsedSynergies = validated.data;
+            }
+          } catch {
+            parsedSynergies = {};
+          }
+        }
+
         return VirtualPlayerSchema.parse({
           id: String(p.id),
           name: String(p.name),
@@ -93,6 +112,8 @@ export const Route = createFileRoute("/_authenticated/")({
           aggression: Number(p.aggression ?? 75),
           energy: Number(p.energy ?? 100),
           morale: Number(p.morale ?? 0),
+          managerAttunement: parsedAttunement,
+          playerSynergies: parsedSynergies,
           availableTrainingPoints: Number(p.availableTrainingPoints ?? 5000),
         });
       });

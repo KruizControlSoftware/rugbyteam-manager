@@ -3,6 +3,7 @@ import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import {
   TEAM_SKILL_RULES,
   TeamChemistryInputSchema,
+  buildInitialPlayerSynergies,
   calculateTeamSkillsPointsSpent,
 } from "@rugbyteam-manager/schemas";
 import type { TeamChemistryInput, TeamSkillKey } from "@rugbyteam-manager/schemas";
@@ -106,6 +107,8 @@ function OnboardingChemistryPage() {
           client.models.Player.update({
             id: playerId,
             availableTrainingPoints: 0,
+            managerAttunement: 1,
+            playerSynergies: JSON.stringify(buildInitialPlayerSynergies(playerId, playerIds)),
           }),
         ),
       );

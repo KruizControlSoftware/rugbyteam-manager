@@ -90,6 +90,7 @@ export type TrainableAttributeKey = z.infer<typeof TrainableAttributeKeySchema>;
 export interface AttributeRule {
   label: string;
   category: AttributeCategory;
+  description: string;
   min: number;
   max: number;
   initialValue: number;
@@ -97,11 +98,29 @@ export interface AttributeRule {
 }
 
 export const PLAYER_ATTRIBUTE_RULES = {
-  name: { label: "Name", category: "Static", min: 1, max: 30, initialValue: 0, pointCost: null },
-  status: { label: "Status", category: "Static", min: 0, max: 1, initialValue: 0, pointCost: null },
+  name: {
+    label: "Name",
+    category: "Static",
+    description: "The player's full name",
+    min: 1,
+    max: 30,
+    initialValue: 0,
+    pointCost: null,
+  },
+  status: {
+    label: "Status",
+    category: "Static",
+    description: "Active or youth player",
+    min: 0,
+    max: 1,
+    initialValue: 0,
+    pointCost: null,
+  },
   age: {
     label: "Age",
     category: "Core Physical",
+    description:
+      "Ranges from 15 to 36. A 36 yr old player retires at the end of the season. A player younger than 18 can only be a youth player. A youth player is discarded at the end of the season if he turns 20.",
     min: 15,
     max: 36,
     initialValue: 15,
@@ -110,6 +129,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   constitution: {
     label: "Constitution",
     category: "Core Physical",
+    description:
+      "Overall physical durability, body mass resilience, and resistance to contact injuries and fatigue.",
     min: 0,
     max: 100,
     initialValue: 60,
@@ -118,6 +139,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   height: {
     label: "Height",
     category: "Core Physical",
+    description:
+      "Physical stature (Normal, Tall, Very Tall, Giant). Boosts line-out jumping reach and aerial contest dominance.",
     min: 0,
     max: 3,
     initialValue: 0,
@@ -126,6 +149,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   strength: {
     label: "Strength",
     category: "Core Physical",
+    description:
+      "Raw upper- and lower-body power for scrum engagement, maul drives, contact leg-drive, and dominant tackles.",
     min: 0,
     max: 100,
     initialValue: 40,
@@ -134,6 +159,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   speed: {
     label: "Speed",
     category: "Core Physical",
+    description:
+      "Top-end sprint velocity in open space for line breaks, finishing tries, and chasing down attackers.",
     min: 0,
     max: 100,
     initialValue: 40,
@@ -142,6 +169,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   agility: {
     label: "Agility",
     category: "Core Physical",
+    description:
+      "Lateral footwork, sidestepping, acceleration off the mark, and rapid defensive recovery.",
     min: 0,
     max: 100,
     initialValue: 40,
@@ -150,6 +179,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   stamina: {
     label: "Stamina",
     category: "Core Physical",
+    description:
+      "Aerobic endurance governing how slowly match energy depletes across 80 minutes of play.",
     min: 0,
     max: 100,
     initialValue: 50,
@@ -158,6 +189,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   handling: {
     label: "Handling",
     category: "Technical Skill",
+    description:
+      "Catching under pressure, crisp pass accuracy, offloads in contact, and minimizing knock-ons.",
     min: 0,
     max: 100,
     initialValue: 30,
@@ -166,6 +199,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   tackling: {
     label: "Tackling",
     category: "Technical Skill",
+    description:
+      "Defensive tackle completion rate, chop-tackle timing, and ability to bring ball-carriers down behind the gainline.",
     min: 0,
     max: 100,
     initialValue: 30,
@@ -174,6 +209,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   rucking: {
     label: "Rucking",
     category: "Technical Skill",
+    description:
+      "Breakdown clear-out efficiency, body height over the ball, and jackal turnover threat.",
     min: 0,
     max: 100,
     initialValue: 30,
@@ -182,6 +219,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   kicking: {
     label: "Kicking",
     category: "Technical Skill",
+    description:
+      "Distance, accuracy, and hang-time for tactical clearance kicks, box kicks, conversions, and penalty goals.",
     min: 0,
     max: 100,
     initialValue: 20,
@@ -190,6 +229,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   vision: {
     label: "Vision",
     category: "Mental Skill",
+    description:
+      "Spatial awareness to spot defensive overlaps, open channels, and optimal kicking or passing options.",
     min: 0,
     max: 100,
     initialValue: 20,
@@ -198,6 +239,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   composure: {
     label: "Composure",
     category: "Mental Skill",
+    description:
+      "Decision-making poise under heavy defensive rush, red-zone pressure, and high-stakes kicks.",
     min: 0,
     max: 100,
     initialValue: 20,
@@ -206,6 +249,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   discipline: {
     label: "Discipline",
     category: "Mental Skill",
+    description:
+      "Rule adherence at the breakdown, offside line, and tackle height to avoid conceding penalties and cards.",
     min: 0,
     max: 100,
     initialValue: 20,
@@ -214,6 +259,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   aggression: {
     label: "Aggression",
     category: "Mental Skill",
+    description:
+      "Physical intensity and confrontational drive in collisions; increases impact but raises penalty risk if discipline is low.",
     min: 0,
     max: 100,
     initialValue: 75,
@@ -222,6 +269,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   energy: {
     label: "Energy",
     category: "Dynamic Skill",
+    description:
+      "Current match and training readiness (0–100%). Low energy reduces effective physical and technical output.",
     min: 0,
     max: 100,
     initialValue: 100,
@@ -230,6 +279,8 @@ export const PLAYER_ATTRIBUTE_RULES = {
   morale: {
     label: "Morale",
     category: "Dynamic Skill",
+    description:
+      "Current confidence and mental state (-50 to +50), shaped by match results, selection, and club atmosphere.",
     min: 0,
     max: 100,
     initialValue: 0,
@@ -238,6 +289,7 @@ export const PLAYER_ATTRIBUTE_RULES = {
   availableTrainingPoints: {
     label: "Available Training Points",
     category: "Skill Improve",
+    description: "Points available during player creation for improving the initial player skills",
     min: 0,
     max: 1_000_000,
     initialValue: INITIAL_TRAINING_POINTS_POOL,
@@ -260,8 +312,6 @@ export function calculateInitialPointsSpent(
 
   return totalSpent;
 }
-
-// Replace Position/Template definitions in packages/schemas/src/player.ts
 
 export const PositionGroupSchema = z.enum([
   "Front Row",
@@ -325,6 +375,331 @@ export const STARTING_POSITIONS = [
 
 export type StartingPositionNumber = (typeof STARTING_POSITIONS)[number]["number"];
 
+export type AttributePriority = 0 | 1 | 2 | 3; // 0 = '-', 1 = '★', 2 = '★★', 3 = '★★★'
+
+export type PriorityAttributeKey =
+  | "strength"
+  | "speed"
+  | "agility"
+  | "stamina"
+  | "handling"
+  | "tackling"
+  | "rucking"
+  | "kicking"
+  | "vision"
+  | "composure"
+  | "discipline";
+
+export const PRIORITY_ATTRIBUTE_KEYS: ReadonlyArray<PriorityAttributeKey> = [
+  "strength",
+  "speed",
+  "agility",
+  "stamina",
+  "handling",
+  "tackling",
+  "rucking",
+  "kicking",
+  "vision",
+  "composure",
+  "discipline",
+];
+
+export const POSITION_ATTRIBUTE_PRIORITIES: Record<
+  StartingPositionNumber,
+  Record<PriorityAttributeKey, AttributePriority>
+> = {
+  // 1. Loosehead Prop
+  1: {
+    strength: 3,
+    speed: 0,
+    agility: 0,
+    stamina: 2,
+    handling: 1,
+    tackling: 3,
+    rucking: 3,
+    kicking: 0,
+    vision: 0,
+    composure: 2,
+    discipline: 3,
+  },
+  // 2. Hooker
+  2: {
+    strength: 3,
+    speed: 0,
+    agility: 1,
+    stamina: 2,
+    handling: 2,
+    tackling: 3,
+    rucking: 3,
+    kicking: 0,
+    vision: 1,
+    composure: 2,
+    discipline: 2,
+  },
+  // 3. Tighthead Prop
+  3: {
+    strength: 3,
+    speed: 0,
+    agility: 0,
+    stamina: 2,
+    handling: 1,
+    tackling: 3,
+    rucking: 3,
+    kicking: 0,
+    vision: 0,
+    composure: 2,
+    discipline: 3,
+  },
+  // 4. Lock (4)
+  4: {
+    strength: 3,
+    speed: 1,
+    agility: 0,
+    stamina: 3,
+    handling: 1,
+    tackling: 3,
+    rucking: 3,
+    kicking: 0,
+    vision: 2,
+    composure: 2,
+    discipline: 2,
+  },
+  // 5. Lock (5)
+  5: {
+    strength: 3,
+    speed: 1,
+    agility: 0,
+    stamina: 3,
+    handling: 1,
+    tackling: 3,
+    rucking: 3,
+    kicking: 0,
+    vision: 2,
+    composure: 2,
+    discipline: 2,
+  },
+  // 6. Blindside Flanker
+  6: {
+    strength: 3,
+    speed: 1,
+    agility: 1,
+    stamina: 3,
+    handling: 1,
+    tackling: 3,
+    rucking: 3,
+    kicking: 0,
+    vision: 1,
+    composure: 2,
+    discipline: 2,
+  },
+  // 7. Openside Flanker
+  7: {
+    strength: 2,
+    speed: 2,
+    agility: 2,
+    stamina: 3,
+    handling: 2,
+    tackling: 3,
+    rucking: 3,
+    kicking: 0,
+    vision: 3,
+    composure: 2,
+    discipline: 2,
+  },
+  // 8. Number 8
+  8: {
+    strength: 3,
+    speed: 2,
+    agility: 1,
+    stamina: 3,
+    handling: 2,
+    tackling: 3,
+    rucking: 3,
+    kicking: 0,
+    vision: 2,
+    composure: 2,
+    discipline: 2,
+  },
+  // 9. Scrum-half
+  9: {
+    strength: 0,
+    speed: 2,
+    agility: 3,
+    stamina: 3,
+    handling: 3,
+    tackling: 1,
+    rucking: 2,
+    kicking: 3,
+    vision: 3,
+    composure: 3,
+    discipline: 2,
+  },
+  // 10. Fly-half
+  10: {
+    strength: 0,
+    speed: 2,
+    agility: 2,
+    stamina: 2,
+    handling: 3,
+    tackling: 2,
+    rucking: 0,
+    kicking: 3,
+    vision: 3,
+    composure: 3,
+    discipline: 2,
+  },
+  // 11. Left Winger
+  11: {
+    strength: 1,
+    speed: 3,
+    agility: 3,
+    stamina: 2,
+    handling: 2,
+    tackling: 2,
+    rucking: 1,
+    kicking: 0,
+    vision: 2,
+    composure: 2,
+    discipline: 1,
+  },
+  // 12. Inside Centre
+  12: {
+    strength: 3,
+    speed: 2,
+    agility: 1,
+    stamina: 3,
+    handling: 2,
+    tackling: 3,
+    rucking: 2,
+    kicking: 1,
+    vision: 2,
+    composure: 2,
+    discipline: 2,
+  },
+  // 13. Outside Centre
+  13: {
+    strength: 2,
+    speed: 3,
+    agility: 2,
+    stamina: 3,
+    handling: 3,
+    tackling: 3,
+    rucking: 1,
+    kicking: 0,
+    vision: 2,
+    composure: 2,
+    discipline: 2,
+  },
+  // 14. Right Winger
+  14: {
+    strength: 1,
+    speed: 3,
+    agility: 3,
+    stamina: 2,
+    handling: 2,
+    tackling: 2,
+    rucking: 1,
+    kicking: 0,
+    vision: 2,
+    composure: 2,
+    discipline: 1,
+  },
+  // 15. Fullback
+  15: {
+    strength: 1,
+    speed: 3,
+    agility: 3,
+    stamina: 3,
+    handling: 3,
+    tackling: 2,
+    rucking: 0,
+    kicking: 2,
+    vision: 3,
+    composure: 3,
+    discipline: 2,
+  },
+};
+
+/**
+ * Evaluates whether a player meets the attribute threshold ratios for a specific position:
+ * - Reference 100% = highest attribute value among attributes with priority 3 (★★★)
+ * - Priority 3 (★★★) must be >= 80% of maxPrimary
+ * - Priority 2 (★★)  must be >= 55% of maxPrimary
+ * - Priority 1 (★)   must be >= 25% of maxPrimary
+ */
+export function isPlayerSuitableForPosition(
+  playerStats: Record<PriorityAttributeKey, number>,
+  positionNumber: StartingPositionNumber,
+): boolean {
+  const priorities = POSITION_ATTRIBUTE_PRIORITIES[positionNumber];
+
+  let maxPrimary = 0;
+  for (const key of PRIORITY_ATTRIBUTE_KEYS) {
+    if (priorities[key] === 3 && playerStats[key] > maxPrimary) {
+      maxPrimary = playerStats[key];
+    }
+  }
+
+  if (maxPrimary <= 0) {
+    return false;
+  }
+
+  for (const key of PRIORITY_ATTRIBUTE_KEYS) {
+    const priority = priorities[key];
+    if (priority === 0) {
+      continue;
+    }
+
+    const value = playerStats[key];
+    if (priority === 3 && value < maxPrimary * 0.8) {
+      return false;
+    }
+    if (priority === 2 && value < maxPrimary * 0.55) {
+      return false;
+    }
+    if (priority === 1 && value < maxPrimary * 0.25) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export const AttunementLevelSchema = z.union([
+  z.literal(0),
+  z.literal(1),
+  z.literal(2),
+  z.literal(3),
+]);
+
+export type AttunementLevel = z.infer<typeof AttunementLevelSchema>;
+
+export const ATTUNEMENT_LABELS: Record<AttunementLevel, string> = {
+  0: "Poor",
+  1: "Average",
+  2: "Good",
+  3: "Excellent",
+};
+
+export const PlayerSynergyMapSchema = z.record(z.string(), AttunementLevelSchema);
+export type PlayerSynergyMap = z.infer<typeof PlayerSynergyMapSchema>;
+
+/**
+ * Builds an initial player-to-player synergy map where every teammate starts at 1 ("Average").
+ */
+export function buildInitialPlayerSynergies(
+  playerId: string,
+  allSquadPlayerIds: ReadonlyArray<string>,
+): PlayerSynergyMap {
+  const synergies: PlayerSynergyMap = {};
+  for (const otherId of allSquadPlayerIds) {
+    if (otherId !== playerId) {
+      synergies[otherId] = 1;
+    }
+  }
+  return synergies;
+}
+
 export function applyPlayerTemplate<T extends Pick<VirtualPlayer, TrainableAttributeKey>>(
   currentStats: T,
   _template: PlayerTemplate,
@@ -354,6 +729,88 @@ export function applyPlayerTemplate<T extends Pick<VirtualPlayer, TrainableAttri
         next[key] = next[key] + 1;
       }
       remaining -= cost;
+    }
+  }
+
+  return next;
+}
+
+/**
+ * Allocates available training points proportionally using the position's priority matrix
+ * so that ★★★ attributes stay balanced near the top, ★★ stay above ~65%, and ★ stay above ~35%.
+ */
+export function applyPositionPriorityTemplate<T extends Pick<VirtualPlayer, TrainableAttributeKey>>(
+  baseStats: T,
+  positionNumber: StartingPositionNumber,
+  totalPool: number,
+): T {
+  const next = { ...baseStats };
+  const priorities = POSITION_ATTRIBUTE_PRIORITIES[positionNumber];
+
+  const targetRatios: Record<AttributePriority, number> = {
+    3: 1.0,
+    2: 0.68,
+    1: 0.38,
+    0: 0,
+  };
+
+  // Optional constitution & height boosts for front/second/back row forwards
+  if (positionNumber <= 8) {
+    const targetHeight = positionNumber === 4 || positionNumber === 5 ? 2 : 1;
+    while (next.height < targetHeight && calculateInitialPointsSpent(next) + 50 <= totalPool) {
+      if (next.height === 0) {
+        next.height = 1;
+      } else if (next.height === 1) {
+        next.height = 2;
+      } else if (next.height === 2) {
+        next.height = 3;
+      }
+    }
+  }
+
+  let upgraded = true;
+  while (upgraded) {
+    upgraded = false;
+
+    // Find current max primary stat
+    let currentMaxPrimary = 0;
+    for (const key of PRIORITY_ATTRIBUTE_KEYS) {
+      if (priorities[key] === 3 && next[key] > currentMaxPrimary) {
+        currentMaxPrimary = next[key];
+      }
+    }
+
+    // Pick the priority attribute furthest behind its target ratio
+    let bestKey: PriorityAttributeKey | null = null;
+    let largestDeficit = -Infinity;
+
+    for (const key of PRIORITY_ATTRIBUTE_KEYS) {
+      const priority = priorities[key];
+      if (priority === 0) {
+        continue;
+      }
+
+      const rule = PLAYER_ATTRIBUTE_RULES[key];
+      const cost = rule.pointCost ?? 0;
+      if (next[key] >= rule.max) {
+        continue;
+      }
+      if (calculateInitialPointsSpent(next) + cost > totalPool) {
+        continue;
+      }
+
+      const desired = Math.max(rule.initialValue, (currentMaxPrimary + 1) * targetRatios[priority]);
+      const deficit = desired - next[key];
+
+      if (deficit > largestDeficit) {
+        largestDeficit = deficit;
+        bestKey = key;
+      }
+    }
+
+    if (bestKey) {
+      next[bestKey] = next[bestKey] + 1;
+      upgraded = true;
     }
   }
 
@@ -390,6 +847,8 @@ export const VirtualPlayerSchema = z.object({
   aggression: stat0To100.default(75),
   energy: stat0To100.default(100),
   morale: stat0To100.default(0),
+  managerAttunement: AttunementLevelSchema.default(0),
+  playerSynergies: PlayerSynergyMapSchema.default({}),
   availableTrainingPoints: z.number().int().min(0).default(INITIAL_TRAINING_POINTS_POOL),
 });
 

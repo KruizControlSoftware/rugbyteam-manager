@@ -6,9 +6,10 @@ import {
   MAX_YOUTH_PLAYERS,
   PLAYER_ATTRIBUTE_RULES,
   PositionGroupSchema,
+  STARTING_POSITIONS,
   TOTAL_INITIAL_SQUAD_SIZE,
   VirtualPlayerSchema,
-  applyPlayerTemplate,
+  applyPositionPriorityTemplate,
   calculateInitialPointsSpent,
   generateRandomPlayerAge,
   getInitialTrainingPointsPool,
@@ -16,6 +17,7 @@ import {
 import type {
   PlayerStatus,
   PositionGroup,
+  StartingPositionNumber,
   TrainableAttributeKey,
   VirtualPlayer,
 } from "@rugbyteam-manager/schemas";
@@ -31,6 +33,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 const STAT_GROUPS: ReadonlyArray<{
   category: "Core Physical" | "Technical Skill" | "Mental Skill";
@@ -68,6 +71,11 @@ function getBaseStats(): TrainableStats {
     composure: PLAYER_ATTRIBUTE_RULES.composure.initialValue,
     discipline: PLAYER_ATTRIBUTE_RULES.discipline.initialValue,
   };
+}
+
+function getPositionGroupForNumber(posNumber: StartingPositionNumber): PositionGroup {
+  const found = STARTING_POSITIONS.find((p) => p.number === posNumber);
+  return found ? found.unit : "Front Row";
 }
 
 export const Route = createFileRoute("/_authenticated/onboarding-squad")({
@@ -146,7 +154,7 @@ function OnboardingSquadWizard() {
   const [playerName, setPlayerName] = useState("");
   const [rolledAge, setRolledAge] = useState<number>(() => generateRandomPlayerAge(nextStatus));
   const [stats, setStats] = useState<TrainableStats>(getBaseStats);
-  const [selectedPositionGroup, setSelectedPositionGroup] = useState<PositionGroup>("Front Row");
+  const [selectedPositionNumber, setSelectedPositionNumber] = useState<StartingPositionNumber>(1);
   const [isSaving, setIsSaving] = useState(false);
   const [isFinalizing, setIsFinalizing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -156,12 +164,14 @@ function OnboardingSquadWizard() {
   const totalPool = getInitialTrainingPointsPool(currentStatus, currentAge);
   const pointsSpent = calculateInitialPointsSpent(stats);
   const remainingPoints = totalPool - pointsSpent;
+  const currentPositionGroup = getPositionGroupForNumber(selectedPositionNumber);
 
   function startEditingPlayer(player: VirtualPlayer) {
     setErrorMsg(null);
     setEditingPlayer(player);
     setPlayerName(player.name);
-    setSelectedPositionGroup(player.positionGroup);
+    const matchingPos = STARTING_POSITIONS.find((p) => p.unit === player.positionGroup);
+    setSelectedPositionNumber(matchingPos ? matchingPos.number : 1);
     setStats({
       constitution: player.constitution,
       height: player.height,
@@ -181,9 +191,8 @@ function OnboardingSquadWizard() {
 
   function handleApplyTemplate() {
     setErrorMsg(null);
-    setStats((prev) => applyPlayerTemplate(prev, selectedPositionGroup, totalPool));
+    setStats((prev) => applyPositionPriorityTemplate(prev, selectedPositionNumber, totalPool));
   }
-
   async function handleSavePlayer(e: React.FormEvent) {
     e.preventDefault();
     const trimmedName = playerName.trim();
@@ -200,7 +209,7 @@ function OnboardingSquadWizard() {
         managerProfileId: profile.id,
         name: trimmedName,
         status: currentStatus,
-        positionGroup: selectedPositionGroup,
+        positionGroup: currentPositionGroup,
         age: currentAge,
         ...stats,
       });
@@ -213,7 +222,7 @@ function OnboardingSquadWizard() {
         const { errors: updateErrors } = await client.models.Player.update({
           id: editingPlayer.id,
           name: String(validated.name),
-          positionGroup: selectedPositionGroup,
+          positionGroup: currentPositionGroup,
           constitution: Number(validated.constitution),
           height: Number(validated.height),
           strength: Number(validated.strength),
@@ -240,7 +249,7 @@ function OnboardingSquadWizard() {
           managerProfileId: profile.id,
           name: String(validated.name),
           status: currentStatus,
-          positionGroup: selectedPositionGroup,
+          positionGroup: currentPositionGroup,
           age: currentAge,
           constitution: Number(validated.constitution),
           height: Number(validated.height),
@@ -273,7 +282,7 @@ function OnboardingSquadWizard() {
       }
 
       setPlayerName("");
-      setSelectedPositionGroup("Front Row");
+      setSelectedPositionNumber(1);
       setStats(getBaseStats());
       await router.invalidate();
     } catch (error) {
@@ -309,6 +318,7 @@ function OnboardingSquadWizard() {
   }
 
   const showEditorForm = !isSquadFull || editingPlayer !== null;
+  const sortedPositions = [...STARTING_POSITIONS].sort((a, b) => a.number - b.number);
 
   return (
     <div className="min-h-screen bg-slate-950 px-4 py-8 text-slate-100">
@@ -361,35 +371,37 @@ function OnboardingSquadWizard() {
                 </CardTitle>
                 <CardDescription className="text-slate-400">
                   Rolled Age: <strong className="text-slate-200">{currentAge}</strong> • Status:{" "}
-                  <strong className="uppercase text-sky-400">{currentStatus}</strong>
+                  <strong className="uppercase text-sky-400">{currentStatus}</strong> • Group:{" "}
+                  <strong className="text-emerald-400">{currentPositionGroup}</strong>
                 </CardDescription>
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
                 <div className="flex items-center gap-1.5">
                   <Select
-                    value={selectedPositionGroup}
+                    value={String(selectedPositionNumber)}
                     onValueChange={(val) => {
-                      const parsed = PositionGroupSchema.safeParse(val);
-                      if (parsed.success) {
-                        setSelectedPositionGroup(parsed.data);
+                      const num = Number(val);
+                      const found = STARTING_POSITIONS.find((p) => p.number === num);
+                      if (found) {
+                        setSelectedPositionNumber(found.number);
                       }
                     }}
                   >
-                    <SelectTrigger className="h-9 w-40 border-slate-700 bg-slate-950 text-xs">
+                    <SelectTrigger className="h-9 w-52 border-slate-700 bg-slate-950 text-xs">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {PositionGroupSchema.options.map((group) => (
-                        <SelectItem key={group} value={group}>
-                          {group}
+                      {sortedPositions.map((pos) => (
+                        <SelectItem key={pos.number} value={String(pos.number)} className="text-xs">
+                          #{pos.number} {pos.label} ({pos.unit})
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
 
                   <Button type="button" variant="secondary" size="sm" onClick={handleApplyTemplate}>
-                    Apply
+                    Apply Template
                   </Button>
                 </div>
 
@@ -426,7 +438,16 @@ function OnboardingSquadWizard() {
 
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
-                      <Label>Height Tier</Label>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Label className="cursor-help underline decoration-slate-600 decoration-dotted underline-offset-4">
+                            {PLAYER_ATTRIBUTE_RULES.height.label}
+                          </Label>
+                        </TooltipTrigger>
+                        <TooltipContent className="max-w-xs border-slate-700 bg-slate-950 text-xs text-slate-200">
+                          {PLAYER_ATTRIBUTE_RULES.height.description}
+                        </TooltipContent>
+                      </Tooltip>
                       <span className="text-xs text-slate-400">50 pts / tier</span>
                     </div>
                     <div className="grid grid-cols-4 gap-2">
@@ -477,9 +498,16 @@ function OnboardingSquadWizard() {
                           return (
                             <div key={key} className="flex items-center justify-between gap-2">
                               <div>
-                                <div className="text-sm font-medium text-slate-200">
-                                  {rule.label}
-                                </div>
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <div className="inline-block cursor-help text-sm font-medium text-slate-200 underline decoration-slate-600 decoration-dotted underline-offset-4">
+                                      {rule.label}
+                                    </div>
+                                  </TooltipTrigger>
+                                  <TooltipContent className="max-w-xs border-slate-700 bg-slate-950 text-xs text-slate-200">
+                                    {rule.description}
+                                  </TooltipContent>
+                                </Tooltip>
                                 <div className="text-[11px] text-slate-400">
                                   Base {rule.initialValue} • {cost} pts/pt
                                 </div>
@@ -551,7 +579,7 @@ function OnboardingSquadWizard() {
                       onClick={() => {
                         setEditingPlayer(null);
                         setPlayerName("");
-                        setSelectedPositionGroup("Front Row");
+                        setSelectedPositionNumber(1);
                         setStats(getBaseStats());
                       }}
                     >
