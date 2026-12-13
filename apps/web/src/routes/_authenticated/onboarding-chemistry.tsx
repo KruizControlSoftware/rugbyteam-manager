@@ -92,10 +92,37 @@ function OnboardingChemistryPage() {
 
     setIsConfirming(true);
     try {
+      const nowIso = new Date().toISOString();
+
+      const initialTeamTimestamps = {
+        scrumCohesion: nowIso,
+        lineoutSynchronisation: nowIso,
+        halfbackLink: nowIso,
+        defensiveLineChemistry: nowIso,
+        setPieceRoutines: nowIso,
+        phasePlayStructure: nowIso,
+      };
+
+      const initialPlayerTimestamps = {
+        constitution: nowIso,
+        strength: nowIso,
+        speed: nowIso,
+        agility: nowIso,
+        stamina: nowIso,
+        handling: nowIso,
+        tackling: nowIso,
+        rucking: nowIso,
+        kicking: nowIso,
+        vision: nowIso,
+        composure: nowIso,
+        discipline: nowIso,
+        aggression: nowIso,
+      };
       const { errors } = await client.models.ManagerProfile.update({
         id: profile.id,
         ...parsed.data,
         isSquadInitialized: true,
+        lastTrainedSkills: JSON.stringify(initialTeamTimestamps),
       });
 
       if (errors?.length) {
@@ -109,6 +136,8 @@ function OnboardingChemistryPage() {
             availableTrainingPoints: 0,
             managerAttunement: 1,
             playerSynergies: JSON.stringify(buildInitialPlayerSynergies(playerId, playerIds)),
+            lastTrainedAttributes: JSON.stringify(initialPlayerTimestamps),
+            lastTrainedSynergies: JSON.stringify({}),
           }),
         ),
       );

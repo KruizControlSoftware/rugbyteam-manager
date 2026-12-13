@@ -847,7 +847,7 @@ export const VirtualPlayerSchema = z.object({
   aggression: stat0To100.default(75),
   energy: stat0To100.default(100),
   morale: stat0To100.default(0),
-  managerAttunement: AttunementLevelSchema.default(0),
+  managerAttunement: AttunementLevelSchema.default(1),
   playerSynergies: PlayerSynergyMapSchema.default({}),
   availableTrainingPoints: z.number().int().min(0).default(INITIAL_TRAINING_POINTS_POOL),
 });
