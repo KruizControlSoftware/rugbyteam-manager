@@ -73,6 +73,7 @@ function clamp(val: number, min: number, max: number): number {
 }
 
 const MS_PER_DAY = 86_400_000;
+const OVERNIGHT_SLEEP_ENERGY_RECOVERY = 12;
 
 function getElapsedGmtDays(lastProcessedGmtDate: string | null, todayGmtDate: string): number {
   if (!lastProcessedGmtDate) {
@@ -115,6 +116,7 @@ export function DailyTrainingBanner({
     try {
       const nowIso = new Date().toISOString();
       const totalDaysToProcess = getElapsedGmtDays(lastProcessedGmtDate, gmtDateStr);
+
       const optionMap = new Map(trainingOptions.map((o) => [o.id, o]));
 
       // Process all schedule entries covering days 1..dayOfWeek that haven't finished their due days yet
@@ -133,10 +135,16 @@ export function DailyTrainingBanner({
         }
       >();
 
+      // Step 1: Overnight sleep recovery for all elapsed nights before training starts
+      const sleepEnergyGain = OVERNIGHT_SLEEP_ENERGY_RECOVERY * totalDaysToProcess;
+
       for (const p of players) {
         const extra = playerExtrasMap[p.id];
         playerAcc.set(p.id, {
-          player: { ...p },
+          player: {
+            ...p,
+            energy: clamp(p.energy + sleepEnergyGain, 0, 100),
+          },
           attrTimestamps: { ...(extra?.attributes ?? {}) },
           synergyTimestamps: { ...(extra?.synergies ?? {}) },
           synergies: { ...(extra?.playerSynergies ?? {}) },
