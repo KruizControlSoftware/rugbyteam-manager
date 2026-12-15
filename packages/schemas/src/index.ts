@@ -150,4 +150,5 @@ export type SupportedLanguage = z.infer<typeof SupportedLanguageSchema>;
 export type TeamOnboardingInput = z.infer<typeof TeamOnboardingSchema>;
 
 export * from "./player.ts";
-export * from "./training.js";
+export * from "./training.ts";
+export * from "./season.ts";

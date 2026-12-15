@@ -3,6 +3,8 @@ import type { ClientSchema } from "@aws-amplify/backend";
 import { createInitialSquad } from "../functions/create-initial-squad/resource";
 import { createPlayer } from "../functions/create-player/resource";
 import { dailyNeglectDecay } from "../functions/daily-neglect-decay/resource";
+import { monthlySeasonRollover } from "../functions/monthly-season-rollover/resource";
+import { initializeFirstSeason } from "../functions/initialize-first-season/resource";
 
 const schema = a
   .schema({
@@ -13,7 +15,6 @@ const schema = a
         nationality: a.string().required(),
         preferredLanguage: a.string().required(),
         avatarKey: a.string(),
-        division: a.integer().default(1),
         budget: a.integer().default(500_000),
         isPlayersLocked: a.boolean().default(false),
         isSquadInitialized: a.boolean().default(false),
@@ -29,6 +30,8 @@ const schema = a
         currentTrainingDay: a.integer().default(1),
         lastProcessedGmtDate: a.string(), // e.g. '2026-12-13' (0:00 GMT daily check)
         lastDecayCheckedGmtDate: a.string(),
+        leagueLevel: a.integer().default(1), // 1 = Highest Tier
+        lastMonthlyRolloverMonth: a.string(), // e.g. '2026-12'
       })
       .authorization((allow) => [allow.owner(), allow.authenticated().to(["read"])]),
 
@@ -134,8 +137,60 @@ const schema = a
         status: a.string().default("scheduled"),
       })
       .authorization((allow) => [allow.owner()]),
+
+    BotTeam: a
+      .model({
+        seasonMonth: a.string().required(), // e.g. '2026-12'
+        leagueLevel: a.integer().required(),
+        name: a.string().required(),
+        roster: a.json().required(), // 15 virtual players generated from human min/max attributes per position
+      })
+      .authorization((allow) => [allow.authenticated().to(["read"])]),
+
+    Match: a
+      .model({
+        seasonMonth: a.string().required(),
+        competitionType: a.string().required(), // 'league' | 'cup' | 'challenge'
+        leagueLevel: a.integer(), // for league matches
+        cupLevel: a.integer(), // 1 = Top 16 cup, 2 = Next 16, etc.
+        cupRound: a.integer(), // 1 = R16 (Sat 1), 2 = QF (Sat 2), 3 = SF (Sat 3), 4 = Final (Sat 4)
+        matchDateGmt: a.string().required(), // 'YYYY-MM-DD'
+        homeTeamId: a.string().required(), // managerProfileId or botTeamId
+        homeTeamName: a.string().required(),
+        homeIsBot: a.boolean().default(false),
+        awayTeamId: a.string().required(),
+        awayTeamName: a.string().required(),
+        awayIsBot: a.boolean().default(false),
+        homeScore: a.integer(),
+        awayScore: a.integer(),
+        status: a.string().default("scheduled"), // 'scheduled' | 'completed'
+      })
+      .authorization((allow) => [allow.authenticated().to(["read"])]),
+
+    SeasonArchive: a
+      .model({
+        seasonMonth: a.string().required(), // e.g. '2026-11'
+        leagueLevel: a.integer().required(),
+        standings: a.json().required(), // Compact sorted array of final league table rows
+      })
+      .authorization((allow) => [allow.authenticated().to(["read"])]),
+
+    initializeFirstSeason: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+      })
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(initializeFirstSeason)),
   })
-  .authorization((allow) => [allow.resource(createPlayer), allow.resource(dailyNeglectDecay)]);
+  .authorization((allow) => [
+    allow.resource(createPlayer),
+    allow.resource(createInitialSquad),
+    allow.resource(dailyNeglectDecay),
+    allow.resource(monthlySeasonRollover),
+    allow.resource(initializeFirstSeason),
+  ]);
 
 export type Schema = ClientSchema<typeof schema>;
 

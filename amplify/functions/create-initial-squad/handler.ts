@@ -20,7 +20,7 @@ export const handler: Schema["registerTeam"]["functionHandler"] = async (event) 
     nationality: validated.nationality.toUpperCase(),
     preferredLanguage: validated.preferredLanguage,
     avatarKey: validated.avatarKey ?? null,
-    division: 1,
+    leagueLevel: 1,
     budget: 500_000,
     isSquadInitialized: false,
     createdAt: new Date().toISOString(),

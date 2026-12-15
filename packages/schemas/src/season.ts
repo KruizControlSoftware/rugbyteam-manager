@@ -1,0 +1,530 @@
+import { z } from "zod";
+import type { PositionGroup } from "./player.js";
+
+export const TEAMS_PER_LEAGUE = 11;
+export const TEAMS_PER_CUP = 16;
+
+const BOT_STARTING_XV_SLOTS: ReadonlyArray<{
+  slot: number;
+  roleLabel: string;
+  positionGroup: PositionGroup;
+}> = [
+  { slot: 1, roleLabel: "Loosehead Prop", positionGroup: "Front Row" },
+  { slot: 2, roleLabel: "Hooker", positionGroup: "Front Row" },
+  { slot: 3, roleLabel: "Tighthead Prop", positionGroup: "Front Row" },
+  { slot: 4, roleLabel: "Lock", positionGroup: "Second Row" },
+  { slot: 5, roleLabel: "Lock", positionGroup: "Second Row" },
+  { slot: 6, roleLabel: "Blindside Flanker", positionGroup: "Back Row" },
+  { slot: 7, roleLabel: "Openside Flanker", positionGroup: "Back Row" },
+  { slot: 8, roleLabel: "Number 8", positionGroup: "Back Row" },
+  { slot: 9, roleLabel: "Scrum-Half", positionGroup: "Halfbacks" },
+  { slot: 10, roleLabel: "Fly-Half", positionGroup: "Halfbacks" },
+  { slot: 11, roleLabel: "Left Wing", positionGroup: "Backs" },
+  { slot: 12, roleLabel: "Inside Centre", positionGroup: "Backs" },
+  { slot: 13, roleLabel: "Outside Centre", positionGroup: "Backs" },
+  { slot: 14, roleLabel: "Right Wing", positionGroup: "Backs" },
+  { slot: 15, roleLabel: "Fullback", positionGroup: "Fullback" },
+];
+
+export interface PromotionRelegationResult {
+  orderedHumanClubs: Array<HumanClubSeed>;
+  assignedLeagueByTeamId: Map<string, number>;
+  maxLeagueLevel: number;
+}
+export interface SeasonCalendarDates {
+  workdays20: Array<string>;
+  saturdays4: Array<string>;
+}
+
+export const LeagueStandingRowSchema = z.object({
+  teamId: z.string(),
+  teamName: z.string(),
+  isBot: z.boolean(),
+  leagueLevel: z.number().int().min(1),
+  rank: z.number().int().min(1).max(TEAMS_PER_LEAGUE),
+  played: z.number().int().min(0),
+  won: z.number().int().min(0),
+  drawn: z.number().int().min(0),
+  lost: z.number().int().min(0),
+  pointsFor: z.number().int().min(0),
+  pointsAgainst: z.number().int().min(0),
+  bonusPoints: z.number().int().min(0),
+  tablePoints: z.number().int().min(0),
+});
+export type LeagueStandingRow = z.infer<typeof LeagueStandingRowSchema>;
+
+export const ScheduledMatchFixtureSchema = z.object({
+  seasonMonth: z.string(),
+  competitionType: z.enum(["league", "cup", "challenge"]),
+  leagueLevel: z.number().int().min(1).optional(),
+  cupLevel: z.number().int().min(1).optional(),
+  cupRound: z.number().int().min(1).max(4).optional(),
+  matchDateGmt: z.string(), // 'YYYY-MM-DD'
+  homeTeamId: z.string(),
+  homeTeamName: z.string(),
+  homeIsBot: z.boolean(),
+  awayTeamId: z.string(),
+  awayTeamName: z.string(),
+  awayIsBot: z.boolean(),
+  homeScore: z.number().int().nullable(),
+  awayScore: z.number().int().nullable(),
+  status: z.enum(["scheduled", "completed"]),
+});
+export type ScheduledMatchFixture = z.infer<typeof ScheduledMatchFixtureSchema>;
+
+export interface HumanClubSeed {
+  teamId: string;
+  teamName: string;
+  previousLeagueLevel: number;
+  previousRank: number; // 1..11
+}
+
+/**
+ * Implements Rules A.1b, A.2a-c, A.3, and A.4a-e:
+ * - Orders human clubs by previous league level (1..N) and previous final rank (1..11)
+ * - Applies relegations (9th -> 10th -> 11th) unless at lowest level or target level has 11 human teams
+ * - Applies automatic promotions (1st, 2nd, 3rd) unless at Level 1
+ * - Applies fill-up promotions (4th -> 5th -> 6th -> 7th -> 8th) top-down if level above has < 11 teams
+ */
+export function resolveMonthlyPromotionRelegation(
+  clubs: ReadonlyArray<HumanClubSeed>,
+): PromotionRelegationResult {
+  const orderedHumanClubs = [...clubs].sort((a, b) => {
+    if (a.previousLeagueLevel !== b.previousLeagueLevel) {
+      return a.previousLeagueLevel - b.previousLeagueLevel;
+    }
+    return a.previousRank - b.previousRank;
+  });
+
+  const maxLeagueLevel = Math.max(1, ...orderedHumanClubs.map((c) => c.previousLeagueLevel));
+
+  const assignedLeague = new Map<string, number>();
+  for (const club of orderedHumanClubs) {
+    assignedLeague.set(club.teamId, club.previousLeagueLevel);
+  }
+
+  const countInLevel = (lvl: number): number => {
+    let count = 0;
+    for (const v of assignedLeague.values()) {
+      if (v === lvl) {
+        count += 1;
+      }
+    }
+    return count;
+  };
+
+  // 2a, 2b, 2c: Relegations (9th, then 10th, then 11th)
+  for (const rank of [9, 10, 11]) {
+    for (const club of orderedHumanClubs) {
+      if (club.previousRank !== rank) {
+        continue;
+      }
+      const currentLvl = assignedLeague.get(club.teamId) ?? club.previousLeagueLevel;
+      if (currentLvl >= maxLeagueLevel) {
+        continue;
+      }
+      if (countInLevel(currentLvl + 1) >= TEAMS_PER_LEAGUE) {
+        continue;
+      }
+      assignedLeague.set(club.teamId, currentLvl + 1);
+    }
+  }
+
+  // 3: Automatic promotions (1st, 2nd, 3rd)
+  for (const club of orderedHumanClubs) {
+    if (club.previousRank > 3) {
+      continue;
+    }
+    const currentLvl = assignedLeague.get(club.teamId) ?? club.previousLeagueLevel;
+    if (currentLvl <= 1) {
+      continue;
+    }
+    assignedLeague.set(club.teamId, currentLvl - 1);
+  }
+
+  // 4a-4e: Fill-up promotions top-down (Level 2 -> 1, Level 3 -> 2, etc.)
+  for (let lvl = 2; lvl <= maxLeagueLevel; lvl += 1) {
+    for (const rank of [4, 5, 6, 7, 8]) {
+      if (countInLevel(lvl - 1) >= TEAMS_PER_LEAGUE) {
+        break;
+      }
+      for (const club of orderedHumanClubs) {
+        if (club.previousLeagueLevel !== lvl || club.previousRank !== rank) {
+          continue;
+        }
+        if (countInLevel(lvl - 1) >= TEAMS_PER_LEAGUE) {
+          break;
+        }
+        assignedLeague.set(club.teamId, lvl - 1);
+      }
+    }
+  }
+
+  return {
+    orderedHumanClubs,
+    assignedLeagueByTeamId: assignedLeague,
+    maxLeagueLevel,
+  };
+}
+
+function randInt(min: number, max: number): number {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+/**
+ * Generates a 15-player bot roster whose attributes per position are randomized
+ * between the min and max values observed across all human teams.
+ */
+export function generateBotRosterFromHumanBounds(
+  humanPlayers: ReadonlyArray<{
+    positionGroup: PositionGroup;
+    constitution: number;
+    strength: number;
+    speed: number;
+    agility: number;
+    stamina: number;
+    handling: number;
+    tackling: number;
+    rucking: number;
+    kicking: number;
+    vision: number;
+    composure: number;
+    discipline: number;
+    aggression: number;
+  }>,
+  botIndex: number,
+) {
+  const attrKeys = [
+    "constitution",
+    "strength",
+    "speed",
+    "agility",
+    "stamina",
+    "handling",
+    "tackling",
+    "rucking",
+    "kicking",
+    "vision",
+    "composure",
+    "discipline",
+    "aggression",
+  ] as const;
+
+  return BOT_STARTING_XV_SLOTS.map((slot) => {
+    const matching = humanPlayers.filter((p) => p.positionGroup === slot.positionGroup);
+    const pool = matching.length > 0 ? matching : humanPlayers;
+
+    const stats: Record<string, number> = {};
+    for (const key of attrKeys) {
+      if (pool.length === 0) {
+        stats[key] = 45;
+      } else {
+        const vals = pool.map((p) => p[key]);
+        stats[key] = randInt(Math.min(...vals), Math.max(...vals));
+      }
+    }
+
+    return {
+      slot: slot.slot,
+      name: `Bot ${botIndex} #${slot.slot} (${slot.roleLabel})`,
+      positionGroup: slot.positionGroup,
+      ...stats,
+      energy: 100,
+      morale: 0,
+    };
+  });
+}
+
+/**
+ * Returns the first 20 GMT workdays (Mon-Fri) and first 4 GMT Saturdays of a given 'YYYY-MM' month.
+ */
+export function getSeasonCalendarDates(year: number, month1To12: number): SeasonCalendarDates {
+  const workdays20: Array<string> = [];
+  const saturdays4: Array<string> = [];
+
+  for (let day = 1; day <= 31; day += 1) {
+    const d = new Date(Date.UTC(year, month1To12 - 1, day));
+    if (d.getUTCMonth() !== month1To12 - 1) {
+      break;
+    }
+    const iso = d.toISOString().slice(0, 10);
+    const dow = d.getUTCDay(); // 0=Sun .. 6=Sat
+
+    if (dow >= 1 && dow <= 5 && workdays20.length < 20) {
+      workdays20.push(iso);
+    } else if (dow === 6 && saturdays4.length < 4) {
+      saturdays4.push(iso);
+    }
+  }
+
+  return { workdays20, saturdays4 };
+}
+
+function shuffleArray<T>(items: ReadonlyArray<T>): Array<T> {
+  const arr: Array<T> = [...items];
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j]!;
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
+/**
+ * Generates 20-match double round-robin league fixtures (10 workdays first half,
+ * 10 workdays mirrored home/away second half) for 11 teams.
+ */
+export function generateLeagueDoubleRoundRobin(params: {
+  seasonMonth: string;
+  leagueLevel: number;
+  teams: ReadonlyArray<{ id: string; name: string; isBot: boolean }>;
+  workdays20: ReadonlyArray<string>;
+}): Array<ScheduledMatchFixture> {
+  const { seasonMonth, leagueLevel, teams, workdays20 } = params;
+  const randomized = shuffleArray(teams);
+  // Add a BYE sentinel for 11-team circle method
+  const ring: Array<{ id: string; name: string; isBot: boolean } | null> = [...randomized, null];
+
+  const firstHalfRounds: Array<
+    Array<{
+      home: { id: string; name: string; isBot: boolean };
+      away: { id: string; name: string; isBot: boolean };
+    }>
+  > = [];
+
+  const n = ring.length; // 12
+  for (let round = 0; round < n - 1; round += 1) {
+    const pairings: Array<{
+      home: { id: string; name: string; isBot: boolean };
+      away: { id: string; name: string; isBot: boolean };
+    }> = [];
+
+    for (let i = 0; i < n / 2; i += 1) {
+      const t1 = ring[i];
+      const t2 = ring[n - 1 - i];
+      if (!t1 || !t2) {
+        continue;
+      } // BYE match
+      const swap = (round + i) % 2 === 1;
+      pairings.push({
+        home: swap ? t2 : t1,
+        away: swap ? t1 : t2,
+      });
+    }
+    firstHalfRounds.push(pairings);
+
+    // Rotate all except index 0
+    const fixed = ring[0]!;
+    const last = ring.pop()!;
+    ring.splice(1, 0, last);
+    ring[0] = fixed;
+  }
+
+  // Distribute 11 rounds across 10 workdays in first half, then mirror home/away in second 10 workdays
+  const first10Order = shuffleArray(firstHalfRounds);
+  const second10Order = shuffleArray(firstHalfRounds);
+  const fixtures: Array<ScheduledMatchFixture> = [];
+
+  first10Order.forEach((pairings, idx) => {
+    const dateStr = workdays20[idx % 10] ?? workdays20[0];
+    for (const p of pairings) {
+      fixtures.push({
+        seasonMonth,
+        competitionType: "league",
+        leagueLevel,
+        matchDateGmt: dateStr,
+        homeTeamId: p.home.id,
+        homeTeamName: p.home.name,
+        homeIsBot: p.home.isBot,
+        awayTeamId: p.away.id,
+        awayTeamName: p.away.name,
+        awayIsBot: p.away.isBot,
+        homeScore: null,
+        awayScore: null,
+        status: "scheduled",
+      });
+    }
+  });
+
+  second10Order.forEach((pairings, idx) => {
+    const dateStr = workdays20[10 + (idx % 10)] ?? workdays20[10];
+    for (const p of pairings) {
+      fixtures.push({
+        seasonMonth,
+        competitionType: "league",
+        leagueLevel,
+        matchDateGmt: dateStr,
+        homeTeamId: p.away.id,
+        homeTeamName: p.away.name,
+        homeIsBot: p.away.isBot,
+        awayTeamId: p.home.id,
+        awayTeamName: p.home.name,
+        awayIsBot: p.home.isBot,
+        homeScore: null,
+        awayScore: null,
+        status: "scheduled",
+      });
+    }
+  });
+  return fixtures;
+}
+
+/**
+ * Generates Round 1 (8 matches per 16-team cup tier) scheduled on the first Saturday of the month.
+ * Winners advance on Saturdays 2, 3, and 4 (Cup Final).
+ */
+export function generateCupOpeningRound(params: {
+  seasonMonth: string;
+  cupLevel: number;
+  teams16: ReadonlyArray<{ id: string; name: string; isBot: boolean }>;
+  firstSaturdayGmt: string;
+}): Array<ScheduledMatchFixture> {
+  const { seasonMonth, cupLevel, teams16, firstSaturdayGmt } = params;
+  const randomized = shuffleArray(teams16);
+  const fixtures: Array<ScheduledMatchFixture> = [];
+
+  for (let i = 0; i < randomized.length; i += 2) {
+    const home = randomized[i];
+    const away = randomized[i + 1];
+    if (!home || !away) {
+      continue;
+    }
+
+    fixtures.push({
+      seasonMonth,
+      competitionType: "cup",
+      cupLevel,
+      cupRound: 1,
+      matchDateGmt: firstSaturdayGmt,
+      homeTeamId: home.id,
+      homeTeamName: home.name,
+      homeIsBot: home.isBot,
+      awayTeamId: away.id,
+      awayTeamName: away.name,
+      awayIsBot: away.isBot,
+      homeScore: null,
+      awayScore: null,
+      status: "scheduled",
+    });
+  }
+
+  return fixtures;
+}
+
+// Append to packages/schemas/src/season.ts
+
+export function getRemainingSaturdaysInMonth(
+  year: number,
+  month1To12: number,
+  todayGmtDate: string,
+): Array<string> {
+  const remaining: Array<string> = [];
+  for (let day = 1; day <= 31; day += 1) {
+    const d = new Date(Date.UTC(year, month1To12 - 1, day));
+    if (d.getUTCMonth() !== month1To12 - 1) {
+      break;
+    }
+    const iso = d.toISOString().slice(0, 10);
+    if (d.getUTCDay() === 6 && iso >= todayGmtDate) {
+      remaining.push(iso);
+    }
+  }
+  return remaining;
+}
+
+/**
+ * Generates initial cup matches for the very first registered user based on
+ * how many Saturdays remain in the registration month (1..4).
+ */
+export function generateFirstUserCupFixtures(params: {
+  seasonMonth: string;
+  humanTeam: { id: string; name: string };
+  botTeams: ReadonlyArray<{ id: string; name: string }>;
+  remainingSaturdays: ReadonlyArray<string>;
+}): Array<ScheduledMatchFixture> {
+  const { seasonMonth, humanTeam, botTeams, remainingSaturdays } = params;
+  const count = remainingSaturdays.length;
+  if (count === 0) {
+    return [];
+  }
+
+  const shuffledBots = shuffleArray(botTeams);
+  const firstBot = shuffledBots[0];
+  if (!firstBot) {
+    return [];
+  }
+
+  let targetSaturday: string | undefined;
+  let cupRound: number;
+  let extraBotPairs: number;
+
+  if (count === 1) {
+    targetSaturday = remainingSaturdays[0];
+    cupRound = 4; // Final (1 match)
+    extraBotPairs = 0;
+  } else if (count === 2) {
+    targetSaturday = remainingSaturdays[0];
+    cupRound = 3; // Semi-Final (2 matches)
+    extraBotPairs = 1;
+  } else if (count === 3) {
+    targetSaturday = remainingSaturdays[0];
+    cupRound = 2; // Quarter-Final (4 matches)
+    extraBotPairs = 3;
+  } else {
+    // 4 (or more) Saturdays left: ignore the first Saturday and start Quarter-Finals on the second Saturday
+    targetSaturday = remainingSaturdays[1];
+    cupRound = 2; // Quarter-Final (4 matches)
+    extraBotPairs = 3;
+  }
+
+  if (!targetSaturday) {
+    return [];
+  }
+
+  const fixtures: Array<ScheduledMatchFixture> = [
+    {
+      seasonMonth,
+      competitionType: "cup",
+      cupLevel: 1,
+      cupRound,
+      matchDateGmt: targetSaturday,
+      homeTeamId: humanTeam.id,
+      homeTeamName: humanTeam.name,
+      homeIsBot: false,
+      awayTeamId: firstBot.id,
+      awayTeamName: firstBot.name,
+      awayIsBot: true,
+      homeScore: null,
+      awayScore: null,
+      status: "scheduled",
+    },
+  ];
+
+  for (let i = 0; i < extraBotPairs; i += 1) {
+    const botA = shuffledBots[1 + i * 2];
+    const botB = shuffledBots[2 + i * 2];
+    if (!botA || !botB) {
+      break;
+    }
+
+    fixtures.push({
+      seasonMonth,
+      competitionType: "cup",
+      cupLevel: 1,
+      cupRound,
+      matchDateGmt: targetSaturday,
+      homeTeamId: botA.id,
+      homeTeamName: botA.name,
+      homeIsBot: true,
+      awayTeamId: botB.id,
+      awayTeamName: botB.name,
+      awayIsBot: true,
+      homeScore: null,
+      awayScore: null,
+      status: "scheduled",
+    });
+  }
+
+  return fixtures;
+}

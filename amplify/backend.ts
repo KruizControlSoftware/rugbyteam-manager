@@ -6,6 +6,8 @@ import { storage } from "./storage/resource";
 import { createInitialSquad } from "./functions/create-initial-squad/resource";
 import { createPlayer } from "./functions/create-player/resource";
 import { dailyNeglectDecay } from "./functions/daily-neglect-decay/resource";
+import { monthlySeasonRollover } from "./functions/monthly-season-rollover/resource";
+import { initializeFirstSeason } from "./functions/initialize-first-season/resource";
 /**
  * @see https://docs.amplify.aws/react/build-a-backend/ to add storage, functions, and more
  */
@@ -16,4 +18,6 @@ defineBackend({
   createInitialSquad,
   createPlayer,
   dailyNeglectDecay,
+  monthlySeasonRollover,
+  initializeFirstSeason,
 });

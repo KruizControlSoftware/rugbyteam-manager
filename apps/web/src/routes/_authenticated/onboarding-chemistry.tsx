@@ -118,15 +118,27 @@ function OnboardingChemistryPage() {
         discipline: nowIso,
         aggression: nowIso,
       };
+
+      // 1. Mark the manager's squad as initialized
       const { errors } = await client.models.ManagerProfile.update({
         id: profile.id,
         ...parsed.data,
         isSquadInitialized: true,
         lastTrainedSkills: JSON.stringify(initialTeamTimestamps),
       });
-
       if (errors?.length) {
         throw new Error(errors[0]?.message ?? "Failed to save team chemistry.");
+      }
+
+      // 2. Initialize the first season (10 bots, League Div 1 fixtures, and Cup bracket)
+      //    if this is the very first registered manager in the active month
+      const responseFromFirstInit = await client.mutations.initializeFirstSeason({
+        managerProfileId: profile.id,
+      });
+      if (responseFromFirstInit?.errors?.length) {
+        throw new Error(
+          responseFromFirstInit.errors[0]?.message ?? "Failed to initialize the season.",
+        );
       }
 
       await Promise.all(
@@ -142,6 +154,7 @@ function OnboardingChemistryPage() {
         ),
       );
 
+      // 3. Navigate to the Manager Dashboard
       await navigate({ to: "/" });
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : "Could not finalize setup.");

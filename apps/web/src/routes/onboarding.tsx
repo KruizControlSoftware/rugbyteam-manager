@@ -123,7 +123,7 @@ function OnboardingPage() {
           nationality: String(initializedClub.nationality),
           preferredLanguage: value.preferredLanguage,
           avatarKey: uploadedAvatarKey,
-          division: Number(initializedClub.division ?? 1),
+          leagueLevel: Number(initializedClub.leagueLevel ?? 1),
           budget: Number(initializedClub.budget ?? 500_000),
           isSquadInitialized: false,
         });

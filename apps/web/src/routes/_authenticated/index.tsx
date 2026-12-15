@@ -16,6 +16,8 @@ import {
 
 import { DEFAULT_AVATAR_128 } from "@/lib/avatar";
 import {
+  LeagueStandingRowSchema,
+  ScheduledMatchFixtureSchema,
   TrainingScheduleEntrySchema,
   PlayerTrainingBenefitSchema,
   TeamTrainingBenefitSchema,
@@ -27,6 +29,7 @@ import {
   VirtualPlayerSchema,
 } from "@rugbyteam-manager/schemas";
 import type {
+  LeagueStandingRow,
   TrainingScheduleEntry,
   PlayerTrainingBenefit,
   TeamTrainingBenefit,
@@ -40,6 +43,8 @@ import { SquadRosterTable } from "@/components/SquadRosterTable";
 import { MatchdayLineupPitch } from "@/components/MatchdayLineupPitch";
 import { TrainingOptionManager } from "@/components/TrainingOptionManager";
 import { WeeklyTrainingScheduler } from "@/components/WeeklyTrainingScheduler";
+import { SeasonScheduleView } from "@/components/SeasonScheduleView";
+import type { ArchivedSeasonItem, SeasonMatchItem } from "@/components/SeasonScheduleView";
 
 const LANGUAGE_OPTIONS: ReadonlyArray<{ code: SupportedLanguage; label: string }> = [
   { code: "en", label: "English" },
@@ -74,6 +79,21 @@ function parsePlayerBenefit(raw: unknown): PlayerTrainingBenefit {
   }
   const parsed = PlayerTrainingBenefitSchema.safeParse(raw);
   return parsed.success ? parsed.data : {};
+}
+
+const StandingRowArraySchema = z.array(LeagueStandingRowSchema);
+
+function parseArchiveStandings(raw: unknown): Array<LeagueStandingRow> {
+  if (typeof raw === "string") {
+    try {
+      const parsed = StandingRowArraySchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : [];
+    } catch {
+      return [];
+    }
+  }
+  const parsed = StandingRowArraySchema.safeParse(raw);
+  return parsed.success ? parsed.data : [];
 }
 
 export const Route = createFileRoute("/_authenticated/")({
@@ -226,6 +246,54 @@ export const Route = createFileRoute("/_authenticated/")({
       return parsed.success ? [parsed.data] : [];
     });
 
+    const seasonMonth = new Date().toISOString().slice(0, 7);
+    const currentLeagueLevel = Number(rawProfile.leagueLevel ?? 1);
+
+    const [{ data: rawMatches }, { data: rawArchives }] = await Promise.all([
+      client.models.Match.list(),
+      client.models.SeasonArchive.list(),
+    ]);
+
+    const seasonMatches: Array<SeasonMatchItem> = rawMatches.flatMap((item) => {
+      if (String(item.seasonMonth ?? "") !== seasonMonth) {
+        return [];
+      }
+
+      const parsed = ScheduledMatchFixtureSchema.safeParse({
+        seasonMonth: String(item.seasonMonth),
+        competitionType: item.competitionType,
+        leagueLevel: typeof item.leagueLevel === "number" ? item.leagueLevel : undefined,
+        cupLevel: typeof item.cupLevel === "number" ? item.cupLevel : undefined,
+        cupRound: typeof item.cupRound === "number" ? item.cupRound : undefined,
+        matchDateGmt: String(item.matchDateGmt),
+        homeTeamId: String(item.homeTeamId),
+        homeTeamName: String(item.homeTeamName),
+        homeIsBot: Boolean(item.homeIsBot),
+        awayTeamId: String(item.awayTeamId),
+        awayTeamName: String(item.awayTeamName),
+        awayIsBot: Boolean(item.awayIsBot),
+        homeScore: typeof item.homeScore === "number" ? item.homeScore : null,
+        awayScore: typeof item.awayScore === "number" ? item.awayScore : null,
+        status: item.status === "completed" ? "completed" : "scheduled",
+      });
+
+      return parsed.success ? [{ id: String(item.id), ...parsed.data }] : [];
+    });
+
+    const seasonArchives: Array<ArchivedSeasonItem> = rawArchives
+      .map((arch) => ({
+        id: String(arch.id),
+        seasonMonth: String(arch.seasonMonth),
+        leagueLevel: Number(arch.leagueLevel ?? 1),
+        standings: parseArchiveStandings(arch.standings),
+      }))
+      .sort((a, b) => {
+        if (a.seasonMonth !== b.seasonMonth) {
+          return b.seasonMonth.localeCompare(a.seasonMonth);
+        }
+        return a.leagueLevel - b.leagueLevel;
+      });
+
     return {
       profile: {
         id: String(rawProfile.id),
@@ -233,7 +301,7 @@ export const Route = createFileRoute("/_authenticated/")({
         teamName: String(rawProfile.teamName),
         nationality: String(rawProfile.nationality),
         preferredLanguage: language,
-        division: Number(rawProfile.division ?? 1),
+        leagueLevel: Number(rawProfile.leagueLevel ?? 1),
         budget: Number(rawProfile.budget ?? 500_000),
         avatarUrl,
       },
@@ -242,14 +310,28 @@ export const Route = createFileRoute("/_authenticated/")({
       trainingOptions,
       currentWeek,
       scheduleEntries,
+      seasonMonth,
+      currentLeagueLevel,
+      seasonMatches,
+      seasonArchives,
     };
   },
   component: ManagerDashboard,
 });
 
 function ManagerDashboard() {
-  const { profile, players, teamSkills, trainingOptions, currentWeek, scheduleEntries } =
-    Route.useLoaderData();
+  const {
+    profile,
+    players,
+    teamSkills,
+    trainingOptions,
+    currentWeek,
+    scheduleEntries,
+    seasonMonth,
+    currentLeagueLevel,
+    seasonMatches,
+    seasonArchives,
+  } = Route.useLoaderData();
   const navigate = useNavigate();
   const router = useRouter();
 
@@ -309,7 +391,7 @@ function ManagerDashboard() {
                 </span>
               </div>
               <p className="mt-0.5 text-xs text-slate-400">
-                Nation: {profile.nationality} • Division {profile.division} • Budget: €
+                Nation: {profile.nationality} • Division {profile.leagueLevel} • Budget: €
                 {profile.budget.toLocaleString()}
               </p>
             </div>
@@ -398,6 +480,31 @@ function ManagerDashboard() {
           onSaved={() => {
             void router.invalidate();
           }}
+        />
+
+        <WeeklyTrainingScheduler
+          managerProfileId={profile.id}
+          currentWeek={currentWeek}
+          players={players}
+          trainingOptions={trainingOptions}
+          scheduleEntries={scheduleEntries}
+          onRefresh={() => {
+            void router.invalidate();
+          }}
+        />
+
+        <TrainingOptionManager
+          options={trainingOptions}
+          onRefresh={() => {
+            void router.invalidate();
+          }}
+        />
+        <SeasonScheduleView
+          myTeamId={profile.id}
+          currentLeagueLevel={currentLeagueLevel}
+          seasonMonth={seasonMonth}
+          matches={seasonMatches}
+          archives={seasonArchives}
         />
 
         <WeeklyTrainingScheduler
