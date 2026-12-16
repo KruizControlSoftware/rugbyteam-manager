@@ -2,6 +2,7 @@ import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import {
+  DEFAULT_MATCH_TIME_GMT,
   PositionGroupSchema,
   generateBotRosterFromHumanBounds,
   generateFirstUserCupFixtures,
@@ -10,6 +11,7 @@ import {
   getSeasonCalendarDates,
   hasRemainingSeasonDates,
   pickHighestPlacedBotId,
+  resolveFixtureKickoffTimeGmt,
 } from "@rugbyteam-manager/schemas";
 import type { PositionGroup } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/initialize-first-season";
@@ -20,6 +22,17 @@ const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env)
 Amplify.configure(resourceConfig, libraryOptions);
 
 const client = generateClient<Schema>();
+
+interface MatchTeamReplacementPayload {
+  id: string;
+  matchTimeGmt?: string;
+  homeTeamId?: string;
+  homeTeamName?: string;
+  homeIsBot?: boolean;
+  awayTeamId?: string;
+  awayTeamName?: string;
+  awayIsBot?: boolean;
+}
 
 interface MatchTeamReplacementPayload {
   id: string;
@@ -75,6 +88,16 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
   }
 
   const humanTeamName = String(profile.teamName ?? "Club");
+  const humanPreferredTimeGmt = String(profile.preferredMatchTimeGmt ?? DEFAULT_MATCH_TIME_GMT);
+
+  const preferredTimeByHumanId = new Map<string, string>();
+  preferredTimeByHumanId.set(managerProfileId, humanPreferredTimeGmt);
+  for (const h of allProfiles) {
+    preferredTimeByHumanId.set(
+      String(h.id),
+      String(h.preferredMatchTimeGmt ?? DEFAULT_MATCH_TIME_GMT),
+    );
+  }
 
   const seasonBots = allBots.filter((b) => String(b.seasonMonth ?? "") === seasonMonth);
   const seasonMatches = allMatches.filter((m) => String(m.seasonMonth ?? "") === seasonMonth);
@@ -132,6 +155,11 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
         id: String(m.id),
       };
 
+      const nextHomeIsBot = isHomeBot ? false : Boolean(m.homeIsBot);
+      const nextAwayIsBot = isAwayBot ? false : Boolean(m.awayIsBot);
+      const nextHomeId = isHomeBot ? managerProfileId : String(m.homeTeamId ?? "");
+      const nextAwayId = isAwayBot ? managerProfileId : String(m.awayTeamId ?? "");
+
       if (isHomeBot) {
         updatePayload.homeTeamId = managerProfileId;
         updatePayload.homeTeamName = humanTeamName;
@@ -142,6 +170,16 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
         updatePayload.awayTeamId = managerProfileId;
         updatePayload.awayTeamName = humanTeamName;
         updatePayload.awayIsBot = false;
+      }
+
+      // Only update kick-off time for matches starting tomorrow or later
+      if (String(m.matchDateGmt ?? "") > todayGmtDate) {
+        updatePayload.matchTimeGmt = resolveFixtureKickoffTimeGmt({
+          homeIsBot: nextHomeIsBot,
+          homePreferredTimeGmt: preferredTimeByHumanId.get(nextHomeId),
+          awayIsBot: nextAwayIsBot,
+          awayPreferredTimeGmt: preferredTimeByHumanId.get(nextAwayId),
+        });
       }
 
       await client.models.Match.update(updatePayload);
@@ -230,6 +268,7 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
     id: managerProfileId,
     name: humanTeamName,
     isBot: false,
+    preferredTimeGmt: humanPreferredTimeGmt,
   };
 
   // Schedule remaining championship league workdays from todayGmtDate onward

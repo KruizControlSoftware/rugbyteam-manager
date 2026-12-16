@@ -3,6 +3,7 @@ import type { PositionGroup } from "./player.js";
 
 export const TEAMS_PER_LEAGUE = 11;
 export const TEAMS_PER_CUP = 16;
+export const DEFAULT_MATCH_TIME_GMT = "19:00";
 
 const BOT_STARTING_XV_SLOTS: ReadonlyArray<{
   slot: number;
@@ -36,6 +37,57 @@ export interface SeasonCalendarDates {
   saturdays4: Array<string>;
 }
 
+export const MatchTimeGmtSchema = z
+  .string()
+  .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+  .default(DEFAULT_MATCH_TIME_GMT);
+
+export const ScheduledMatchFixtureSchema = z.object({
+  seasonMonth: z.string(),
+  competitionType: z.enum(["league", "cup", "challenge"]),
+  leagueLevel: z.number().int().min(1).optional(),
+  cupLevel: z.number().int().min(1).optional(),
+  cupRound: z.number().int().min(1).max(4).optional(),
+  matchDateGmt: z.string(), // 'YYYY-MM-DD'
+  matchTimeGmt: MatchTimeGmtSchema, // 'HH:mm' in 24h GMT
+  homeTeamId: z.string(),
+  homeTeamName: z.string(),
+  homeIsBot: z.boolean(),
+  awayTeamId: z.string(),
+  awayTeamName: z.string(),
+  awayIsBot: z.boolean(),
+  homeScore: z.number().int().nullable(),
+  awayScore: z.number().int().nullable(),
+  status: z.enum(["scheduled", "completed"]),
+});
+export type ScheduledMatchFixture = z.infer<typeof ScheduledMatchFixtureSchema>;
+
+export interface SeasonTeamEntry {
+  id: string;
+  name: string;
+  isBot: boolean;
+  preferredTimeGmt?: string;
+}
+
+export interface KickoffTimeResolutionParams {
+  homeIsBot: boolean;
+  homePreferredTimeGmt?: string | null;
+  awayIsBot: boolean;
+  awayPreferredTimeGmt?: string | null;
+}
+
+export function resolveFixtureKickoffTimeGmt(params: KickoffTimeResolutionParams): string {
+  const { homeIsBot, homePreferredTimeGmt, awayIsBot, awayPreferredTimeGmt } = params;
+
+  if (!homeIsBot && homePreferredTimeGmt) {
+    return homePreferredTimeGmt;
+  }
+  if (homeIsBot && !awayIsBot && awayPreferredTimeGmt) {
+    return awayPreferredTimeGmt;
+  }
+  return DEFAULT_MATCH_TIME_GMT;
+}
+
 export const LeagueStandingRowSchema = z.object({
   teamId: z.string(),
   teamName: z.string(),
@@ -52,25 +104,6 @@ export const LeagueStandingRowSchema = z.object({
   tablePoints: z.number().int().min(0),
 });
 export type LeagueStandingRow = z.infer<typeof LeagueStandingRowSchema>;
-
-export const ScheduledMatchFixtureSchema = z.object({
-  seasonMonth: z.string(),
-  competitionType: z.enum(["league", "cup", "challenge"]),
-  leagueLevel: z.number().int().min(1).optional(),
-  cupLevel: z.number().int().min(1).optional(),
-  cupRound: z.number().int().min(1).max(4).optional(),
-  matchDateGmt: z.string(), // 'YYYY-MM-DD'
-  homeTeamId: z.string(),
-  homeTeamName: z.string(),
-  homeIsBot: z.boolean(),
-  awayTeamId: z.string(),
-  awayTeamName: z.string(),
-  awayIsBot: z.boolean(),
-  homeScore: z.number().int().nullable(),
-  awayScore: z.number().int().nullable(),
-  status: z.enum(["scheduled", "completed"]),
-});
-export type ScheduledMatchFixture = z.infer<typeof ScheduledMatchFixtureSchema>;
 
 export interface HumanClubSeed {
   teamId: string;
@@ -278,26 +311,25 @@ function shuffleArray<T>(items: ReadonlyArray<T>): Array<T> {
 export function generateLeagueDoubleRoundRobin(params: {
   seasonMonth: string;
   leagueLevel: number;
-  teams: ReadonlyArray<{ id: string; name: string; isBot: boolean }>;
+  teams: ReadonlyArray<SeasonTeamEntry>;
   workdays20: ReadonlyArray<string>;
 }): Array<ScheduledMatchFixture> {
   const { seasonMonth, leagueLevel, teams, workdays20 } = params;
   const randomized = shuffleArray(teams);
-  // Add a BYE sentinel for 11-team circle method
-  const ring: Array<{ id: string; name: string; isBot: boolean } | null> = [...randomized, null];
+  const ring: Array<SeasonTeamEntry | null> = [...randomized, null];
 
   const firstHalfRounds: Array<
     Array<{
-      home: { id: string; name: string; isBot: boolean };
-      away: { id: string; name: string; isBot: boolean };
+      home: SeasonTeamEntry;
+      away: SeasonTeamEntry;
     }>
   > = [];
 
-  const n = ring.length; // 12
+  const n = ring.length;
   for (let round = 0; round < n - 1; round += 1) {
     const pairings: Array<{
-      home: { id: string; name: string; isBot: boolean };
-      away: { id: string; name: string; isBot: boolean };
+      home: SeasonTeamEntry;
+      away: SeasonTeamEntry;
     }> = [];
 
     for (let i = 0; i < n / 2; i += 1) {
@@ -305,7 +337,7 @@ export function generateLeagueDoubleRoundRobin(params: {
       const t2 = ring[n - 1 - i];
       if (!t1 || !t2) {
         continue;
-      } // BYE match
+      }
       const swap = (round + i) % 2 === 1;
       pairings.push({
         home: swap ? t2 : t1,
@@ -314,14 +346,12 @@ export function generateLeagueDoubleRoundRobin(params: {
     }
     firstHalfRounds.push(pairings);
 
-    // Rotate all except index 0
     const fixed = ring[0]!;
     const last = ring.pop()!;
     ring.splice(1, 0, last);
     ring[0] = fixed;
   }
 
-  // Distribute 11 rounds across 10 workdays in first half, then mirror home/away in second 10 workdays
   const first10Order = shuffleArray(firstHalfRounds);
   const second10Order = shuffleArray(firstHalfRounds);
   const fixtures: Array<ScheduledMatchFixture> = [];
@@ -334,6 +364,12 @@ export function generateLeagueDoubleRoundRobin(params: {
         competitionType: "league",
         leagueLevel,
         matchDateGmt: dateStr,
+        matchTimeGmt: resolveFixtureKickoffTimeGmt({
+          homeIsBot: p.home.isBot,
+          homePreferredTimeGmt: p.home.preferredTimeGmt,
+          awayIsBot: p.away.isBot,
+          awayPreferredTimeGmt: p.away.preferredTimeGmt,
+        }),
         homeTeamId: p.home.id,
         homeTeamName: p.home.name,
         homeIsBot: p.home.isBot,
@@ -355,6 +391,12 @@ export function generateLeagueDoubleRoundRobin(params: {
         competitionType: "league",
         leagueLevel,
         matchDateGmt: dateStr,
+        matchTimeGmt: resolveFixtureKickoffTimeGmt({
+          homeIsBot: p.away.isBot,
+          homePreferredTimeGmt: p.away.preferredTimeGmt,
+          awayIsBot: p.home.isBot,
+          awayPreferredTimeGmt: p.home.preferredTimeGmt,
+        }),
         homeTeamId: p.away.id,
         homeTeamName: p.away.name,
         homeIsBot: p.away.isBot,
@@ -367,6 +409,7 @@ export function generateLeagueDoubleRoundRobin(params: {
       });
     }
   });
+
   return fixtures;
 }
 
@@ -377,7 +420,7 @@ export function generateLeagueDoubleRoundRobin(params: {
 export function generateCupOpeningRound(params: {
   seasonMonth: string;
   cupLevel: number;
-  teams16: ReadonlyArray<{ id: string; name: string; isBot: boolean }>;
+  teams16: ReadonlyArray<SeasonTeamEntry>;
   firstSaturdayGmt: string;
 }): Array<ScheduledMatchFixture> {
   const { seasonMonth, cupLevel, teams16, firstSaturdayGmt } = params;
@@ -397,6 +440,12 @@ export function generateCupOpeningRound(params: {
       cupLevel,
       cupRound: 1,
       matchDateGmt: firstSaturdayGmt,
+      matchTimeGmt: resolveFixtureKickoffTimeGmt({
+        homeIsBot: home.isBot,
+        homePreferredTimeGmt: home.preferredTimeGmt,
+        awayIsBot: away.isBot,
+        awayPreferredTimeGmt: away.preferredTimeGmt,
+      }),
       homeTeamId: home.id,
       homeTeamName: home.name,
       homeIsBot: home.isBot,
@@ -412,34 +461,13 @@ export function generateCupOpeningRound(params: {
   return fixtures;
 }
 
-// Append to packages/schemas/src/season.ts
-
-export function getRemainingSaturdaysInMonth(
-  year: number,
-  month1To12: number,
-  todayGmtDate: string,
-): Array<string> {
-  const remaining: Array<string> = [];
-  for (let day = 1; day <= 31; day += 1) {
-    const d = new Date(Date.UTC(year, month1To12 - 1, day));
-    if (d.getUTCMonth() !== month1To12 - 1) {
-      break;
-    }
-    const iso = d.toISOString().slice(0, 10);
-    if (d.getUTCDay() === 6 && iso >= todayGmtDate) {
-      remaining.push(iso);
-    }
-  }
-  return remaining;
-}
-
 /**
  * Generates initial cup matches for the very first registered user based on
  * how many Saturdays remain in the registration month (1..4).
  */
 export function generateFirstUserCupFixtures(params: {
   seasonMonth: string;
-  humanTeam: { id: string; name: string };
+  humanTeam: { id: string; name: string; preferredTimeGmt?: string };
   botTeams: ReadonlyArray<{ id: string; name: string }>;
   remainingSaturdays: ReadonlyArray<string>;
 }): Array<ScheduledMatchFixture> {
@@ -461,20 +489,19 @@ export function generateFirstUserCupFixtures(params: {
 
   if (count === 1) {
     targetSaturday = remainingSaturdays[0];
-    cupRound = 4; // Final (1 match)
+    cupRound = 4;
     extraBotPairs = 0;
   } else if (count === 2) {
     targetSaturday = remainingSaturdays[0];
-    cupRound = 3; // Semi-Final (2 matches)
+    cupRound = 3;
     extraBotPairs = 1;
   } else if (count === 3) {
     targetSaturday = remainingSaturdays[0];
-    cupRound = 2; // Quarter-Final (4 matches)
+    cupRound = 2;
     extraBotPairs = 3;
   } else {
-    // 4 (or more) Saturdays left: ignore the first Saturday and start Quarter-Finals on the second Saturday
     targetSaturday = remainingSaturdays[1];
-    cupRound = 2; // Quarter-Final (4 matches)
+    cupRound = 2;
     extraBotPairs = 3;
   }
 
@@ -489,6 +516,11 @@ export function generateFirstUserCupFixtures(params: {
       cupLevel: 1,
       cupRound,
       matchDateGmt: targetSaturday,
+      matchTimeGmt: resolveFixtureKickoffTimeGmt({
+        homeIsBot: false,
+        homePreferredTimeGmt: humanTeam.preferredTimeGmt,
+        awayIsBot: true,
+      }),
       homeTeamId: humanTeam.id,
       homeTeamName: humanTeam.name,
       homeIsBot: false,
@@ -514,6 +546,7 @@ export function generateFirstUserCupFixtures(params: {
       cupLevel: 1,
       cupRound,
       matchDateGmt: targetSaturday,
+      matchTimeGmt: DEFAULT_MATCH_TIME_GMT,
       homeTeamId: botA.id,
       homeTeamName: botA.name,
       homeIsBot: true,
@@ -529,7 +562,24 @@ export function generateFirstUserCupFixtures(params: {
   return fixtures;
 }
 
-// Append to packages/schemas/src/season.ts
+export function getRemainingSaturdaysInMonth(
+  year: number,
+  month1To12: number,
+  todayGmtDate: string,
+): Array<string> {
+  const remaining: Array<string> = [];
+  for (let day = 1; day <= 31; day += 1) {
+    const d = new Date(Date.UTC(year, month1To12 - 1, day));
+    if (d.getUTCMonth() !== month1To12 - 1) {
+      break;
+    }
+    const iso = d.toISOString().slice(0, 10);
+    if (d.getUTCDay() === 6 && iso >= todayGmtDate) {
+      remaining.push(iso);
+    }
+  }
+  return remaining;
+}
 
 export function hasRemainingSeasonDates(
   year: number,

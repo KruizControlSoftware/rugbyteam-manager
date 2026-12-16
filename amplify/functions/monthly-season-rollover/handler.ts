@@ -2,6 +2,7 @@ import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import {
+  DEFAULT_MATCH_TIME_GMT,
   LastTrainedTimestampMapSchema,
   PositionGroupSchema,
   SynergyScoreMapSchema,
@@ -448,13 +449,25 @@ export const handler = async (): Promise<void> => {
     Number(monthStr ?? 12),
   );
 
+  const preferredTimeByProfileId = new Map<string, string>();
+  for (const profile of activeProfiles) {
+    preferredTimeByProfileId.set(
+      String(profile.id),
+      String(profile.preferredMatchTimeGmt ?? DEFAULT_MATCH_TIME_GMT),
+    );
+  }
   let botCounter = 1;
 
   // A.5 & A.8: Generate 11-team leagues and 20-match double round-robin schedules
   for (let lvl = 1; lvl <= maxLeagueLevel; lvl += 1) {
     const humansInLvl = orderedHumanClubs
       .filter((c) => (assignedLeagueByTeamId.get(c.teamId) ?? 1) === lvl)
-      .map((c) => ({ id: c.teamId, name: c.teamName, isBot: false }));
+      .map((c) => ({
+        id: c.teamId,
+        name: c.teamName,
+        isBot: false,
+        preferredTimeGmt: preferredTimeByProfileId.get(c.teamId) ?? DEFAULT_MATCH_TIME_GMT,
+      }));
 
     const botsNeeded = Math.max(0, TEAMS_PER_LEAGUE - humansInLvl.length);
     const createdBots: Array<{ id: string; name: string; isBot: boolean }> = [];
@@ -502,6 +515,7 @@ export const handler = async (): Promise<void> => {
       id: c.teamId,
       name: c.teamName,
       isBot: false,
+      preferredTimeGmt: preferredTimeByProfileId.get(c.teamId) ?? DEFAULT_MATCH_TIME_GMT,
     }));
 
     const totalCups = Math.ceil(cupEntries.length / TEAMS_PER_CUP);
@@ -530,6 +544,7 @@ export const handler = async (): Promise<void> => {
             id: String(botRecord.id),
             name: cupBotName,
             isBot: true,
+            preferredTimeGmt: DEFAULT_MATCH_TIME_GMT,
           });
         }
       }

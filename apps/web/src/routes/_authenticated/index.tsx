@@ -266,6 +266,7 @@ export const Route = createFileRoute("/_authenticated/")({
         cupLevel: typeof item.cupLevel === "number" ? item.cupLevel : undefined,
         cupRound: typeof item.cupRound === "number" ? item.cupRound : undefined,
         matchDateGmt: String(item.matchDateGmt),
+        matchTimeGmt: String(item.matchTimeGmt ?? "19:00"),
         homeTeamId: String(item.homeTeamId),
         homeTeamName: String(item.homeTeamName),
         homeIsBot: Boolean(item.homeIsBot),
@@ -301,6 +302,7 @@ export const Route = createFileRoute("/_authenticated/")({
         teamName: String(rawProfile.teamName),
         nationality: String(rawProfile.nationality),
         preferredLanguage: language,
+        preferredMatchTimeGmt: String(rawProfile.preferredMatchTimeGmt ?? "19:00"),
         leagueLevel: Number(rawProfile.leagueLevel ?? 1),
         budget: Number(rawProfile.budget ?? 500_000),
         avatarUrl,
@@ -503,8 +505,12 @@ function ManagerDashboard() {
           myTeamId={profile.id}
           currentLeagueLevel={currentLeagueLevel}
           seasonMonth={seasonMonth}
+          preferredMatchTimeGmt={profile.preferredMatchTimeGmt}
           matches={seasonMatches}
           archives={seasonArchives}
+          onRefresh={() => {
+            void router.invalidate();
+          }}
         />
 
         <WeeklyTrainingScheduler

@@ -5,6 +5,7 @@ import { createPlayer } from "../functions/create-player/resource";
 import { dailyNeglectDecay } from "../functions/daily-neglect-decay/resource";
 import { monthlySeasonRollover } from "../functions/monthly-season-rollover/resource";
 import { initializeFirstSeason } from "../functions/initialize-first-season/resource";
+import { updatePreferredMatchTime } from "../functions/update-preferred-match-time/resource";
 
 const schema = a
   .schema({
@@ -32,6 +33,7 @@ const schema = a
         lastDecayCheckedGmtDate: a.string(),
         leagueLevel: a.integer().default(1), // 1 = Highest Tier
         lastMonthlyRolloverMonth: a.string(), // e.g. '2026-12'
+        preferredMatchTimeGmt: a.string().default("19:00"), // 'HH:mm' in 24h GMT
       })
       .authorization((allow) => [allow.owner(), allow.authenticated().to(["read"])]),
 
@@ -155,6 +157,7 @@ const schema = a
         cupLevel: a.integer(), // 1 = Top 16 cup, 2 = Next 16, etc.
         cupRound: a.integer(), // 1 = R16 (Sat 1), 2 = QF (Sat 2), 3 = SF (Sat 3), 4 = Final (Sat 4)
         matchDateGmt: a.string().required(), // 'YYYY-MM-DD'
+        matchTimeGmt: a.string().default("19:00"), // 'HH:mm' in 24h GMT
         homeTeamId: a.string().required(), // managerProfileId or botTeamId
         homeTeamName: a.string().required(),
         homeIsBot: a.boolean().default(false),
@@ -183,6 +186,16 @@ const schema = a
       .returns(a.boolean())
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(initializeFirstSeason)),
+
+    updatePreferredMatchTime: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+        preferredMatchTimeGmt: a.string().required(),
+      })
+      .returns(a.string())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(updatePreferredMatchTime)),
   })
   .authorization((allow) => [
     allow.resource(createPlayer),
@@ -190,6 +203,7 @@ const schema = a
     allow.resource(dailyNeglectDecay),
     allow.resource(monthlySeasonRollover),
     allow.resource(initializeFirstSeason),
+    allow.resource(updatePreferredMatchTime),
   ]);
 
 export type Schema = ClientSchema<typeof schema>;

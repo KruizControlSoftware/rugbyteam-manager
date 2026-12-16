@@ -44,6 +44,32 @@ const RUGBY_NATIONS = [
   { code: "BE", name: "Belgium" },
 ] as const;
 
+const KICKOFF_TIME_OPTIONS_GMT: ReadonlyArray<string> = [
+  "01:00",
+  "02:00",
+  "03:00",
+  "04:00",
+  "05:00",
+  "06:00",
+  "07:00",
+  "08:00",
+  "09:00",
+  "10:00",
+  "11:00",
+  "12:00",
+  "13:00",
+  "14:00",
+  "15:00",
+  "16:00",
+  "17:00",
+  "18:00",
+  "19:00",
+  "20:00",
+  "21:00",
+  "22:00",
+  "23:00",
+];
+
 export const Route = createFileRoute("/onboarding")({
   beforeLoad: async () => {
     try {
@@ -65,6 +91,7 @@ function OnboardingPage() {
   const [serverError, setServerError] = useState<string | null>(null);
   const [avatarBlob, setAvatarBlob] = useState<Blob | null>(null);
   const [avatarPreviewUrl, setAvatarPreviewUrl] = useState<string>(DEFAULT_AVATAR_128);
+  const [preferredMatchTimeGmt, setPreferredMatchTimeGmt] = useState("19:00");
 
   const form = useForm({
     defaultValues: {
@@ -124,6 +151,7 @@ function OnboardingPage() {
           preferredLanguage: value.preferredLanguage,
           avatarKey: uploadedAvatarKey,
           leagueLevel: Number(initializedClub.leagueLevel ?? 1),
+          preferredMatchTimeGmt,
           budget: Number(initializedClub.budget ?? 500_000),
           isSquadInitialized: false,
         });
@@ -285,6 +313,31 @@ function OnboardingPage() {
                 </div>
               )}
             </form.Field>
+
+            {/* Preferred Match time in HH:mm GMT */}
+            <div>
+              <label
+                htmlFor="preferredMatchTimeGmt"
+                className="mb-1.5 block text-sm font-medium text-slate-300"
+              >
+                Preferred Home Kick-Off Time (GMT)
+              </label>
+              <select
+                id="preferredMatchTimeGmt"
+                value={preferredMatchTimeGmt}
+                onChange={(e) => setPreferredMatchTimeGmt(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
+              >
+                {KICKOFF_TIME_OPTIONS_GMT.map((slot) => (
+                  <option key={slot} value={slot}>
+                    {slot} GMT
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-xs text-slate-400">
+                Used for your home matches and away matches against computer-controlled clubs.
+              </p>
+            </div>
 
             {/* Preferred Interface Language */}
             <form.Field name="preferredLanguage">
