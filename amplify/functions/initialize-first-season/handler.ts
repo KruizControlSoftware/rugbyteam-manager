@@ -8,6 +8,8 @@ import {
   generateLeagueDoubleRoundRobin,
   getRemainingSaturdaysInMonth,
   getSeasonCalendarDates,
+  hasRemainingSeasonDates,
+  pickHighestPlacedBotId,
 } from "@rugbyteam-manager/schemas";
 import type { PositionGroup } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/initialize-first-season";
@@ -19,6 +21,16 @@ Amplify.configure(resourceConfig, libraryOptions);
 
 const client = generateClient<Schema>();
 
+interface MatchTeamReplacementPayload {
+  id: string;
+  homeTeamId?: string;
+  homeTeamName?: string;
+  homeIsBot?: boolean;
+  awayTeamId?: string;
+  awayTeamName?: string;
+  awayIsBot?: boolean;
+}
+
 export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async (event) => {
   const rawId = event.arguments.managerProfileId;
   if (typeof rawId !== "string" || rawId.length === 0) {
@@ -26,8 +38,16 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
   }
   const managerProfileId = rawId;
 
-  const [{ data: profile }, { data: existingMatches }, { data: allPlayers }] = await Promise.all([
+  const [
+    { data: profile },
+    { data: allProfiles },
+    { data: allBots },
+    { data: allMatches },
+    { data: allPlayers },
+  ] = await Promise.all([
     client.models.ManagerProfile.get({ id: managerProfileId }),
+    client.models.ManagerProfile.list(),
+    client.models.BotTeam.list(),
     client.models.Match.list(),
     client.models.Player.list(),
   ]);
@@ -39,15 +59,128 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
   const now = new Date();
   const todayGmtDate = now.toISOString().slice(0, 10); // 'YYYY-MM-DD'
   const seasonMonth = todayGmtDate.slice(0, 7); // 'YYYY-MM'
+  const [yearStr, monthStr] = seasonMonth.split("-");
+  const year = Number(yearStr ?? 2026);
+  const month1To12 = Number(monthStr ?? 12);
 
-  // Guard: if matches already exist for this season, do not re-initialize
-  const hasSeasonMatches = existingMatches.some((m) => String(m.seasonMonth ?? "") === seasonMonth);
-  if (hasSeasonMatches) {
+  // Idempotency guard: if this manager already has active season matches or was already placed this month
+  const alreadyInMatches = allMatches.some(
+    (m) =>
+      String(m.seasonMonth ?? "") === seasonMonth &&
+      (String(m.homeTeamId ?? "") === managerProfileId ||
+        String(m.awayTeamId ?? "") === managerProfileId),
+  );
+  if (alreadyInMatches || profile.lastMonthlyRolloverMonth === seasonMonth) {
     return true;
   }
 
-  const clubPlayers = allPlayers
-    .filter((p) => String(p.managerProfileId) === managerProfileId)
+  const humanTeamName = String(profile.teamName ?? "Club");
+
+  const seasonBots = allBots.filter((b) => String(b.seasonMonth ?? "") === seasonMonth);
+  const seasonMatches = allMatches.filter((m) => String(m.seasonMonth ?? "") === seasonMonth);
+  const activeHumans = allProfiles.filter(
+    (p) => p.isSquadInitialized && String(p.id) !== managerProfileId,
+  );
+
+  // Determine highest existing leagueLevel number (lowest division)
+  let maxExistingLevel = 0;
+  for (const h of activeHumans) {
+    maxExistingLevel = Math.max(maxExistingLevel, Number(h.leagueLevel ?? 1));
+  }
+  for (const b of seasonBots) {
+    maxExistingLevel = Math.max(maxExistingLevel, Number(b.leagueLevel ?? 1));
+  }
+
+  // Step 1: Search from lowest league level (highest number) up to Level 1 for a bot to replace
+  for (let lvl = maxExistingLevel; lvl >= 1; lvl -= 1) {
+    const botsInLvl = seasonBots.filter((b) => Number(b.leagueLevel ?? 1) === lvl);
+    if (botsInLvl.length === 0) {
+      continue;
+    }
+
+    const leagueMatchesInLvl = seasonMatches
+      .filter((m) => m.competitionType === "league" && Number(m.leagueLevel ?? 1) === lvl)
+      .map((m) => ({
+        homeTeamId: String(m.homeTeamId ?? ""),
+        awayTeamId: String(m.awayTeamId ?? ""),
+        homeScore: typeof m.homeScore === "number" ? m.homeScore : null,
+        awayScore: typeof m.awayScore === "number" ? m.awayScore : null,
+        status: typeof m.status === "string" ? m.status : null,
+      }));
+
+    const targetBotId = pickHighestPlacedBotId({
+      botIds: botsInLvl.map((b) => String(b.id)),
+      completedLeagueMatches: leagueMatchesInLvl,
+    });
+
+    if (!targetBotId) {
+      continue;
+    }
+
+    // Transfer all remaining scheduled matches (league & cup) from targetBotId to the new human team
+    for (const m of seasonMatches) {
+      if (m.status !== "scheduled") {
+        continue;
+      }
+      const isHomeBot = String(m.homeTeamId ?? "") === targetBotId;
+      const isAwayBot = String(m.awayTeamId ?? "") === targetBotId;
+      if (!isHomeBot && !isAwayBot) {
+        continue;
+      }
+
+      const updatePayload: MatchTeamReplacementPayload = {
+        id: String(m.id),
+      };
+
+      if (isHomeBot) {
+        updatePayload.homeTeamId = managerProfileId;
+        updatePayload.homeTeamName = humanTeamName;
+        updatePayload.homeIsBot = false;
+      }
+
+      if (isAwayBot) {
+        updatePayload.awayTeamId = managerProfileId;
+        updatePayload.awayTeamName = humanTeamName;
+        updatePayload.awayIsBot = false;
+      }
+
+      await client.models.Match.update(updatePayload);
+    }
+
+    // Delete replaced bot team and assign leagueLevel on ManagerProfile
+    await Promise.all([
+      client.models.BotTeam.delete({ id: targetBotId }),
+      client.models.ManagerProfile.update({
+        id: managerProfileId,
+        leagueLevel: lvl,
+        lastMonthlyRolloverMonth: seasonMonth,
+      }),
+    ]);
+
+    return true;
+  }
+
+  // Step 2: No bot teams exist in any existing league -> create new league level (maxExistingLevel + 1, or 1 for first user)
+  const newLeagueLevel = maxExistingLevel + 1;
+
+  // Late-month safeguard: if all championship & cup dates for this month have already passed,
+  // assign leagueLevel without scheduling season matches (user can play friendly matches until the 1st)
+  if (!hasRemainingSeasonDates(year, month1To12, todayGmtDate)) {
+    await client.models.ManagerProfile.update({
+      id: managerProfileId,
+      leagueLevel: newLeagueLevel,
+      lastMonthlyRolloverMonth: seasonMonth,
+    });
+    return true;
+  }
+
+  // Build attribute bounds from all initialized human squads (fallback to new manager's squad)
+  const humanPlayerBounds = allPlayers
+    .filter(
+      (p) =>
+        String(p.managerProfileId) === managerProfileId ||
+        activeHumans.some((h) => String(h.id) === String(p.managerProfileId)),
+    )
     .map((p) => {
       const parsedGroup = PositionGroupSchema.safeParse(p.positionGroup);
       const positionGroup: PositionGroup = parsedGroup.success ? parsedGroup.data : "Front Row";
@@ -70,16 +203,16 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
       };
     });
 
-  // 1. Generate 10 computer-controlled teams in League Level 1
+  // Seed 10 bot teams for the new league level
   const createdBots: Array<{ id: string; name: string; isBot: boolean }> = [];
 
   for (let i = 1; i <= 10; i += 1) {
-    const botName = `Division 1 XV #${i}`;
-    const roster = generateBotRosterFromHumanBounds(clubPlayers, i);
+    const botName = `Division ${newLeagueLevel} XV #${i}`;
+    const roster = generateBotRosterFromHumanBounds(humanPlayerBounds, i);
 
     const { data: botRecord } = await client.models.BotTeam.create({
       seasonMonth,
-      leagueLevel: 1,
+      leagueLevel: newLeagueLevel,
       name: botName,
       roster: JSON.stringify(roster),
     });
@@ -95,19 +228,15 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
 
   const humanTeam = {
     id: managerProfileId,
-    name: String(profile.teamName ?? "Club"),
+    name: humanTeamName,
     isBot: false,
   };
 
-  // 2. Generate 20-workday league schedule and ignore any workdays strictly before todayGmtDate
-  const [yearStr, monthStr] = seasonMonth.split("-");
-  const year = Number(yearStr ?? 2026);
-  const month1To12 = Number(monthStr ?? 12);
-
+  // Schedule remaining championship league workdays from todayGmtDate onward
   const { workdays20 } = getSeasonCalendarDates(year, month1To12);
   const allLeagueFixtures = generateLeagueDoubleRoundRobin({
     seasonMonth,
-    leagueLevel: 1,
+    leagueLevel: newLeagueLevel,
     teams: [humanTeam, ...createdBots],
     workdays20,
   });
@@ -118,7 +247,7 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
     await client.models.Match.create(fixture);
   }
 
-  // 3. Schedule initial Cup round based on remaining Saturdays (1..4) in this month
+  // Schedule initial cup bracket for this new division based on remaining Saturdays
   const remainingSaturdays = getRemainingSaturdaysInMonth(year, month1To12, todayGmtDate);
 
   const cupFixtures = generateFirstUserCupFixtures({
@@ -129,12 +258,15 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
   });
 
   for (const fixture of cupFixtures) {
-    await client.models.Match.create(fixture);
+    await client.models.Match.create({
+      ...fixture,
+      cupLevel: newLeagueLevel,
+    });
   }
 
   await client.models.ManagerProfile.update({
     id: managerProfileId,
-    leagueLevel: 1,
+    leagueLevel: newLeagueLevel,
     lastMonthlyRolloverMonth: seasonMonth,
   });
 

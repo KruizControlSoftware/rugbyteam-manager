@@ -528,3 +528,95 @@ export function generateFirstUserCupFixtures(params: {
 
   return fixtures;
 }
+
+// Append to packages/schemas/src/season.ts
+
+export function hasRemainingSeasonDates(
+  year: number,
+  month1To12: number,
+  todayGmtDate: string,
+): boolean {
+  const { workdays20 } = getSeasonCalendarDates(year, month1To12);
+  const hasUpcomingWorkday = workdays20.some((d) => d >= todayGmtDate);
+  if (hasUpcomingWorkday) {
+    return true;
+  }
+
+  const remainingSaturdays = getRemainingSaturdaysInMonth(year, month1To12, todayGmtDate);
+  // If 4 Saturdays remain, Saturday #1 is skipped so Saturday #2 is the playable date
+  return remainingSaturdays.length >= 1;
+}
+
+export function pickHighestPlacedBotId(params: {
+  botIds: ReadonlyArray<string>;
+  completedLeagueMatches: ReadonlyArray<{
+    homeTeamId: string;
+    awayTeamId: string;
+    homeScore: number | null;
+    awayScore: number | null;
+    status: string | null;
+  }>;
+}): string | undefined {
+  const { botIds, completedLeagueMatches } = params;
+  if (botIds.length === 0) {
+    return undefined;
+  }
+  if (botIds.length === 1) {
+    return botIds[0];
+  }
+
+  const stats = new Map<string, { points: number; diff: number; scored: number }>();
+  for (const id of botIds) {
+    stats.set(id, { points: 0, diff: 0, scored: 0 });
+  }
+
+  for (const m of completedLeagueMatches) {
+    if (m.status !== "completed") {
+      continue;
+    }
+    if (typeof m.homeScore !== "number" || typeof m.awayScore !== "number") {
+      continue;
+    }
+
+    const home = stats.get(m.homeTeamId);
+    const away = stats.get(m.awayTeamId);
+
+    if (home) {
+      home.diff += m.homeScore - m.awayScore;
+      home.scored += m.homeScore;
+      if (m.homeScore > m.awayScore) {
+        home.points += 4;
+      } else if (m.homeScore === m.awayScore) {
+        home.points += 2;
+      } else if (m.awayScore - m.homeScore <= 7) {
+        home.points += 1;
+      }
+    }
+
+    if (away) {
+      away.diff += m.awayScore - m.homeScore;
+      away.scored += m.awayScore;
+      if (m.awayScore > m.homeScore) {
+        away.points += 4;
+      } else if (m.awayScore === m.homeScore) {
+        away.points += 2;
+      } else if (m.homeScore - m.awayScore <= 7) {
+        away.points += 1;
+      }
+    }
+  }
+
+  const ranked = [...botIds].sort((a, b) => {
+    const sa = stats.get(a) ?? { points: 0, diff: 0, scored: 0 };
+    const sb = stats.get(b) ?? { points: 0, diff: 0, scored: 0 };
+    if (sb.points !== sa.points) {
+      return sb.points - sa.points;
+    }
+    if (sb.diff !== sa.diff) {
+      return sb.diff - sa.diff;
+    }
+    return sb.scored - sa.scored;
+  });
+
+  return ranked[0];
+}
