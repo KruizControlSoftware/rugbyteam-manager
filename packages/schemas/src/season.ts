@@ -58,7 +58,7 @@ export const ScheduledMatchFixtureSchema = z.object({
   awayIsBot: z.boolean(),
   homeScore: z.number().int().nullable(),
   awayScore: z.number().int().nullable(),
-  status: z.enum(["scheduled", "completed"]),
+  status: z.enum(["scheduled", "live", "completed"]),
 });
 export type ScheduledMatchFixture = z.infer<typeof ScheduledMatchFixtureSchema>;
 
@@ -669,4 +669,46 @@ export function pickHighestPlacedBotId(params: {
   });
 
   return ranked[0];
+}
+
+//  Temporary to facilitate testing of the daily, weekly and monthly cycles
+//  without having to determine and design the complex match simulations now
+export interface FakeMatchResult {
+  homeScore: 14 | 7;
+  awayScore: 14 | 7;
+  winnerTeamId: string;
+  winnerTeamName: string;
+  winnerIsBot: boolean;
+  winnerPreferredTimeGmt?: string;
+}
+
+export function generateFakeMatchResult(params: {
+  homeTeamId: string;
+  homeTeamName: string;
+  homeIsBot: boolean;
+  homePreferredTimeGmt?: string;
+  awayTeamId: string;
+  awayTeamName: string;
+  awayIsBot: boolean;
+  awayPreferredTimeGmt?: string;
+}): FakeMatchResult {
+  const homeWins = Math.random() < 0.5;
+  if (homeWins) {
+    return {
+      homeScore: 14,
+      awayScore: 7,
+      winnerTeamId: params.homeTeamId,
+      winnerTeamName: params.homeTeamName,
+      winnerIsBot: params.homeIsBot,
+      winnerPreferredTimeGmt: params.homePreferredTimeGmt,
+    };
+  }
+  return {
+    homeScore: 7,
+    awayScore: 14,
+    winnerTeamId: params.awayTeamId,
+    winnerTeamName: params.awayTeamName,
+    winnerIsBot: params.awayIsBot,
+    winnerPreferredTimeGmt: params.awayPreferredTimeGmt,
+  };
 }

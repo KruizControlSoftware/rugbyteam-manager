@@ -6,6 +6,9 @@ import { dailyNeglectDecay } from "../functions/daily-neglect-decay/resource";
 import { monthlySeasonRollover } from "../functions/monthly-season-rollover/resource";
 import { initializeFirstSeason } from "../functions/initialize-first-season/resource";
 import { updatePreferredMatchTime } from "../functions/update-preferred-match-time/resource";
+import { dailyMatchDispatcher } from "../functions/daily-match-dispatcher/resource";
+import { recordManagerHeartbeat } from "../functions/record-manager-heartbeat/resource";
+import { simulateSingleMatch } from "../functions/simulate-single-match/resource";
 
 const schema = a
   .schema({
@@ -34,6 +37,7 @@ const schema = a
         leagueLevel: a.integer().default(1), // 1 = Highest Tier
         lastMonthlyRolloverMonth: a.string(), // e.g. '2026-12'
         preferredMatchTimeGmt: a.string().default("19:00"), // 'HH:mm' in 24h GMT
+        lastActiveAtIso: a.string(), // ISO timestamp updated by dashboard heartbeat
       })
       .authorization((allow) => [allow.owner(), allow.authenticated().to(["read"])]),
 
@@ -166,7 +170,8 @@ const schema = a
         awayIsBot: a.boolean().default(false),
         homeScore: a.integer(),
         awayScore: a.integer(),
-        status: a.string().default("scheduled"), // 'scheduled' | 'completed'
+        status: a.enum(["scheduled", "live", "completed"]),
+        liveStartedAtIso: a.string(),
       })
       .authorization((allow) => [allow.authenticated().to(["read"])]),
 
@@ -196,6 +201,24 @@ const schema = a
       .returns(a.string())
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(updatePreferredMatchTime)),
+
+    recordManagerHeartbeat: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+      })
+      .returns(a.string())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(recordManagerHeartbeat)),
+
+    completeFakeMatch: a
+      .mutation()
+      .arguments({
+        matchId: a.id().required(),
+      })
+      .returns(a.json())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(simulateSingleMatch)),
   })
   .authorization((allow) => [
     allow.resource(createPlayer),
@@ -204,6 +227,9 @@ const schema = a
     allow.resource(monthlySeasonRollover),
     allow.resource(initializeFirstSeason),
     allow.resource(updatePreferredMatchTime),
+    allow.resource(recordManagerHeartbeat),
+    allow.resource(simulateSingleMatch),
+    allow.resource(dailyMatchDispatcher),
   ]);
 
 export type Schema = ClientSchema<typeof schema>;

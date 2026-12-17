@@ -9,6 +9,7 @@ catalogMode: prefer
 catalog:
   "@aws-amplify/backend": ^1.25.1
   "@aws-amplify/backend-cli": ^1.10.1
+  "@aws-sdk/client-sfn": ^3.1191.0
   "@rugbyteam-manager/schemas": workspace:*
   "@rugbyteam-manager/sim-engine": workspace:*
   "@tailwindcss/vite": ^4.1.18

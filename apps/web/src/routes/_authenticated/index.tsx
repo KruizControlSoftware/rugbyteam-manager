@@ -44,6 +44,7 @@ import { MatchdayLineupPitch } from "@/components/MatchdayLineupPitch";
 import { TrainingOptionManager } from "@/components/TrainingOptionManager";
 import { WeeklyTrainingScheduler } from "@/components/WeeklyTrainingScheduler";
 import { SeasonScheduleView } from "@/components/SeasonScheduleView";
+import { LiveMatchWindow } from "#/components/LiveMatchWindow";
 import type { ArchivedSeasonItem, SeasonMatchItem } from "@/components/SeasonScheduleView";
 
 const LANGUAGE_OPTIONS: ReadonlyArray<{ code: SupportedLanguage; label: string }> = [
@@ -275,7 +276,8 @@ export const Route = createFileRoute("/_authenticated/")({
         awayIsBot: Boolean(item.awayIsBot),
         homeScore: typeof item.homeScore === "number" ? item.homeScore : null,
         awayScore: typeof item.awayScore === "number" ? item.awayScore : null,
-        status: item.status === "completed" ? "completed" : "scheduled",
+        status:
+          item.status === "completed" ? "completed" : item.status === "live" ? "live" : "scheduled",
       });
 
       return parsed.success ? [{ id: String(item.id), ...parsed.data }] : [];
@@ -374,6 +376,13 @@ function ManagerDashboard() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
+      <LiveMatchWindow
+        myTeamId={profile.id}
+        matches={seasonMatches}
+        onMatchCompleted={() => {
+          void router.invalidate();
+        }}
+      />{" "}
       <header className="border-b border-slate-800 bg-slate-900/80 px-6 py-4">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4">
           {/* Club Identity + 128x128 Avatar */}
@@ -438,7 +447,6 @@ function ManagerDashboard() {
           </div>
         </div>
       </header>
-
       <main className="mx-auto grid max-w-6xl gap-6 p-6 md:grid-cols-3">
         <Card className="border-slate-800 bg-slate-900 text-slate-100">
           <CardHeader>
