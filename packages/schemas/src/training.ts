@@ -694,7 +694,7 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
  */
 export const LastTrainedTimestampMapSchema = z.record(z.string(), z.string());
 export type LastTrainedTimestampMap = z.infer<typeof LastTrainedTimestampMapSchema>;
-export const SynergyScoreMapSchema = z.record(z.string(), z.number());
+export const SynergyScoreMapSchema = z.record(z.string(), z.number().int().min(0).max(100));
 export type SynergyScoreMap = z.infer<typeof SynergyScoreMapSchema>;
 
 // Append / update in packages/schemas/src/training.ts
@@ -738,6 +738,14 @@ export function getGmtDayInfo(now: Date = new Date()): GmtDayInfo {
   const utcDay = now.getUTCDay(); // 0 = Sun, 1 = Mon .. 6 = Sat
   const dayOfWeek = utcDay === 0 ? 7 : utcDay;
   return { gmtDateStr, dayOfWeek };
+}
+
+/** Returns the Monday UTC date for the week containing `now`. */
+export function getGmtWeekStartDate(now: Date = new Date()): string {
+  const monday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const daysSinceMonday = (monday.getUTCDay() + 6) % 7;
+  monday.setUTCDate(monday.getUTCDate() - daysSinceMonday);
+  return monday.toISOString().slice(0, 10);
 }
 
 /**
@@ -883,8 +891,12 @@ export function evaluatePlayerNeglectDecay(
   now: Date = new Date(),
 ): PlayerDecayResult {
   const updatedAttributes = { ...currentAttributes };
-  const updatedSynergies = { ...currentSynergies };
-  let hasChanges = false;
+  const updatedSynergies = Object.fromEntries(
+    Object.entries(currentSynergies).map(([id, value]) => [id, Math.max(0, Math.min(100, value))]),
+  );
+  let hasChanges = Object.entries(currentSynergies).some(
+    ([id, value]) => updatedSynergies[id] !== value,
+  );
 
   for (const attr of DECAYABLE_PLAYER_ATTRIBUTES) {
     const current = updatedAttributes[attr];

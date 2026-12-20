@@ -9,6 +9,7 @@
     "dev": "vp dev --port 3000",
     "generate-routes": "vp build",
     "build": "vp build",
+    "test": "vp test --config vitest.config.ts --api=false",
     "preview": "vp preview"
   },
   "dependencies": {

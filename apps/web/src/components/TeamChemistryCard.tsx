@@ -1,9 +1,11 @@
 import { TEAM_SKILL_RULES } from "@rugbyteam-manager/schemas";
 import type { TeamChemistryInput, TeamSkillKey } from "@rugbyteam-manager/schemas";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 interface TeamChemistryCardProps {
   skills: TeamChemistryInput;
+  asOfDescription: string;
 }
 
 const GROUPS: ReadonlyArray<{
@@ -20,14 +22,14 @@ const GROUPS: ReadonlyArray<{
   },
 ];
 
-export function TeamChemistryCard({ skills }: TeamChemistryCardProps) {
+export function TeamChemistryCard({ skills, asOfDescription }: TeamChemistryCardProps) {
   return (
     <Card className="border-slate-800 bg-slate-900 text-slate-100">
       <CardHeader className="border-b border-slate-800 pb-4">
         <CardTitle className="text-xl font-bold">Team Chemistry &amp; Tactical Mastery</CardTitle>
         <CardDescription className="text-slate-400">
           Collective unit synergy and tactical system familiarity (0–100). Increases through team
-          training and match play.
+          training and match play. {asOfDescription}
         </CardDescription>
       </CardHeader>
 
@@ -60,7 +62,19 @@ export function TeamChemistryCard({ skills }: TeamChemistryCardProps) {
                       />
                     </div>
 
-                    <p className="text-[11px] text-slate-400">{rule.description}</p>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          className="text-left text-[11px] text-sky-300 underline decoration-dotted underline-offset-2"
+                        >
+                          What this measures
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent className="max-w-xs border-slate-700 bg-slate-950 text-xs text-slate-200">
+                        {rule.description}
+                      </TooltipContent>
+                    </Tooltip>
                   </div>
                 );
               })}

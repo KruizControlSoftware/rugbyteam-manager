@@ -280,10 +280,19 @@ export const PLAYER_ATTRIBUTE_RULES = {
     label: "Morale",
     category: "Dynamic Skill",
     description:
-      "Current confidence and mental state (-50 to +50), shaped by match results, selection, and club atmosphere.",
+      "Current confidence and mental state (0–100), shaped by match results, selection, and club atmosphere.",
     min: 0,
     max: 100,
     initialValue: 0,
+    pointCost: null,
+  },
+  managerAttunement: {
+    label: "Manager Rapport",
+    category: "Dynamic Skill",
+    description: "The manager's relationship with the player, measured from 0 to 100.",
+    min: 0,
+    max: 100,
+    initialValue: 50,
     pointCost: null,
   },
   availableTrainingPoints: {
@@ -665,27 +674,76 @@ export function isPlayerSuitableForPosition(
   return true;
 }
 
-export const AttunementLevelSchema = z.union([
-  z.literal(0),
-  z.literal(1),
-  z.literal(2),
-  z.literal(3),
-]);
+export const AttunementLevelSchema = z
+  .number()
+  .int()
+  .min(0)
+  .max(100)
+  .describe("Attunement or teammate synergy score from 0 to 100.");
+
+export function normalizeAttunementScore(value: unknown, fallback = 50): number {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    (typeof value === "string" && value.trim() === "")
+  ) {
+    return fallback;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.round(parsed))) : fallback;
+}
 
 export type AttunementLevel = z.infer<typeof AttunementLevelSchema>;
 
-export const ATTUNEMENT_LABELS: Record<AttunementLevel, string> = {
-  0: "Poor",
-  1: "Average",
-  2: "Good",
-  3: "Excellent",
-};
+export function getAttunementLabel(value: number): string {
+  if (value < 25) {
+    return "Poor";
+  }
+  if (value < 50) {
+    return "Developing";
+  }
+  if (value < 75) {
+    return "Good";
+  }
+  return "Excellent";
+}
 
-export const PlayerSynergyMapSchema = z.record(z.string(), AttunementLevelSchema);
+export const PlayerSynergyMapSchema = z
+  .record(z.string(), AttunementLevelSchema)
+  .describe("Each teammate's synergy score, from 0 to 100.");
 export type PlayerSynergyMap = z.infer<typeof PlayerSynergyMapSchema>;
 
+export function normalizePlayerSynergyMap(value: unknown): PlayerSynergyMap {
+  let candidate: unknown = value;
+  if (typeof candidate === "string") {
+    try {
+      candidate = JSON.parse(candidate) as unknown;
+    } catch {
+      return {};
+    }
+  }
+  if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
+    return {};
+  }
+  return Object.fromEntries(
+    Object.entries(candidate).flatMap(([id, score]) => {
+      if (
+        score === null ||
+        score === undefined ||
+        typeof score === "boolean" ||
+        (typeof score === "string" && score.trim() === "")
+      ) {
+        return [];
+      }
+      const parsed = Number(score);
+      return Number.isFinite(parsed) ? [[id, Math.max(0, Math.min(100, Math.round(parsed)))]] : [];
+    }),
+  );
+}
+
 /**
- * Builds an initial player-to-player synergy map where every teammate starts at 1 ("Average").
+ * Builds an initial player-to-player synergy map where every teammate starts at 1/100.
  */
 export function buildInitialPlayerSynergies(
   playerId: string,
@@ -847,7 +905,7 @@ export const VirtualPlayerSchema = z.object({
   aggression: stat0To100.default(75),
   energy: stat0To100.default(100),
   morale: stat0To100.default(0),
-  managerAttunement: AttunementLevelSchema.default(1),
+  managerAttunement: AttunementLevelSchema.default(50),
   playerSynergies: PlayerSynergyMapSchema.default({}),
   availableTrainingPoints: z.number().int().min(0).default(INITIAL_TRAINING_POINTS_POOL),
 });

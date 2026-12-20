@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { generateClient } from "aws-amplify/data";
-import type { Schema } from "../../../../amplify/data/resource";
+import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import type { SeasonMatchItem } from "./SeasonScheduleView";
-
-const client = generateClient<Schema>();
 
 interface TacticalInstruction {
   id: string;
@@ -81,6 +78,10 @@ function formatMmSs(totalSeconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+const COUNTDOWN_WINDOW_MS = 5 * 60 * 1000;
+const LIVE_MATCH_WINDOW_MS = 4 * 60 * 1000;
+const PRESENCE_HEARTBEAT_INTERVAL_MS = 90 * 1000;
+
 export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMatchWindowProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -109,30 +110,170 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
   const draggingAxisRef = useRef<"horizontal" | "vertical" | null>(null);
   const triggeredMatchIdsRef = useRef<Set<string>>(new Set());
 
-  // 1-second tick for countdown & match trigger
-  useEffect(() => {
-    const interval = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-    return () => {
-      window.clearInterval(interval);
-    };
-  }, []);
+  const nextScheduledKickoffMs = useMemo(() => {
+    return matches
+      .filter(
+        (match) =>
+          match.status === "scheduled" &&
+          (match.homeTeamId === myTeamId || match.awayTeamId === myTeamId),
+      )
+      .map(parseMatchKickoffMs)
+      .filter((kickoffMs) => kickoffMs > nowMs)
+      .sort((left, right) => left - right)[0];
+  }, [matches, myTeamId, nowMs]);
 
-  // 60-second online presence heartbeat so server knows manager is online
+  // Keep the countdown precise near kickoff and sleep for the rest of the day.
   useEffect(() => {
-    void client.mutations.recordManagerHeartbeat({
-      managerProfileId: myTeamId,
-    });
-    const heartbeat = window.setInterval(() => {
-      void client.mutations.recordManagerHeartbeat({
-        managerProfileId: myTeamId,
-      });
-    }, 60_000);
-    return () => {
-      window.clearInterval(heartbeat);
+    let timeout: number | undefined;
+    let interval: number | undefined;
+
+    const clearTimers = () => {
+      if (timeout !== undefined) {
+        window.clearTimeout(timeout);
+        timeout = undefined;
+      }
+      if (interval !== undefined) {
+        window.clearInterval(interval);
+        interval = undefined;
+      }
     };
-  }, [myTeamId]);
+
+    const updateClock = () => setNowMs(Date.now());
+
+    const configureClock = () => {
+      clearTimers();
+      updateClock();
+
+      if (
+        document.visibilityState !== "visible" ||
+        activeMatchId !== null ||
+        nextScheduledKickoffMs === undefined
+      ) {
+        return;
+      }
+
+      const remainingMs = nextScheduledKickoffMs - Date.now();
+      if (remainingMs > COUNTDOWN_WINDOW_MS) {
+        timeout = window.setTimeout(configureClock, remainingMs - COUNTDOWN_WINDOW_MS);
+        return;
+      }
+
+      if (remainingMs > 0) {
+        interval = window.setInterval(() => {
+          const currentMs = Date.now();
+          setNowMs(currentMs);
+          if (currentMs >= nextScheduledKickoffMs && interval !== undefined) {
+            window.clearInterval(interval);
+            interval = undefined;
+          }
+        }, 1000);
+      }
+    };
+
+    configureClock();
+    document.addEventListener("visibilitychange", configureClock);
+    window.addEventListener("pageshow", configureClock);
+    return () => {
+      clearTimers();
+      document.removeEventListener("visibilitychange", configureClock);
+      window.removeEventListener("pageshow", configureClock);
+    };
+  }, [activeMatchId, nextScheduledKickoffMs]);
+
+  const presenceWindowEndsAtMs = useMemo(() => {
+    const currentMs = nowMs;
+    let latestEndMs: number | undefined;
+    for (const match of matches) {
+      if (match.homeTeamId !== myTeamId && match.awayTeamId !== myTeamId) {
+        continue;
+      }
+      const kickoffMs = parseMatchKickoffMs(match);
+      const endMs = kickoffMs + LIVE_MATCH_WINDOW_MS;
+      const startMs = kickoffMs - COUNTDOWN_WINDOW_MS;
+      if (
+        (match.status === "scheduled" || match.status === "live") &&
+        currentMs >= startMs &&
+        currentMs <= endMs
+      ) {
+        latestEndMs = Math.max(latestEndMs ?? endMs, endMs);
+      }
+    }
+    return latestEndMs;
+  }, [matches, myTeamId, nowMs]);
+
+  // Presence only matters to the hourly dispatcher around an actual match.
+  useEffect(() => {
+    if (presenceWindowEndsAtMs === undefined) {
+      return;
+    }
+
+    let inFlight = false;
+    let disposed = false;
+    let heartbeat: number | undefined;
+    const presenceDeadline = window.setTimeout(
+      () => {
+        disposed = true;
+        if (heartbeat !== undefined) {
+          window.clearInterval(heartbeat);
+          heartbeat = undefined;
+        }
+      },
+      Math.max(0, presenceWindowEndsAtMs - Date.now()),
+    );
+
+    const sendHeartbeat = async () => {
+      if (
+        inFlight ||
+        disposed ||
+        Date.now() >= presenceWindowEndsAtMs ||
+        document.visibilityState !== "visible"
+      ) {
+        return;
+      }
+      inFlight = true;
+      try {
+        const client = await loadAmplifyDataClient();
+        const result = await client.mutations.recordManagerHeartbeat({
+          managerProfileId: myTeamId,
+        });
+        if (!disposed && result.errors?.length) {
+          console.error("Could not record manager heartbeat:", result.errors[0]?.message);
+        }
+      } catch (error) {
+        if (!disposed) {
+          console.error("Could not record manager heartbeat:", error);
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const startVisibleHeartbeat = () => {
+      if (document.visibilityState !== "visible" || Date.now() >= presenceWindowEndsAtMs) {
+        if (heartbeat !== undefined) {
+          window.clearInterval(heartbeat);
+          heartbeat = undefined;
+        }
+        return;
+      }
+
+      if (heartbeat === undefined) {
+        void sendHeartbeat();
+        heartbeat = window.setInterval(() => void sendHeartbeat(), PRESENCE_HEARTBEAT_INTERVAL_MS);
+      }
+    };
+
+    startVisibleHeartbeat();
+    document.addEventListener("visibilitychange", startVisibleHeartbeat);
+    return () => {
+      disposed = true;
+      window.clearTimeout(presenceDeadline);
+      document.removeEventListener("visibilitychange", startVisibleHeartbeat);
+      if (heartbeat !== undefined) {
+        window.clearInterval(heartbeat);
+      }
+    };
+  }, [myTeamId, presenceWindowEndsAtMs]);
 
   // Find next upcoming match (within 5 minutes) or currently live match
   const candidateMatch = useMemo(() => {
@@ -176,15 +317,39 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
         return;
       }
       triggeredMatchIdsRef.current.add(match.id);
+      if (triggeredMatchIdsRef.current.size > 100) {
+        const oldestMatchId = triggeredMatchIdsRef.current.values().next().value;
+        if (oldestMatchId) {
+          triggeredMatchIdsRef.current.delete(oldestMatchId);
+        }
+      }
 
       setActiveMatchId(match.id);
       setIsModalOpen(true);
       setHasDismissedFinishedBanner(false);
 
       // Immediate fake match presentation: set timer to 4:00 & show 14-7 or 7-14
-      const homeWins = Math.random() < 0.5;
-      const homeScore = homeWins ? 14 : 7;
-      const awayScore = homeWins ? 7 : 14;
+      const client = await loadAmplifyDataClient();
+      const { data: result, errors } = await client.mutations.completeFakeMatch({
+        matchId: match.id,
+      });
+      if (errors?.length || !result) {
+        throw new Error(errors?.[0]?.message ?? "Match simulation failed.");
+      }
+      const parsedResult: unknown = typeof result === "string" ? JSON.parse(result) : result;
+      if (
+        typeof parsedResult !== "object" ||
+        parsedResult === null ||
+        !("homeScore" in parsedResult) ||
+        !("awayScore" in parsedResult) ||
+        typeof parsedResult.homeScore !== "number" ||
+        typeof parsedResult.awayScore !== "number"
+      ) {
+        throw new Error("Match simulation returned an invalid score.");
+      }
+      const homeScore = parsedResult.homeScore;
+      const awayScore = parsedResult.awayScore;
+      const homeWins = homeScore > awayScore;
       const winnerName = homeWins ? match.homeTeamName : match.awayTeamName;
       const loserName = homeWins ? match.awayTeamName : match.homeTeamName;
 
@@ -225,9 +390,6 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
       ]);
       setIsMatchFinished(true);
 
-      await client.mutations.completeFakeMatch({
-        matchId: match.id,
-      });
       onMatchCompleted();
     },
     [onMatchCompleted],

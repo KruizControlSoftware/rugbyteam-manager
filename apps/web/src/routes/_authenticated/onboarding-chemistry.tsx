@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { getCurrentUser } from "aws-amplify/auth";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import {
   TEAM_SKILL_RULES,
@@ -7,7 +8,7 @@ import {
   calculateTeamSkillsPointsSpent,
 } from "@rugbyteam-manager/schemas";
 import type { TeamChemistryInput, TeamSkillKey } from "@rugbyteam-manager/schemas";
-import { client } from "@/lib/amplify";
+import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
@@ -36,8 +37,12 @@ const INITIAL_TEAM_SKILLS: TeamChemistryInput = {
 
 export const Route = createFileRoute("/_authenticated/onboarding-chemistry")({
   loader: async () => {
+    const user = await getCurrentUser();
+    const client = await loadAmplifyDataClient();
     const { data: profiles } = await client.models.ManagerProfile.list();
-    const rawProfile = profiles[0];
+    const rawProfile = profiles.find(
+      (p) => p.owner === user.userId || String(p.owner ?? "").startsWith(`${user.userId}::`),
+    );
 
     if (!rawProfile) {
       throw redirect({ to: "/onboarding" });
@@ -92,6 +97,7 @@ function OnboardingChemistryPage() {
 
     setIsConfirming(true);
     try {
+      const client = await loadAmplifyDataClient();
       const nowIso = new Date().toISOString();
 
       const initialTeamTimestamps = {
@@ -123,7 +129,6 @@ function OnboardingChemistryPage() {
       const { errors } = await client.models.ManagerProfile.update({
         id: profile.id,
         ...parsed.data,
-        isSquadInitialized: true,
         lastTrainedSkills: JSON.stringify(initialTeamTimestamps),
       });
       if (errors?.length) {
@@ -141,18 +146,33 @@ function OnboardingChemistryPage() {
         );
       }
 
-      await Promise.all(
+      const playerUpdates = await Promise.all(
         playerIds.map((playerId) =>
           client.models.Player.update({
             id: playerId,
             availableTrainingPoints: 0,
-            managerAttunement: 1,
+            managerAttunement: 50,
             playerSynergies: JSON.stringify(buildInitialPlayerSynergies(playerId, playerIds)),
             lastTrainedAttributes: JSON.stringify(initialPlayerTimestamps),
             lastTrainedSynergies: JSON.stringify({}),
           }),
         ),
       );
+      const failedPlayerUpdate = playerUpdates.find((result) => result.errors?.length);
+      if (failedPlayerUpdate?.errors?.length) {
+        throw new Error(
+          failedPlayerUpdate.errors[0]?.message ?? "Could not initialize player chemistry.",
+        );
+      }
+
+      const { errors: readyErrors } = await client.models.ManagerProfile.update({
+        id: profile.id,
+        isSquadInitialized: true,
+        squadState: "active",
+      });
+      if (readyErrors?.length) {
+        throw new Error(readyErrors[0]?.message ?? "Could not finish onboarding.");
+      }
 
       // 3. Navigate to the Manager Dashboard
       await navigate({ to: "/" });

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { getCurrentUser } from "aws-amplify/auth";
 import { createFileRoute, redirect, useNavigate, useRouter } from "@tanstack/react-router";
 import {
   HEIGHT_LABELS,
@@ -21,7 +22,7 @@ import type {
   TrainableAttributeKey,
   VirtualPlayer,
 } from "@rugbyteam-manager/schemas";
-import { client } from "@/lib/amplify";
+import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -80,8 +81,12 @@ function getPositionGroupForNumber(posNumber: StartingPositionNumber): PositionG
 
 export const Route = createFileRoute("/_authenticated/onboarding-squad")({
   loader: async () => {
+    const user = await getCurrentUser();
+    const client = await loadAmplifyDataClient();
     const { data: profiles } = await client.models.ManagerProfile.list();
-    const rawProfile = profiles[0];
+    const rawProfile = profiles.find(
+      (p) => p.owner === user.userId || String(p.owner ?? "").startsWith(`${user.userId}::`),
+    );
 
     if (!rawProfile) {
       throw redirect({ to: "/onboarding" });
@@ -205,8 +210,10 @@ function OnboardingSquadWizard() {
     setIsSaving(true);
 
     try {
+      const client = await loadAmplifyDataClient();
       const { data: validated, errors } = await client.mutations.createCustomPlayer({
         managerProfileId: profile.id,
+        playerId: editingPlayer?.id,
         name: trimmedName,
         status: currentStatus,
         positionGroup: currentPositionGroup,
@@ -219,61 +226,8 @@ function OnboardingSquadWizard() {
       }
 
       if (editingPlayer) {
-        const { errors: updateErrors } = await client.models.Player.update({
-          id: editingPlayer.id,
-          name: String(validated.name),
-          positionGroup: currentPositionGroup,
-          constitution: Number(validated.constitution),
-          height: Number(validated.height),
-          strength: Number(validated.strength),
-          speed: Number(validated.speed),
-          agility: Number(validated.agility),
-          stamina: Number(validated.stamina),
-          handling: Number(validated.handling),
-          tackling: Number(validated.tackling),
-          rucking: Number(validated.rucking),
-          kicking: Number(validated.kicking),
-          vision: Number(validated.vision),
-          composure: Number(validated.composure),
-          discipline: Number(validated.discipline),
-          availableTrainingPoints: Number(validated.availableTrainingPoints),
-        });
-
-        if (updateErrors?.length) {
-          throw new Error(updateErrors[0]?.message ?? "Could not update player.");
-        }
-
         setEditingPlayer(null);
       } else {
-        const { errors: createErrors } = await client.models.Player.create({
-          managerProfileId: profile.id,
-          name: String(validated.name),
-          status: currentStatus,
-          positionGroup: currentPositionGroup,
-          age: currentAge,
-          constitution: Number(validated.constitution),
-          height: Number(validated.height),
-          strength: Number(validated.strength),
-          speed: Number(validated.speed),
-          agility: Number(validated.agility),
-          stamina: Number(validated.stamina),
-          handling: Number(validated.handling),
-          tackling: Number(validated.tackling),
-          rucking: Number(validated.rucking),
-          kicking: Number(validated.kicking),
-          vision: Number(validated.vision),
-          composure: Number(validated.composure),
-          discipline: Number(validated.discipline),
-          aggression: 75,
-          energy: 100,
-          morale: 0,
-          availableTrainingPoints: Number(validated.availableTrainingPoints),
-        });
-
-        if (createErrors?.length) {
-          throw new Error(createErrors[0]?.message ?? "Could not save player.");
-        }
-
         const nextActiveCount =
           currentStatus === "active" ? activePlayers.length + 1 : activePlayers.length;
         const upcomingStatus: PlayerStatus =
@@ -300,6 +254,7 @@ function OnboardingSquadWizard() {
     setErrorMsg(null);
 
     try {
+      const client = await loadAmplifyDataClient();
       const { errors } = await client.models.ManagerProfile.update({
         id: profile.id,
         isPlayersLocked: true,
@@ -376,8 +331,8 @@ function OnboardingSquadWizard() {
                 </CardDescription>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-1.5">
+              <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
+                <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto sm:flex-nowrap">
                   <Select
                     value={String(selectedPositionNumber)}
                     onValueChange={(val) => {
@@ -388,7 +343,7 @@ function OnboardingSquadWizard() {
                       }
                     }}
                   >
-                    <SelectTrigger className="h-9 w-52 border-slate-700 bg-slate-950 text-xs">
+                    <SelectTrigger className="h-9 w-full min-w-0 border-slate-700 bg-slate-950 text-xs sm:w-52">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>

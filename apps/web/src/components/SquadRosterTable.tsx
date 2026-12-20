@@ -10,7 +10,7 @@ import {
   useTable,
 } from "@tanstack/react-table";
 import {
-  ATTUNEMENT_LABELS,
+  getAttunementLabel,
   HEIGHT_LABELS,
   MAX_ACTIVE_PLAYERS,
   MAX_YOUTH_PLAYERS,
@@ -49,9 +49,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { TriangleAlert } from "lucide-react";
 
 interface SquadRosterTableProps {
   players: ReadonlyArray<VirtualPlayer>;
+  asOfDescription: string;
+  possibleBoundaryHits?: Record<string, Array<string>>;
 }
 
 const features = tableFeatures({
@@ -75,14 +78,69 @@ type CategoryFilter =
   | "Mental Skill"
   | "Dynamic & Points";
 
+type DisplayAttributeKey = keyof typeof PLAYER_ATTRIBUTE_RULES | "availableTrainingPoints";
+
+const ATTRIBUTE_GROUPS: Record<
+  Exclude<CategoryFilter, "ALL">,
+  ReadonlyArray<DisplayAttributeKey>
+> = {
+  "Core Physical": ["constitution", "height", "strength", "speed", "agility", "stamina"],
+  "Technical Skill": ["handling", "tackling", "rucking", "kicking"],
+  "Mental Skill": ["vision", "composure", "discipline", "aggression"],
+  "Dynamic & Points": ["energy", "morale", "availableTrainingPoints"],
+};
+
+const ALL_ATTRIBUTE_KEYS: ReadonlyArray<DisplayAttributeKey> =
+  Object.values(ATTRIBUTE_GROUPS).flat();
+
+function getAttributeValue(player: VirtualPlayer, key: DisplayAttributeKey): string {
+  if (key === "height") {
+    return HEIGHT_LABELS[player.height];
+  }
+  if (key === "energy") {
+    return `${player.energy}%`;
+  }
+  if (key === "availableTrainingPoints") {
+    return player.availableTrainingPoints.toLocaleString();
+  }
+  const value = player[key];
+  return typeof value === "number" ? String(value) : "—";
+}
+
+function PlayerAttributeTooltip({
+  player,
+  keys,
+}: {
+  player: VirtualPlayer;
+  keys: ReadonlyArray<DisplayAttributeKey>;
+}) {
+  return (
+    <TooltipContent className="max-h-72 max-w-sm overflow-y-auto border-slate-700 bg-slate-950 p-3 text-slate-200">
+      <div className="mb-2 font-semibold text-sky-300">{player.name} attributes</div>
+      <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+        {keys.map((key) => (
+          <div key={key} className="flex justify-between gap-3">
+            <span className="text-slate-400">
+              {key === "availableTrainingPoints"
+                ? "Training points"
+                : PLAYER_ATTRIBUTE_RULES[key]?.label}
+            </span>
+            <span className="font-mono tabular-nums">{getAttributeValue(player, key)}</span>
+          </div>
+        ))}
+      </div>
+    </TooltipContent>
+  );
+}
+
 function getAttunementBadgeClass(level: AttunementLevel): string {
-  if (level === 3) {
+  if (level >= 75) {
     return "border-emerald-500/40 bg-emerald-950/70 text-emerald-300";
   }
-  if (level === 2) {
+  if (level >= 50) {
     return "border-sky-500/40 bg-sky-950/70 text-sky-300";
   }
-  if (level === 1) {
+  if (level >= 25) {
     return "border-amber-500/40 bg-amber-950/70 text-amber-300";
   }
   return "border-rose-500/40 bg-rose-950/70 text-rose-300";
@@ -111,11 +169,15 @@ function AttributeHeader({
   );
 }
 
-export function SquadRosterTable({ players }: SquadRosterTableProps) {
+export function SquadRosterTable({
+  players,
+  asOfDescription,
+  possibleBoundaryHits = {},
+}: SquadRosterTableProps) {
   const [nameFilter, setNameFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
   const [positionFilter, setPositionFilter] = useState<PositionFilter>("ALL");
-  const [categoryView, setCategoryView] = useState<CategoryFilter>("ALL");
+  const [categoryView, setCategoryView] = useState<CategoryFilter>("Core Physical");
   const [synergyPlayer, setSynergyPlayer] = useState<VirtualPlayer | null>(null);
 
   const activeCount = useMemo(() => players.filter((p) => p.status === "active").length, [players]);
@@ -136,7 +198,45 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
     const baseCols = columnHelper.columns([
       columnHelper.accessor("name", {
         header: "Player",
-        cell: (info) => <span className="font-semibold text-slate-100">{info.getValue()}</span>,
+        cell: (info) => {
+          const hits = possibleBoundaryHits[info.row.original.id] ?? [];
+          const hiddenAttributeKeys =
+            categoryView === "ALL"
+              ? []
+              : ALL_ATTRIBUTE_KEYS.filter((key) => !ATTRIBUTE_GROUPS[categoryView].includes(key));
+          return (
+            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-100">
+              {hiddenAttributeKeys.length > 0 ? (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      className="text-left underline decoration-dotted underline-offset-2"
+                    >
+                      {info.getValue()}
+                    </button>
+                  </TooltipTrigger>
+                  <PlayerAttributeTooltip player={info.row.original} keys={hiddenAttributeKeys} />
+                </Tooltip>
+              ) : (
+                info.getValue()
+              )}
+              {hits.length > 0 && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <TriangleAlert
+                      aria-label="Possible attribute overflow or underflow"
+                      className="size-4 shrink-0 text-orange-400"
+                    />
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    Possible same-day boundary reached: {hits.join(", ")}
+                  </TooltipContent>
+                </Tooltip>
+              )}
+            </span>
+          );
+        },
       }),
       columnHelper.accessor("status", {
         header: "Status",
@@ -172,7 +272,7 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
             <span
               className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${getAttunementBadgeClass(level)}`}
             >
-              {ATTUNEMENT_LABELS[level]}
+              {level}/100 · {getAttunementLabel(level)}
             </span>
           );
         },
@@ -276,7 +376,7 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
     }
 
     return [...baseCols, ...physicalCols, ...technicalCols, ...mentalCols, ...dynamicCols];
-  }, [categoryView]);
+  }, [categoryView, possibleBoundaryHits]);
 
   const table = useTable({
     features,
@@ -307,6 +407,8 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
               Club Squad Roster ({players.length})
             </CardTitle>
             <CardDescription className="text-slate-400">
+              {asOfDescription}
+              <br />
               Active Squad: {activeCount}/{MAX_ACTIVE_PLAYERS} • Youth Academy: {youthCount}/
               {MAX_YOUTH_PLAYERS}
             </CardDescription>
@@ -349,7 +451,7 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
               placeholder="Search player name..."
               value={nameFilter}
               onChange={(e) => setNameFilter(e.target.value)}
-              className="h-8 w-48 border-slate-700 bg-slate-950 text-xs"
+              className="h-8 w-full sm:w-48 border-slate-700 bg-slate-950 text-xs"
             />
 
             <Select
@@ -365,7 +467,7 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
                 }
               }}
             >
-              <SelectTrigger className="h-8 w-44 border-slate-700 bg-slate-950 text-xs">
+              <SelectTrigger className="h-8 w-full sm:w-44 border-slate-700 bg-slate-950 text-xs">
                 <SelectValue placeholder="Position Group" />
               </SelectTrigger>
               <SelectContent>
@@ -404,57 +506,127 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
             No players match the current filter.
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-md border border-slate-800">
-            <Table>
-              <TableHeader className="bg-slate-950/70">
-                {table.getHeaderGroups().map((headerGroup) => (
-                  <TableRow key={headerGroup.id} className="border-slate-800">
-                    {headerGroup.headers.map((header) => {
-                      const canSort = header.column.getCanSort();
-                      const sorted = header.column.getIsSorted();
+          <>
+            <div className="hidden overflow-x-auto rounded-md border border-slate-800 lg:block">
+              <Table>
+                <TableHeader className="bg-slate-950/70">
+                  {table.getHeaderGroups().map((headerGroup) => (
+                    <TableRow key={headerGroup.id} className="border-slate-800">
+                      {headerGroup.headers.map((header) => {
+                        const canSort = header.column.getCanSort();
+                        const sorted = header.column.getIsSorted();
 
-                      return (
-                        <TableHead
-                          key={header.id}
-                          className="whitespace-nowrap text-xs font-semibold text-slate-300"
+                        return (
+                          <TableHead
+                            key={header.id}
+                            className="whitespace-nowrap text-xs font-semibold text-slate-300"
+                          >
+                            {header.isPlaceholder ? null : canSort ? (
+                              <button
+                                type="button"
+                                onClick={header.column.getToggleSortingHandler()}
+                                className="flex items-center gap-1 hover:text-sky-400"
+                              >
+                                {flexRender(header.column.columnDef.header, header.getContext())}
+                                <span className="text-[10px] text-slate-500">
+                                  {sorted === "asc" ? "▲" : sorted === "desc" ? "▼" : "⇅"}
+                                </span>
+                              </button>
+                            ) : (
+                              flexRender(header.column.columnDef.header, header.getContext())
+                            )}
+                          </TableHead>
+                        );
+                      })}
+                    </TableRow>
+                  ))}
+                </TableHeader>
+
+                <TableBody>
+                  {table.getRowModel().rows.map((row) => (
+                    <TableRow key={row.id} className="border-slate-800 hover:bg-slate-800/50">
+                      {row.getAllCells().map((cell) => (
+                        <TableCell
+                          key={cell.id}
+                          className="whitespace-nowrap text-xs tabular-nums text-slate-200"
                         >
-                          {header.isPlaceholder ? null : canSort ? (
-                            <button
-                              type="button"
-                              onClick={header.column.getToggleSortingHandler()}
-                              className="flex items-center gap-1 hover:text-sky-400"
-                            >
-                              {flexRender(header.column.columnDef.header, header.getContext())}
-                              <span className="text-[10px] text-slate-500">
-                                {sorted === "asc" ? "▲" : sorted === "desc" ? "▼" : "⇅"}
-                              </span>
-                            </button>
-                          ) : (
-                            flexRender(header.column.columnDef.header, header.getContext())
+                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                        </TableCell>
+                      ))}
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+            <div className="space-y-2 lg:hidden">
+              {table.getRowModel().rows.map((row) => {
+                const player = row.original;
+                const hits = possibleBoundaryHits[player.id] ?? [];
+                return (
+                  <article
+                    key={player.id}
+                    className="rounded-lg border border-slate-800 bg-slate-950/60 p-3"
+                  >
+                    <div className="flex min-w-0 items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <button
+                                type="button"
+                                className="truncate text-left text-sm font-semibold text-slate-100 underline decoration-dotted underline-offset-2"
+                              >
+                                {player.name}
+                              </button>
+                            </TooltipTrigger>
+                            <PlayerAttributeTooltip player={player} keys={ALL_ATTRIBUTE_KEYS} />
+                          </Tooltip>
+                          {hits.length > 0 && (
+                            <TriangleAlert
+                              aria-label={`Possible boundary reached: ${hits.join(", ")}`}
+                              className="size-4 shrink-0 text-orange-400"
+                            />
                           )}
-                        </TableHead>
-                      );
-                    })}
-                  </TableRow>
-                ))}
-              </TableHeader>
-
-              <TableBody>
-                {table.getRowModel().rows.map((row) => (
-                  <TableRow key={row.id} className="border-slate-800 hover:bg-slate-800/50">
-                    {row.getAllCells().map((cell) => (
-                      <TableCell
-                        key={cell.id}
-                        className="whitespace-nowrap text-xs tabular-nums text-slate-200"
+                        </div>
+                        <p className="mt-1 text-xs text-slate-400">
+                          {player.status === "active" ? "Active" : "Youth Academy"} ·{" "}
+                          {player.positionGroup} · Age {player.age}
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 shrink-0 px-2 text-[11px]"
+                        onClick={() => setSynergyPlayer(player)}
                       >
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                      </TableCell>
-                    ))}
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
+                        Synergy
+                      </Button>
+                    </div>
+                    <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+                      <span
+                        className={`rounded-full border px-2 py-0.5 ${getAttunementBadgeClass(player.managerAttunement)}`}
+                      >
+                        Rapport {player.managerAttunement}/100
+                      </span>
+                      {categoryView !== "ALL" &&
+                        ATTRIBUTE_GROUPS[categoryView].map((key) => (
+                          <span key={key} className="rounded bg-slate-900 px-2 py-1 text-slate-300">
+                            {key === "availableTrainingPoints"
+                              ? "Train Pts"
+                              : PLAYER_ATTRIBUTE_RULES[key]?.label}
+                            :{" "}
+                            <strong className="tabular-nums text-slate-100">
+                              {getAttributeValue(player, key)}
+                            </strong>
+                          </span>
+                        ))}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </>
         )}
       </CardContent>
 
@@ -475,9 +647,11 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
             <DialogDescription className="text-slate-400">
               Manager Rapport:{" "}
               <strong className="text-slate-200">
-                {synergyPlayer ? ATTUNEMENT_LABELS[synergyPlayer.managerAttunement] : "Poor"}
+                {synergyPlayer
+                  ? `${synergyPlayer.managerAttunement}/100 · ${getAttunementLabel(synergyPlayer.managerAttunement)}`
+                  : "Poor"}
               </strong>{" "}
-              • Paired drills raise teammate attunement from Poor (0) to Excellent (3).
+              • Attunement and teammate synergy range from 0 to 100.
             </DialogDescription>
           </DialogHeader>
 
@@ -501,7 +675,7 @@ export function SquadRosterTable({ players }: SquadRosterTableProps) {
                     <span
                       className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${getAttunementBadgeClass(level)}`}
                     >
-                      {ATTUNEMENT_LABELS[level]}
+                      {level}/100 · {getAttunementLabel(level)}
                     </span>
                   </div>
                 );

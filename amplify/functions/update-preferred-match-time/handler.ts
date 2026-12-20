@@ -17,6 +17,17 @@ export const handler: Schema["updatePreferredMatchTime"]["functionHandler"] = as
     throw new Error("managerProfileId is required.");
   }
   const managerProfileId = rawId;
+  const callerSub = getCallerSub(event);
+  const { data: targetProfile } = await client.models.ManagerProfile.get({ id: managerProfileId });
+  if (
+    !callerSub ||
+    !(
+      targetProfile?.owner === callerSub ||
+      String(targetProfile?.owner ?? "").startsWith(`${callerSub}::`)
+    )
+  ) {
+    throw new Error("Not authorized to update this manager profile.");
+  }
 
   const parsedTime = MatchTimeGmtSchema.safeParse(event.arguments.preferredMatchTimeGmt);
   if (!parsedTime.success) {
@@ -25,14 +36,31 @@ export const handler: Schema["updatePreferredMatchTime"]["functionHandler"] = as
   const nextTimeGmt = parsedTime.data;
 
   // 1. Update ManagerProfile preference
-  await client.models.ManagerProfile.update({
+  const profileUpdate = await client.models.ManagerProfile.update({
     id: managerProfileId,
     preferredMatchTimeGmt: nextTimeGmt,
   });
+  if (profileUpdate.errors?.length) {
+    throw new Error(profileUpdate.errors[0]?.message ?? "Could not save the kickoff preference.");
+  }
 
   // 2. Update matchTimeGmt on all future scheduled matches (starting tomorrow at 0:00 GMT)
   const todayGmtDate = new Date().toISOString().slice(0, 10); // 'YYYY-MM-DD'
-  const { data: allMatches } = await client.models.Match.list();
+  const [homeResult, awayResult] = await Promise.all([
+    client.models.Match.listMatchesByHomeTeamAndDate({
+      homeTeamId: managerProfileId,
+      matchDateGmt: { gt: todayGmtDate },
+    }),
+    client.models.Match.listMatchesByAwayTeamAndDate({
+      awayTeamId: managerProfileId,
+      matchDateGmt: { gt: todayGmtDate },
+    }),
+  ]);
+  const errors = [...(homeResult.errors ?? []), ...(awayResult.errors ?? [])];
+  if (errors.length) {
+    throw new Error(errors[0]?.message ?? "Could not load upcoming club fixtures.");
+  }
+  const allMatches = [...homeResult.data, ...awayResult.data];
 
   for (const m of allMatches) {
     if (m.status !== "scheduled") {
@@ -52,11 +80,25 @@ export const handler: Schema["updatePreferredMatchTime"]["functionHandler"] = as
       continue;
     }
 
-    await client.models.Match.update({
+    const updated = await client.models.Match.update({
       id: String(m.id),
       matchTimeGmt: nextTimeGmt,
     });
+    if (updated.errors?.length) {
+      throw new Error(updated.errors[0]?.message ?? `Could not update fixture ${String(m.id)}.`);
+    }
   }
 
   return nextTimeGmt;
 };
+
+function getCallerSub(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null || !("identity" in value)) {
+    return undefined;
+  }
+  const identity = value.identity;
+  if (typeof identity !== "object" || identity === null || !("sub" in identity)) {
+    return undefined;
+  }
+  return typeof identity.sub === "string" ? identity.sub : undefined;
+}

@@ -15,12 +15,34 @@ export const handler: Schema["recordManagerHeartbeat"]["functionHandler"] = asyn
   if (typeof rawId !== "string" || rawId.length === 0) {
     throw new Error("managerProfileId is required.");
   }
+  const callerSub = getCallerSub(event);
+  const { data: profile } = await client.models.ManagerProfile.get({ id: rawId });
+  if (
+    !callerSub ||
+    !(profile?.owner === callerSub || String(profile?.owner ?? "").startsWith(`${callerSub}::`))
+  ) {
+    throw new Error("Not authorized to update this manager profile.");
+  }
 
   const nowIso = new Date().toISOString();
-  await client.models.ManagerProfile.update({
+  const updated = await client.models.ManagerProfile.update({
     id: rawId,
     lastActiveAtIso: nowIso,
   });
+  if (updated.errors?.length) {
+    throw new Error(updated.errors[0]?.message ?? "Could not record manager activity.");
+  }
 
   return nowIso;
 };
+
+function getCallerSub(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null || !("identity" in value)) {
+    return undefined;
+  }
+  const identity = value.identity;
+  if (typeof identity !== "object" || identity === null || !("sub" in identity)) {
+    return undefined;
+  }
+  return typeof identity.sub === "string" ? identity.sub : undefined;
+}

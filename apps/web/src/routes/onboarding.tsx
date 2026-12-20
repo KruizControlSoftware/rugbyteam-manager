@@ -5,7 +5,7 @@ import { getCurrentUser, signOut } from "aws-amplify/auth";
 import { uploadData } from "aws-amplify/storage";
 import { TeamOnboardingSchema } from "@rugbyteam-manager/schemas";
 import type { SupportedLanguage } from "@rugbyteam-manager/schemas";
-import { client } from "@/lib/amplify";
+import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { DEFAULT_AVATAR_128, resizeImageTo128Jpeg } from "@/lib/avatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -71,16 +71,24 @@ const KICKOFF_TIME_OPTIONS_GMT: ReadonlyArray<string> = [
 ];
 
 export const Route = createFileRoute("/onboarding")({
+  // Onboarding reads the signed-in user's browser Amplify session and data.
+  ssr: false,
   beforeLoad: async () => {
+    let userId: string;
     try {
-      await getCurrentUser();
+      const user = await getCurrentUser();
+      userId = user.userId;
     } catch {
       throw redirect({ to: "/auth" });
     }
 
+    const client = await loadAmplifyDataClient();
     const { data: profiles } = await client.models.ManagerProfile.list();
-    if (profiles.length > 0) {
-      throw redirect({ to: profiles[0]?.isSquadInitialized ? "/" : "/onboarding-squad" });
+    const profile = profiles.find(
+      (p) => p.owner === userId || String(p.owner ?? "").startsWith(`${userId}::`),
+    );
+    if (profile) {
+      throw redirect({ to: profile.isSquadInitialized ? "/" : "/onboarding-squad" });
     }
   },
   component: OnboardingPage,
@@ -106,6 +114,7 @@ function OnboardingPage() {
     onSubmit: async ({ value }) => {
       setServerError(null);
       try {
+        const client = await loadAmplifyDataClient();
         // 1. Check if alias is already claimed by another MMO manager (case-insensitive)
         // Once your MMO scales beyond a few hundred managers, you can move that uniqueness check into
         // your createInitialSquad Lambda using DynamoDB conditional writes attribute_not_exists(alias)
@@ -149,6 +158,7 @@ function OnboardingPage() {
           teamName: String(initializedClub.teamName),
           nationality: String(initializedClub.nationality),
           preferredLanguage: value.preferredLanguage,
+          squadState: "inactive",
           avatarKey: uploadedAvatarKey,
           leagueLevel: Number(initializedClub.leagueLevel ?? 1),
           preferredMatchTimeGmt,
@@ -224,7 +234,7 @@ function OnboardingPage() {
                 alt="Manager avatar preview"
                 width={128}
                 height={128}
-                className="h-20 w-20 rounded-xl border border-slate-700 object-cover"
+                className="hidden h-20 w-20 shrink-0 rounded-xl border border-slate-700 object-cover sm:block"
               />
               <div className="space-y-1.5">
                 <Label htmlFor="avatar-upload">Manager Avatar (Optional, 128×128 JPG)</Label>

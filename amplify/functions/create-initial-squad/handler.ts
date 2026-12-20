@@ -11,7 +11,7 @@ export const handler: Schema["registerTeam"]["functionHandler"] = async (event) 
     throw new Error("Unauthorized");
   }
 
-  // Return validated profile data (or write initial 23-player squad to DynamoDB via AWS SDK)
+  // Return validated profile data (or write the initial 35-player squad via AWS SDK).
   return {
     id: identity.sub,
     owner: identity.sub,
@@ -19,6 +19,7 @@ export const handler: Schema["registerTeam"]["functionHandler"] = async (event) 
     teamName: validated.teamName,
     nationality: validated.nationality.toUpperCase(),
     preferredLanguage: validated.preferredLanguage,
+    squadState: "inactive",
     avatarKey: validated.avatarKey ?? null,
     leagueLevel: 1,
     budget: 500_000,

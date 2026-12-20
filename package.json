@@ -1,6 +1,6 @@
 {
   "name": "rugbyteam-manager",
-  "version": "0.0.10.1",
+  "version": "0.0.11",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,10 +9,12 @@
     "prepare": "vp config"
   },
   "dependencies": {
+    "@aws-sdk/client-lambda": "catalog:",
     "@aws-sdk/client-sfn": "catalog:",
     "@rugbyteam-manager/schemas": "workspace:*",
     "@rugbyteam-manager/sim-engine": "workspace:*",
-    "aws-amplify": "catalog:"
+    "aws-amplify": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@aws-amplify/backend": "catalog:",

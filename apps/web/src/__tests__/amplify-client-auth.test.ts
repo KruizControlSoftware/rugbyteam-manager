@@ -1,0 +1,112 @@
+import { afterEach, describe, expect, test, vi } from "vite-plus/test";
+
+const mocks = vi.hoisted(() => ({
+  getCurrentUser: vi.fn(),
+  loadAmplifyDataClient: vi.fn(),
+}));
+
+vi.mock("aws-amplify/auth", () => ({ getCurrentUser: mocks.getCurrentUser }));
+vi.mock("@/lib/load-amplify-data-client", () => ({
+  loadAmplifyDataClient: mocks.loadAmplifyDataClient,
+}));
+
+import { Route as AuthRoute } from "../routes/auth";
+import {
+  loadAuthenticatedUserContext,
+  Route as AuthenticatedRoute,
+} from "../routes/_authenticated";
+import { loadDashboardData } from "../routes/_authenticated/index";
+import { Route as OnboardingRoute } from "../routes/onboarding";
+
+describe("client-side Amplify auth route flow", () => {
+  afterEach(() => {
+    vi.resetAllMocks();
+  });
+
+  test("keeps routes that access browser auth out of SSR", () => {
+    expect(AuthRoute.options.ssr).toBe(false);
+    expect(AuthenticatedRoute.options.ssr).toBe(false);
+    expect(OnboardingRoute.options.ssr).toBe(false);
+  });
+
+  test("redirects an unauthenticated visitor to /auth", async () => {
+    mocks.getCurrentUser.mockRejectedValue(new Error("No current user"));
+
+    await expect(loadAuthenticatedUserContext()).rejects.toMatchObject({
+      options: { to: "/auth" },
+    });
+  });
+
+  test("allows a signed-in visitor and loads only their profile and squad", async () => {
+    const user = { userId: "user-123", username: "manager@example.com" };
+    const ownProfile = {
+      id: "profile-own",
+      owner: "user-123::identity",
+      alias: "manager",
+      teamName: "North Stars",
+      nationality: "NL",
+      isSquadInitialized: true,
+      preferredLanguage: "en",
+    };
+    const otherProfile = {
+      id: "profile-other",
+      owner: "user-456::identity",
+      alias: "other",
+      teamName: "Other Team",
+      nationality: "BE",
+      isSquadInitialized: true,
+    };
+    const ownPlayer = {
+      id: "player-own",
+      managerProfileId: "profile-own",
+      name: "Own Player",
+      age: 20,
+      status: "active",
+      positionGroup: "Front Row",
+      constitution: 60,
+      height: 2,
+      strength: 50,
+      speed: 50,
+      agility: 50,
+      stamina: 50,
+      handling: 50,
+      tackling: 50,
+      rucking: 50,
+      kicking: 50,
+      vision: 50,
+      composure: 50,
+      discipline: 50,
+      aggression: 50,
+      energy: 100,
+      morale: 50,
+      managerAttunement: 50,
+      playerSynergies: {},
+      availableTrainingPoints: 0,
+    };
+    const listPlayersByManagerProfileId = vi.fn().mockResolvedValue({ data: [ownPlayer] });
+    mocks.getCurrentUser.mockResolvedValue(user);
+    mocks.loadAmplifyDataClient.mockResolvedValue({
+      models: {
+        ManagerProfile: { list: vi.fn().mockResolvedValue({ data: [otherProfile, ownProfile] }) },
+        Player: { listPlayersByManagerProfileId },
+        TrainingOption: {
+          listTrainingOptionsByManagerProfileId: vi.fn().mockResolvedValue({ data: [] }),
+        },
+        TrainingSchedule: {
+          listTrainingSchedulesByManagerAndWeek: vi.fn().mockResolvedValue({ data: [] }),
+        },
+      },
+    });
+
+    const guardResult = await loadAuthenticatedUserContext();
+    const dashboard = await loadDashboardData();
+
+    expect(guardResult).toEqual({ user });
+    expect(listPlayersByManagerProfileId).toHaveBeenCalledWith({ managerProfileId: "profile-own" });
+    expect(dashboard).toMatchObject({
+      profile: { id: "profile-own", alias: "manager", teamName: "North Stars" },
+      players: [{ id: "player-own", name: "Own Player" }],
+    });
+    expect(JSON.stringify(dashboard)).not.toContain("profile-other");
+  });
+});

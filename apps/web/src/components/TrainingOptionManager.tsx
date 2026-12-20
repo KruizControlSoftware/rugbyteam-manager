@@ -13,7 +13,7 @@ import type {
   TrainingLevel,
   TrainingOption,
 } from "@rugbyteam-manager/schemas";
-import { client } from "@/lib/amplify";
+import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -32,8 +32,10 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 interface TrainingOptionManagerProps {
+  managerProfileId: string;
   options: ReadonlyArray<TrainingOption>;
   onRefresh: () => void;
 }
@@ -69,7 +71,11 @@ const NUMERIC_PLAYER_BENEFIT_KEYS: ReadonlyArray<{
   { key: "energyCost", label: "Energy Cost (1–100)", max: 100 },
 ];
 
-export function TrainingOptionManager({ options, onRefresh }: TrainingOptionManagerProps) {
+export function TrainingOptionManager({
+  managerProfileId,
+  options,
+  onRefresh,
+}: TrainingOptionManagerProps) {
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
 
@@ -121,6 +127,7 @@ export function TrainingOptionManager({ options, onRefresh }: TrainingOptionMana
     setIsSeeding(true);
     setFeedback(null);
     try {
+      const client = await loadAmplifyDataClient();
       const existingNames = new Set(options.map((o) => o.name.trim().toLowerCase()));
       const missing = DEFAULT_TRAINING_OPTIONS.filter(
         (d) => !existingNames.has(d.name.trim().toLowerCase()),
@@ -131,9 +138,10 @@ export function TrainingOptionManager({ options, onRefresh }: TrainingOptionMana
         return;
       }
 
-      await Promise.all(
+      const created = await Promise.all(
         missing.map((drill) =>
           client.models.TrainingOption.create({
+            managerProfileId,
             name: drill.name,
             description: drill.description,
             level: drill.level,
@@ -147,6 +155,10 @@ export function TrainingOptionManager({ options, onRefresh }: TrainingOptionMana
           }),
         ),
       );
+      const failed = created.find((result) => result.errors?.length);
+      if (failed?.errors?.length) {
+        throw new Error(failed.errors[0]?.message ?? "Failed to create every default drill.");
+      }
 
       setFeedback(`Seeded ${missing.length} default training drills to DynamoDB.`);
       onRefresh();
@@ -180,7 +192,9 @@ export function TrainingOptionManager({ options, onRefresh }: TrainingOptionMana
 
     setIsSaving(true);
     try {
+      const client = await loadAmplifyDataClient();
       const payload = {
+        managerProfileId,
         name: parsed.data.name,
         description: parsed.data.description,
         level: parsed.data.level,
@@ -288,10 +302,6 @@ export function TrainingOptionManager({ options, onRefresh }: TrainingOptionMana
                       </span>
                     </div>
 
-                    <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                      {opt.description}
-                    </p>
-
                     <div className="mt-3 flex flex-wrap gap-1.5 text-[11px] text-slate-300">
                       <span className="rounded border border-slate-800 bg-slate-900 px-2 py-0.5">
                         {opt.durationDays}d
@@ -304,37 +314,52 @@ export function TrainingOptionManager({ options, onRefresh }: TrainingOptionMana
                       </span>
                     </div>
 
-                    {teamEntries.length > 0 && (
-                      <div className="mt-3 flex flex-wrap gap-1">
-                        {teamEntries.map(([k, v]) => (
-                          <span
-                            key={k}
-                            className="rounded bg-emerald-950/80 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300"
-                          >
-                            {k}: +{v}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          className="mt-3 text-xs text-sky-300 underline decoration-dotted underline-offset-2"
+                        >
+                          Description and benefits
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent className="max-h-72 max-w-sm overflow-y-auto space-y-2 border-slate-700 bg-slate-950 p-3 text-xs text-slate-200">
+                        <p className="leading-relaxed text-slate-300">{opt.description}</p>
+                        {teamEntries.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {teamEntries.map(([k, v]) => (
+                              <span
+                                key={k}
+                                className="rounded bg-emerald-950/80 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300"
+                              >
+                                {k}: +{v}
+                              </span>
+                            ))}
+                          </div>
+                        )}
 
-                    {playerEntries.length > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-1">
-                        {playerEntries.map(([k, v]) => (
-                          <span
-                            key={k}
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                              k === "energyCost"
-                                ? "bg-rose-950/80 text-rose-300"
-                                : v < 0
-                                  ? "bg-sky-950/80 text-sky-300"
-                                  : "bg-amber-950/80 text-amber-300"
-                            }`}
-                          >
-                            {k === "energyCost" ? `energy: -${v}` : `${k}: ${v > 0 ? `+${v}` : v}`}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                        {playerEntries.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {playerEntries.map(([k, v]) => (
+                              <span
+                                key={k}
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                  k === "energyCost"
+                                    ? "bg-rose-950/80 text-rose-300"
+                                    : v < 0
+                                      ? "bg-sky-950/80 text-sky-300"
+                                      : "bg-amber-950/80 text-amber-300"
+                                }`}
+                              >
+                                {k === "energyCost"
+                                  ? `energy: -${v}`
+                                  : `${k}: ${v > 0 ? `+${v}` : v}`}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </TooltipContent>
+                    </Tooltip>
                   </div>
 
                   <div className="mt-4 flex justify-end border-t border-slate-800/80 pt-3">

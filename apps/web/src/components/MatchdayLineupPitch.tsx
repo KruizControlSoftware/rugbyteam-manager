@@ -5,16 +5,21 @@ import {
   STARTING_POSITIONS,
 } from "@rugbyteam-manager/schemas";
 import type { VirtualPlayer } from "@rugbyteam-manager/schemas";
-import { client } from "@/lib/amplify";
+import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
 interface MatchdayLineupPitchProps {
+  managerProfileId: string;
   players: ReadonlyArray<VirtualPlayer>;
   onSaved?: () => void;
 }
 
-export function MatchdayLineupPitch({ players, onSaved }: MatchdayLineupPitchProps) {
+export function MatchdayLineupPitch({
+  managerProfileId,
+  players,
+  onSaved,
+}: MatchdayLineupPitchProps) {
   const activePlayers = useMemo(() => players.filter((p) => p.status === "active"), [players]);
 
   const [starters, setStarters] = useState<Record<number, string | null>>(() => {
@@ -68,6 +73,41 @@ export function MatchdayLineupPitch({ players, onSaved }: MatchdayLineupPitchPro
     setReplacementIds((prev) => {
       const withoutRemoved = prev.filter((id) => id !== removedId);
       return [...withoutRemoved, removedId];
+    });
+  }
+
+  function handleAssignPlayerToSlot(slotNumber: number, playerId: string) {
+    const sourceSlot = Object.entries(starters).find(([, id]) => id === playerId)?.[0];
+    const displacedId = starters[slotNumber] ?? null;
+    if (displacedId === playerId) {
+      return;
+    }
+
+    setStarters((previous) => {
+      const next = { ...previous, [slotNumber]: playerId };
+      if (sourceSlot !== undefined) {
+        next[Number(sourceSlot)] = displacedId;
+      }
+      return next;
+    });
+    setReplacementIds((previous) => {
+      const next = previous.filter((id) => id !== playerId);
+      if (displacedId && sourceSlot === undefined) {
+        next.push(displacedId);
+      }
+      return next;
+    });
+  }
+
+  function moveReplacement(index: number, direction: -1 | 1) {
+    setReplacementIds((previous) => {
+      const target = index + direction;
+      if (target < 0 || target >= previous.length) {
+        return previous;
+      }
+      const next = [...previous];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
     });
   }
 
@@ -162,26 +202,26 @@ export function MatchdayLineupPitch({ players, onSaved }: MatchdayLineupPitchPro
     setStatusMessage(null);
 
     try {
-      const updates: Array<{ id: string; lineupSlot: number }> = [];
+      const client = await loadAmplifyDataClient();
+      const updates: Array<{ playerId: string; lineupSlot: number }> = [];
 
       for (const [slotStr, pid] of Object.entries(starters)) {
         if (pid) {
-          updates.push({ id: pid, lineupSlot: Number(slotStr) });
+          updates.push({ playerId: pid, lineupSlot: Number(slotStr) });
         }
       }
 
       replacementIds.forEach((pid, index) => {
-        updates.push({ id: pid, lineupSlot: 16 + index });
+        updates.push({ playerId: pid, lineupSlot: 16 + index });
       });
 
-      await Promise.all(
-        updates.map((u) =>
-          client.models.Player.update({
-            id: u.id,
-            lineupSlot: u.lineupSlot,
-          }),
-        ),
-      );
+      const { errors } = await client.mutations.saveManagerLineup({
+        managerProfileId,
+        assignments: JSON.stringify(updates),
+      });
+      if (errors?.length) {
+        throw new Error(errors[0]?.message ?? "Could not save every lineup position.");
+      }
 
       setStatusMessage("Matchday lineup & replacement order saved!");
       onSaved?.();
@@ -203,8 +243,8 @@ export function MatchdayLineupPitch({ players, onSaved }: MatchdayLineupPitchPro
             Unpositioned / Replacements)
           </CardTitle>
           <CardDescription className="text-slate-400">
-            Drag players onto pitch positions (matching position groups highlight in green). Drag
-            replacements to reorder #16–#25.
+            On larger screens, drag players onto pitch positions. On smaller screens, assign the
+            Starting XV from the position list. Reorder replacements with the arrow controls.
           </CardDescription>
         </div>
 
@@ -235,7 +275,7 @@ export function MatchdayLineupPitch({ players, onSaved }: MatchdayLineupPitchPro
 
         <div className="grid gap-6 lg:grid-cols-[1fr_320px]">
           {/* Graphical Rugby Pitch */}
-          <div className="relative mx-auto aspect-[68/100] w-full max-w-[660px] overflow-hidden rounded-xl border-2 border-emerald-700/70 bg-emerald-950 shadow-inner">
+          <div className="relative mx-auto hidden aspect-[68/100] w-full max-w-[660px] overflow-hidden rounded-xl border-2 border-emerald-700/70 bg-emerald-950 shadow-inner lg:block">
             <svg
               viewBox="0 0 680 1000"
               className="pointer-events-none absolute inset-0 h-full w-full"
@@ -399,6 +439,88 @@ export function MatchdayLineupPitch({ players, onSaved }: MatchdayLineupPitchPro
               );
             })}
           </div>
+          <div className="space-y-5 lg:hidden">
+            <section aria-labelledby="mobile-starters-title" className="space-y-2">
+              <h3 id="mobile-starters-title" className="text-sm font-bold text-slate-100">
+                Starting XV
+              </h3>
+              {STARTING_POSITIONS.map((position) => (
+                <label
+                  key={position.number}
+                  className="flex min-w-0 items-center gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3"
+                >
+                  <span className="w-20 shrink-0 text-xs font-semibold text-sky-300">
+                    #{position.number} {position.code}
+                  </span>
+                  <select
+                    aria-label={`Player for ${position.label}`}
+                    value={starters[position.number] ?? ""}
+                    onChange={(event) => {
+                      if (event.target.value) {
+                        handleAssignPlayerToSlot(position.number, event.target.value);
+                      } else {
+                        handleRemoveFromPitchSlot(position.number);
+                      }
+                    }}
+                    className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-2 text-sm text-slate-100"
+                  >
+                    <option value="">Unassigned</option>
+                    {activePlayers.map((player) => (
+                      <option key={player.id} value={player.id}>
+                        {player.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+            </section>
+            <section aria-labelledby="mobile-replacements-title" className="space-y-2">
+              <h3 id="mobile-replacements-title" className="text-sm font-bold text-slate-100">
+                Replacements and unpositioned players
+              </h3>
+              {replacementIds.map((playerId, index) => {
+                const player = playerById.get(playerId);
+                if (!player) {
+                  return null;
+                }
+                return (
+                  <div
+                    key={playerId}
+                    className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3"
+                  >
+                    <span className="w-8 shrink-0 text-xs font-bold text-amber-300">
+                      #{16 + index}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-sm text-slate-100">
+                      {player.name}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="px-2"
+                      disabled={index === 0}
+                      aria-label={`Move ${player.name} up`}
+                      onClick={() => moveReplacement(index, -1)}
+                    >
+                      ↑
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="px-2"
+                      disabled={index === replacementIds.length - 1}
+                      aria-label={`Move ${player.name} down`}
+                      onClick={() => moveReplacement(index, 1)}
+                    >
+                      ↓
+                    </Button>
+                  </div>
+                );
+              })}
+            </section>
+          </div>
           {/* Right Column: Unpositioned / Reorderable Replacements (#16 - #25) */}
           <div
             onDragOver={(e) => e.preventDefault()}
@@ -406,7 +528,7 @@ export function MatchdayLineupPitch({ players, onSaved }: MatchdayLineupPitchPro
               e.preventDefault();
               handleDropOnBench();
             }}
-            className="flex flex-col rounded-xl border border-slate-800 bg-slate-950/60 p-4"
+            className="hidden flex-col rounded-xl border border-slate-800 bg-slate-950/60 p-4 lg:flex"
           >
             <div className="mb-3">
               <h3 className="text-sm font-bold text-slate-100">

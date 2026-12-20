@@ -39,7 +39,7 @@ export interface SeasonCalendarDates {
 
 export const MatchTimeGmtSchema = z
   .string()
-  .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+  .regex(/^([01]\d|2[0-3]):00$/)
   .default(DEFAULT_MATCH_TIME_GMT);
 
 export const ScheduledMatchFixtureSchema = z.object({
@@ -205,7 +205,7 @@ function randInt(min: number, max: number): number {
 }
 
 /**
- * Generates a 15-player bot roster whose attributes per position are randomized
+ * Generates a 25-player bot roster whose attributes per position are randomized
  * between the min and max values observed across all human teams.
  */
 export function generateBotRosterFromHumanBounds(
@@ -243,7 +243,28 @@ export function generateBotRosterFromHumanBounds(
     "aggression",
   ] as const;
 
-  return BOT_STARTING_XV_SLOTS.map((slot) => {
+  const replacementGroups: Array<PositionGroup> = [
+    "Front Row",
+    "Front Row",
+    "Front Row",
+    "Second Row",
+    "Back Row",
+    "Back Row",
+    "Halfbacks",
+    "Backs",
+    "Backs",
+    "Fullback",
+  ];
+  const rosterSlots = [
+    ...BOT_STARTING_XV_SLOTS,
+    ...replacementGroups.map((positionGroup, i) => ({
+      slot: 16 + i,
+      roleLabel: `Replacement ${i + 1}`,
+      positionGroup,
+    })),
+  ];
+
+  return rosterSlots.map((slot) => {
     const matching = humanPlayers.filter((p) => p.positionGroup === slot.positionGroup);
     const pool = matching.length > 0 ? matching : humanPlayers;
 
@@ -293,10 +314,16 @@ export function getSeasonCalendarDates(year: number, month1To12: number): Season
   return { workdays20, saturdays4 };
 }
 
-function shuffleArray<T>(items: ReadonlyArray<T>): Array<T> {
+function shuffleArray<T>(items: ReadonlyArray<T>, salt = ""): Array<T> {
   const arr: Array<T> = [...items];
+  const seedText = JSON.stringify(items) + salt;
+  let seed = 2_166_136_261;
+  for (let i = 0; i < seedText.length; i += 1) {
+    seed = Math.imul(seed ^ seedText.charCodeAt(i), 16_777_619) >>> 0;
+  }
   for (let i = arr.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
+    seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+    const j = seed % (i + 1);
     const tmp = arr[i];
     arr[i] = arr[j]!;
     arr[j] = tmp;
@@ -315,7 +342,7 @@ export function generateLeagueDoubleRoundRobin(params: {
   workdays20: ReadonlyArray<string>;
 }): Array<ScheduledMatchFixture> {
   const { seasonMonth, leagueLevel, teams, workdays20 } = params;
-  const randomized = shuffleArray(teams);
+  const randomized = shuffleArray(teams, "league-teams");
   const ring: Array<SeasonTeamEntry | null> = [...randomized, null];
 
   const firstHalfRounds: Array<
@@ -352,8 +379,8 @@ export function generateLeagueDoubleRoundRobin(params: {
     ring[0] = fixed;
   }
 
-  const first10Order = shuffleArray(firstHalfRounds);
-  const second10Order = shuffleArray(firstHalfRounds);
+  const first10Order = shuffleArray(firstHalfRounds, "first-half");
+  const second10Order = shuffleArray(firstHalfRounds, "second-half");
   const fixtures: Array<ScheduledMatchFixture> = [];
 
   first10Order.forEach((pairings, idx) => {

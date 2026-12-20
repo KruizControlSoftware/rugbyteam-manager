@@ -14,7 +14,7 @@ import type {
   TrainingScheduleEntry,
   VirtualPlayer,
 } from "@rugbyteam-manager/schemas";
-import { client } from "@/lib/amplify";
+import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { TrainingDrillIcon } from "@/components/TrainingDrillIcon";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -161,6 +161,7 @@ export function WeeklyTrainingScheduler({
     setBusyId(option.id);
     setErrorMsg(null);
     try {
+      const client = await loadAmplifyDataClient();
       const { errors } = await client.models.TrainingSchedule.create({
         managerProfileId,
         trainingOptionId: option.id,
@@ -173,6 +174,7 @@ export function WeeklyTrainingScheduler({
         participantIds: JSON.stringify([]),
         daysCompleted: 0,
         status: "scheduled",
+        expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
       });
 
       if (errors?.length) {
@@ -196,6 +198,7 @@ export function WeeklyTrainingScheduler({
     setBusyId(entry.id);
     setErrorMsg(null);
     try {
+      const client = await loadAmplifyDataClient();
       const { errors } = await client.models.TrainingSchedule.delete({
         id: entry.id,
       });
@@ -224,10 +227,12 @@ export function WeeklyTrainingScheduler({
     setBusyId(entry.id);
     setErrorMsg(null);
     try {
+      const client = await loadAmplifyDataClient();
       const nextIds = [...entry.participantIds, playerId];
       const { errors } = await client.models.TrainingSchedule.update({
         id: entry.id,
         participantIds: JSON.stringify(nextIds),
+        expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
       });
       if (errors?.length) {
         throw new Error(errors[0]?.message ?? "Could not add player.");
@@ -248,10 +253,12 @@ export function WeeklyTrainingScheduler({
     setBusyId(entry.id);
     setErrorMsg(null);
     try {
+      const client = await loadAmplifyDataClient();
       const nextIds = entry.participantIds.filter((id) => id !== playerId);
       const { errors } = await client.models.TrainingSchedule.update({
         id: entry.id,
         participantIds: JSON.stringify(nextIds),
+        expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
       });
       if (errors?.length) {
         throw new Error(errors[0]?.message ?? "Could not remove player.");
@@ -482,8 +489,8 @@ export function WeeklyTrainingScheduler({
                         >
                           <div className="truncate font-semibold">↳ {occupant.exerciseName}</div>
                           <div className="text-[9px] text-slate-400">
-                            Day {day - occupant.startDay + 1}/{occupant.durationDays} • Lane{" "}
-                            {lane + 1}
+                            Day {day - occupant.startDay + 1}/{occupant.durationDays}
+                            <span className="hidden sm:inline"> • Lane {lane + 1}</span>
                           </div>
                         </div>
                       );
@@ -509,28 +516,36 @@ export function WeeklyTrainingScheduler({
                         <div className="flex items-start justify-between gap-1.5">
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <div className="flex cursor-help items-center gap-1.5">
+                              <button
+                                type="button"
+                                className="flex min-w-0 cursor-help items-center gap-1.5 text-left"
+                              >
                                 <TrainingDrillIcon
                                   name={occupant.exerciseName}
                                   level={option?.level ?? "Team"}
-                                  className="h-8 w-8 shrink-0"
+                                  className="hidden h-8 w-8 shrink-0 sm:block"
                                 />
                                 <div className="min-w-0">
                                   <div className="line-clamp-2 font-bold leading-tight text-slate-100">
                                     {occupant.exerciseName}
                                   </div>
                                   <div className="text-[9px] text-slate-400">
-                                    {occupant.durationDays}d • {occupant.trainingLanes}L •{" "}
-                                    {occupant.participantIds.length}/
-                                    {option?.maxParticipants ?? "?"}
+                                    {occupant.durationDays} day
+                                    {occupant.durationDays === 1 ? "" : "s"} · {occupant.status}
                                   </div>
                                 </div>
-                              </div>
+                              </button>
                             </TooltipTrigger>
 
                             {option && (
                               <TooltipContent className="max-w-xs space-y-1.5 border-slate-700 bg-slate-950 p-3 text-xs text-slate-200">
                                 <div className="font-bold text-sky-300">{option.name}</div>
+                                <p className="text-[11px] text-slate-400">
+                                  {occupant.trainingLanes} training lane
+                                  {occupant.trainingLanes === 1 ? "" : "s"} ·{" "}
+                                  {occupant.participantIds.length}/{option.maxParticipants}{" "}
+                                  participants
+                                </p>
                                 <p className="text-[11px] text-slate-300">{option.description}</p>
                                 <div className="flex flex-wrap gap-1 pt-1">
                                   {Object.entries(option.teamBenefit).map(([k, v]) =>
@@ -637,9 +652,12 @@ export function WeeklyTrainingScheduler({
                                 >
                                   <Tooltip>
                                     <TooltipTrigger asChild>
-                                      <span className="cursor-help truncate text-[10px] text-slate-200 underline decoration-slate-700 decoration-dotted">
+                                      <button
+                                        type="button"
+                                        className="cursor-help truncate text-left text-[10px] text-slate-200 underline decoration-slate-700 decoration-dotted"
+                                      >
                                         {player.name}
-                                      </span>
+                                      </button>
                                     </TooltipTrigger>
 
                                     <TooltipContent className="w-64 space-y-1.5 border-slate-700 bg-slate-950 p-3 text-xs text-slate-200">

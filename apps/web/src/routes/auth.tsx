@@ -18,6 +18,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 export const Route = createFileRoute("/auth")({
+  // Auth state is browser-backed; do not evaluate getCurrentUser during SSR.
+  ssr: false,
   // Redirect already-authenticated managers straight to the dashboard
   beforeLoad: async () => {
     try {
