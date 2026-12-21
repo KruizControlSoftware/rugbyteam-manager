@@ -10,6 +10,16 @@ const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env)
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 const participantIdsSchema = z.array(z.string().min(1)).max(35);
+const CONDITIONAL_SCHEDULE_UPDATE = /* GraphQL */ `
+  mutation ConditionalScheduleUpdate(
+    $input: UpdateTrainingScheduleInput!
+    $condition: ModelTrainingScheduleConditionInput
+  ) {
+    updateTrainingSchedule(input: $input, condition: $condition) {
+      id
+    }
+  }
+`;
 
 function parseParticipantIds(value: unknown): Array<string> {
   let candidate: unknown = value;
@@ -52,6 +62,9 @@ export const handler: Schema["updateTrainingParticipants"]["functionHandler"] = 
     String(schedule.owner ?? "") !== String(profile.owner ?? "")
   ) {
     throw new Error("This training schedule does not belong to the manager profile.");
+  }
+  if (schedule.cleanupStartedAt) {
+    throw new Error("This training schedule is being removed. Please try again later.");
   }
   const { data: deletionRun, errors: deletionErrors } = await client.models.ProfileDeletionRun.get({
     id: managerProfileId,
@@ -103,12 +116,25 @@ export const handler: Schema["updateTrainingParticipants"]["functionHandler"] = 
     }
   }
 
-  const updated = await client.models.TrainingSchedule.update({
-    id: scheduleId,
-    participantIds: JSON.stringify(participantIds),
-    expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
+  const updated = await client.graphql({
+    query: CONDITIONAL_SCHEDULE_UPDATE,
+    variables: {
+      input: {
+        id: scheduleId,
+        participantIds: JSON.stringify(participantIds),
+        expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
+      },
+      condition: { cleanupStartedAt: { attributeExists: false } },
+    },
   });
-  if (updated.errors?.length) {
+  if ("errors" in updated && updated.errors?.length) {
+    const current = await client.models.TrainingSchedule.get({ id: scheduleId });
+    if (current.errors?.length) {
+      throw new Error(current.errors[0]?.message ?? "Could not recheck the training schedule.");
+    }
+    if (!current.data || current.data.cleanupStartedAt) {
+      throw new Error("This training schedule is being removed. Please try again later.");
+    }
     throw new Error(updated.errors[0]?.message ?? "Could not save training participants.");
   }
   const [profileAfterUpdate, deletionAfterUpdate] = await Promise.all([

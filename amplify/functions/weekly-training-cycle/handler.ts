@@ -15,7 +15,9 @@ const WeeklyCyclePlanSchema = z.object({
   managerProfileId: z.string(),
   weekStartGmt: z.string(),
   nextWeek: z.number().int().min(1),
-  scheduleCreates: z.array(TrainingScheduleEntrySchema),
+  scheduleCreates: z.array(
+    TrainingScheduleEntrySchema.extend({ sourceScheduleId: z.string().optional() }),
+  ),
 });
 
 type WeeklyCyclePlan = z.infer<typeof WeeklyCyclePlanSchema>;
@@ -88,6 +90,7 @@ async function buildPlan(managerProfileId: string, weekStartGmt: string): Promis
     | "durationDays"
     | "trainingLanes"
     | "participantIds"
+    | "cleanupStartedAt"
   >;
   const allSchedules: Array<CurrentSchedule> = [];
   let nextToken: string | undefined;
@@ -113,6 +116,7 @@ async function buildPlan(managerProfileId: string, weekStartGmt: string): Promis
           durationDays,
           trainingLanes,
           participantIds,
+          cleanupStartedAt,
         }) => ({
           id,
           trainingOptionId,
@@ -123,6 +127,7 @@ async function buildPlan(managerProfileId: string, weekStartGmt: string): Promis
           durationDays,
           trainingLanes,
           participantIds,
+          cleanupStartedAt,
         }),
       ),
     );
@@ -137,6 +142,9 @@ async function buildPlan(managerProfileId: string, weekStartGmt: string): Promis
   const nextWeek = currentWeek + 1;
   const scheduleCreates: WeeklyCyclePlan["scheduleCreates"] = [];
   for (const item of allSchedules) {
+    if (item.cleanupStartedAt) {
+      continue;
+    }
     const parsed = TrainingScheduleEntrySchema.safeParse({
       id: `weekly-${managerProfileId}-${nextWeek}-${String(item.id)}`,
       managerProfileId,
@@ -152,7 +160,7 @@ async function buildPlan(managerProfileId: string, weekStartGmt: string): Promis
       status: "scheduled",
     });
     if (parsed.success) {
-      scheduleCreates.push(parsed.data);
+      scheduleCreates.push({ ...parsed.data, sourceScheduleId: String(item.id) });
     }
   }
 
@@ -168,6 +176,39 @@ async function ensureSchedule(input: WeeklyCyclePlan["scheduleCreates"][number])
   if (await isProfileDeleting(input.managerProfileId)) {
     return;
   }
+  const generatedPrefix = `weekly-${input.managerProfileId}-${input.weekNumber}-`;
+  const sourceScheduleId =
+    input.sourceScheduleId ??
+    (input.id.startsWith(generatedPrefix) ? input.id.slice(generatedPrefix.length) : undefined);
+  const isSourceActive = async () => {
+    if (!sourceScheduleId) {
+      return true;
+    }
+    const source = await client.models.TrainingSchedule.get({ id: sourceScheduleId });
+    if (source.errors?.length) {
+      throw new Error(
+        source.errors[0]?.message ?? "Could not recheck the source training schedule.",
+      );
+    }
+    return Boolean(
+      source.data &&
+      String(source.data.managerProfileId) === input.managerProfileId &&
+      !source.data.cleanupStartedAt,
+    );
+  };
+  if (!(await isSourceActive())) {
+    const stale = await client.models.TrainingSchedule.get({ id: input.id });
+    if (stale.errors?.length) {
+      throw new Error(stale.errors[0]?.message ?? "Could not inspect a stale weekly schedule.");
+    }
+    if (stale.data) {
+      const deleted = await client.models.TrainingSchedule.delete({ id: input.id });
+      if (deleted.errors?.length) {
+        throw new Error(deleted.errors[0]?.message ?? "Could not remove a stale weekly schedule.");
+      }
+    }
+    return;
+  }
   const { data: existing, errors: existingErrors } = await client.models.TrainingSchedule.get({
     id: input.id,
   });
@@ -178,7 +219,18 @@ async function ensureSchedule(input: WeeklyCyclePlan["scheduleCreates"][number])
     return;
   }
   const created = await client.models.TrainingSchedule.create({
-    ...input,
+    id: input.id,
+    managerProfileId: input.managerProfileId,
+    trainingOptionId: input.trainingOptionId,
+    exerciseName: input.exerciseName,
+    weekNumber: input.weekNumber,
+    startDay: input.startDay,
+    laneIndex: input.laneIndex,
+    durationDays: input.durationDays,
+    trainingLanes: input.trainingLanes,
+    participantIds: input.participantIds,
+    daysCompleted: input.daysCompleted,
+    status: input.status,
     expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
   });
   if (created.errors?.length) {
@@ -188,6 +240,13 @@ async function ensureSchedule(input: WeeklyCyclePlan["scheduleCreates"][number])
         created.errors[0]?.message ?? `Could not persist weekly schedule item ${input.id}.`,
       );
     }
+  }
+  if (!(await isSourceActive())) {
+    const stale = await client.models.TrainingSchedule.delete({ id: input.id });
+    if (stale.errors?.length) {
+      throw new Error(stale.errors[0]?.message ?? "Could not remove a stale weekly schedule.");
+    }
+    return;
   }
   if (await isProfileDeleting(input.managerProfileId)) {
     const cleanup = await client.models.TrainingSchedule.delete({ id: input.id });

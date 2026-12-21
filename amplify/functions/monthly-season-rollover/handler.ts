@@ -29,36 +29,53 @@ Amplify.configure(resourceConfig, libraryOptions);
 
 const client = generateClient<Schema>();
 const lambdaClient = new LambdaClient({});
+const DueProfilePageSchema = z.object({
+  data: z.array(z.object({ id: z.string() })),
+  errors: z
+    .array(z.object({ message: z.string().nullable().optional() }))
+    .nullable()
+    .optional(),
+  nextToken: z.string().nullable().optional(),
+});
+
+const CONDITIONAL_SCHEDULE_UPDATE = /* GraphQL */ `
+  mutation ConditionalScheduleUpdate(
+    $input: UpdateTrainingScheduleInput!
+    $condition: ModelTrainingScheduleConditionInput
+  ) {
+    updateTrainingSchedule(input: $input, condition: $condition) {
+      id
+    }
+  }
+`;
+
+async function backfillScheduleExpiry(id: string, expiresAt: number): Promise<MutationResult> {
+  const updated = await client.graphql({
+    query: CONDITIONAL_SCHEDULE_UPDATE,
+    variables: {
+      input: { id, expiresAt },
+      condition: { cleanupStartedAt: { attributeExists: false } },
+    },
+  });
+  if (!("errors" in updated) || !updated.errors?.length) {
+    return {};
+  }
+  const current = await client.models.TrainingSchedule.get({ id });
+  if (current.errors?.length) {
+    return { errors: current.errors };
+  }
+  if (!current.data || current.data.cleanupStartedAt) {
+    return {};
+  }
+  return { errors: updated.errors };
+}
 
 async function finishDueProfileDeletions(todayGmt: string): Promise<void> {
   const functionName = env.DELETE_MANAGER_PROFILE_FUNCTION_NAME;
   if (!functionName) {
     throw new Error("The profile cleanup function is not configured.");
   }
-  const pendingRuns = await listAllPages(
-    (nextToken) => client.models.ProfileDeletionRun.list({ nextToken }),
-    "Could not load unfinished profile deletions.",
-  );
-  const dueIds = new Set<string>();
-  for (const run of pendingRuns) {
-    dueIds.add(String(run.managerProfileId));
-  }
-  // Query only profiles whose deletion date is due. The shared partition key
-  // keeps this lookup indexed as profile volume grows instead of paging every
-  // user at each monthly rollover.
-  const dueProfiles = await listAllPages(
-    (nextToken) =>
-      client.models.ManagerProfile.listManagersByPartitionAndDeletionDate({
-        managerProfilePartition: "GLOBAL",
-        deletionDate: { le: todayGmt },
-        nextToken,
-      }),
-    "Could not load profiles scheduled for deletion.",
-  );
-  for (const profile of dueProfiles) {
-    dueIds.add(String(profile.id));
-  }
-  for (const managerProfileId of dueIds) {
+  const invokeCleanup = async (managerProfileId: string) => {
     const result = await lambdaClient.send(
       new InvokeCommand({
         FunctionName: functionName,
@@ -84,7 +101,55 @@ async function finishDueProfileDeletions(todayGmt: string): Promise<void> {
     if (outcome !== "completed" && outcome !== "not-due") {
       throw new Error(`Profile deletion ${managerProfileId} did not confirm completion.`);
     }
-  }
+  };
+
+  // Resume journals first. Completed cleanup removes its run and profile, so
+  // the following due-profile query cannot encounter those IDs a second time.
+  let nextToken: string | undefined;
+  const seenRunTokens = new Set<string>();
+  do {
+    const page = await client.models.ProfileDeletionRun.list({ limit: 100, nextToken });
+    if (page.errors?.length) {
+      throw new Error(page.errors[0]?.message ?? "Could not load unfinished profile deletions.");
+    }
+    for (const run of page.data) {
+      await invokeCleanup(String(run.managerProfileId));
+    }
+    nextToken = page.nextToken ?? undefined;
+    if (nextToken && seenRunTokens.has(nextToken)) {
+      throw new Error("Profile deletion journal query returned a repeated continuation token.");
+    }
+    if (nextToken) {
+      seenRunTokens.add(nextToken);
+    }
+  } while (nextToken);
+
+  // Query only due profiles, one page at a time, instead of holding every due
+  // profile and journal in Lambda memory until processing starts.
+  nextToken = undefined;
+  const seenProfileTokens = new Set<string>();
+  do {
+    const response = await client.models.ManagerProfile.listManagersByPartitionAndDeletionDate({
+      managerProfilePartition: "GLOBAL",
+      deletionDate: { le: todayGmt },
+      limit: 100,
+      nextToken,
+    });
+    const page = DueProfilePageSchema.parse(response);
+    if (page.errors?.length) {
+      throw new Error(page.errors[0]?.message ?? "Could not load profiles scheduled for deletion.");
+    }
+    for (const profile of page.data) {
+      await invokeCleanup(String(profile.id));
+    }
+    nextToken = page.nextToken ?? undefined;
+    if (nextToken && seenProfileTokens.has(nextToken)) {
+      throw new Error("Due profile query returned a repeated continuation token.");
+    }
+    if (nextToken) {
+      seenProfileTokens.add(nextToken);
+    }
+  } while (nextToken);
 }
 
 async function ensureMatch(input: Parameters<typeof client.models.Match.create>[0]): Promise<void> {
@@ -886,7 +951,7 @@ export const handler = async (): Promise<void> => {
     const scheduleExpiry = Math.floor(now.getTime() / 1000) + 90 * 24 * 60 * 60;
     await backfillExpirationPages(
       (token) => client.models.TrainingSchedule.list({ nextToken: token }),
-      (id, expiresAt) => client.models.TrainingSchedule.update({ id, expiresAt }),
+      backfillScheduleExpiry,
       scheduleExpiry,
       "Could not backfill training-schedule expiry.",
     );
@@ -1405,6 +1470,9 @@ export const handler = async (): Promise<void> => {
     }
 
     for (const schedule of currentSchedules) {
+      if (schedule.cleanupStartedAt) {
+        continue;
+      }
       const currentIds = parseStringArray(schedule.participantIds);
       const filteredIds = currentIds.filter((id) => validPlayerIds.has(id));
       const desiredExpiry = Math.floor(now.getTime() / 1000) + 90 * 24 * 60 * 60;
@@ -1413,12 +1481,25 @@ export const handler = async (): Promise<void> => {
         typeof schedule.expiresAt !== "number" ||
         schedule.expiresAt < desiredExpiry - 30 * 24 * 60 * 60
       ) {
-        const updated = await client.models.TrainingSchedule.update({
-          id: String(schedule.id),
-          participantIds: JSON.stringify(filteredIds),
-          expiresAt: desiredExpiry,
+        const updated = await client.graphql({
+          query: CONDITIONAL_SCHEDULE_UPDATE,
+          variables: {
+            input: {
+              id: String(schedule.id),
+              participantIds: JSON.stringify(filteredIds),
+              expiresAt: desiredExpiry,
+            },
+            condition: { cleanupStartedAt: { attributeExists: false } },
+          },
         });
-        if (updated.errors?.length) {
+        if ("errors" in updated && updated.errors?.length) {
+          const current = await client.models.TrainingSchedule.get({ id: String(schedule.id) });
+          if (current.errors?.length) {
+            throw new Error(current.errors[0]?.message ?? "Could not recheck a training schedule.");
+          }
+          if (!current.data || current.data.cleanupStartedAt) {
+            continue;
+          }
           throw new Error(updated.errors[0]?.message ?? "Could not prune schedule participants.");
         }
       }

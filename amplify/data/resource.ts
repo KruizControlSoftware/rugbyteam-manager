@@ -326,6 +326,7 @@ const schema = a
         participantIds: a.json().required(), // string[]
         daysCompleted: a.integer().default(0),
         status: a.string().default("scheduled"),
+        cleanupStartedAt: a.datetime(),
         expiresAt: a.integer(),
       })
       .secondaryIndexes((index) => [

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { useForm } from "@tanstack/react-form";
 import { getCurrentUser, signOut } from "aws-amplify/auth";
@@ -100,6 +100,13 @@ function OnboardingPage() {
   const [avatarBlob, setAvatarBlob] = useState<Blob | null>(null);
   const [avatarPreviewUrl, setAvatarPreviewUrl] = useState<string>(DEFAULT_AVATAR_128);
   const [preferredMatchTimeGmt, setPreferredMatchTimeGmt] = useState("19:00");
+
+  useEffect(() => {
+    if (!avatarPreviewUrl.startsWith("blob:")) {
+      return;
+    }
+    return () => URL.revokeObjectURL(avatarPreviewUrl);
+  }, [avatarPreviewUrl]);
 
   const form = useForm({
     defaultValues: {

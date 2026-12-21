@@ -23,6 +23,17 @@ const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env)
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 
+const CONDITIONAL_SCHEDULE_UPDATE = /* GraphQL */ `
+  mutation ConditionalScheduleUpdate(
+    $input: UpdateTrainingScheduleInput!
+    $condition: ModelTrainingScheduleConditionInput
+  ) {
+    updateTrainingSchedule(input: $input, condition: $condition) {
+      id
+    }
+  }
+`;
+
 async function isProfileDeleting(managerProfileId: string): Promise<boolean> {
   const [deletion, profile] = await Promise.all([
     client.models.ProfileDeletionRun.get({ id: managerProfileId }),
@@ -232,6 +243,7 @@ async function buildPlan(managerProfileId: string, date: Date): Promise<Settleme
       String(s.managerProfileId) === managerProfileId &&
       String(s.owner ?? "") === String(profile.owner ?? "") &&
       number(s.weekNumber, 1) === week &&
+      !s.cleanupStartedAt &&
       s.status !== "completed",
   );
   const ownedOptions = options.filter(
@@ -584,11 +596,24 @@ async function applySavedSettlement(
     if (await isProfileDeleting(managerProfileId)) {
       return;
     }
-    const result = await client.models.TrainingSchedule.update({
-      ...update,
-      expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
+    const result = await client.graphql({
+      query: CONDITIONAL_SCHEDULE_UPDATE,
+      variables: {
+        input: {
+          ...update,
+          expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
+        },
+        condition: { cleanupStartedAt: { attributeExists: false } },
+      },
     });
-    if (result.errors?.length) {
+    if ("errors" in result && result.errors?.length) {
+      const current = await client.models.TrainingSchedule.get({ id: update.id });
+      if (current.errors?.length) {
+        throw new Error(current.errors[0]?.message ?? "Could not recheck daily schedule progress.");
+      }
+      if (!current.data || current.data.cleanupStartedAt) {
+        continue;
+      }
       throw new Error(result.errors[0]?.message ?? "Daily schedule progress could not be saved.");
     }
   }

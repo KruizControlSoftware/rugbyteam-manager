@@ -79,20 +79,20 @@ export const handler: Schema["removeOwnedTrainingSchedule"]["functionHandler"] =
   if (deletionRun || profile.deletionDate) {
     throw new Error("This manager profile is being deleted.");
   }
-  if (!target) {
-    return true;
-  }
   if (
-    String(target.managerProfileId) !== managerProfileId ||
-    String(target.owner ?? "") !== String(profile.owner ?? "")
+    target &&
+    (String(target.managerProfileId) !== managerProfileId ||
+      String(target.owner ?? "") !== String(profile.owner ?? ""))
   ) {
     throw new Error("The training schedule does not belong to this manager profile.");
   }
-  if (Number(target.startDay) === getGmtDayInfo().dayOfWeek) {
+  if (target && Number(target.startDay) === getGmtDayInfo().dayOfWeek) {
     throw new Error("A training drill cannot be removed on the day it is scheduled.");
   }
 
-  const allScheduleIds = new Set<string>([scheduleId]);
+  // Keep retrying descendant cleanup when a prior invocation deleted the root
+  // row before failing on one of its weekly copies.
+  const allScheduleIds = new Set<string>(target ? [scheduleId] : []);
   let scheduleToken: string | undefined;
   const seenScheduleTokens = new Set<string>();
   do {
@@ -116,6 +116,19 @@ export const handler: Schema["removeOwnedTrainingSchedule"]["functionHandler"] =
       seenScheduleTokens.add(scheduleToken);
     }
   } while (scheduleToken);
+
+  // Mark rows before rewriting journals or deleting. A weekly rollover that
+  // already holds a stale plan checks this marker both before and after each
+  // copy, so it cannot leave a new descendant behind the deletion scan.
+  const cleanupStartedAt = new Date().toISOString();
+  for (const id of allScheduleIds) {
+    const marked = await client.models.TrainingSchedule.update({ id, cleanupStartedAt });
+    if (marked.errors?.length) {
+      throw new Error(
+        marked.errors[0]?.message ?? `Could not mark training schedule ${id} for cleanup.`,
+      );
+    }
+  }
 
   for (const status of ["planned", "completed"] as const) {
     let dailyToken: string | undefined;

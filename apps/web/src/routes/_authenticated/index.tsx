@@ -384,7 +384,7 @@ function ManagerDashboard() {
   const [now, setNow] = useState(() => new Date());
   const [seasonReviewMonth, setSeasonReviewMonth] = useState<string | null>(null);
   const [reviewFixturesMonth, setReviewFixturesMonth] = useState<string | null>(null);
-  const dismissedSeasonReviews = useRef(new Set<string>());
+  const dismissedSeasonReviewMonth = useRef<string | null>(null);
   useEffect(() => {
     let interval: number | undefined;
     const resyncClock = () => {
@@ -417,7 +417,7 @@ function ManagerDashboard() {
       const monthStartAtTwoGmt = Date.UTC(current.getUTCFullYear(), current.getUTCMonth(), 1, 2);
       const isDue = current.getTime() >= monthStartAtTwoGmt;
       const dismissedKey = `rugbyteam:season-review:${profile.id}:${reviewMonth}:closed`;
-      let isDismissed = dismissedSeasonReviews.current.has(reviewMonth);
+      let isDismissed = dismissedSeasonReviewMonth.current === reviewMonth;
       try {
         isDismissed ||= window.localStorage.getItem(dismissedKey) === "true";
       } catch {
@@ -623,7 +623,7 @@ function ManagerDashboard() {
             managerProfileId={profile.id}
             previousLeagueLevel={profile.previousLeagueLevel}
             onEnterNewSeason={() => {
-              dismissedSeasonReviews.current.add(seasonReviewMonth);
+              dismissedSeasonReviewMonth.current = seasonReviewMonth;
               try {
                 window.localStorage.setItem(
                   `rugbyteam:season-review:${profile.id}:${seasonReviewMonth}:closed`,
@@ -636,7 +636,7 @@ function ManagerDashboard() {
               setSeasonReviewMonth(null);
             }}
             onClose={() => {
-              dismissedSeasonReviews.current.add(seasonReviewMonth);
+              dismissedSeasonReviewMonth.current = seasonReviewMonth;
               try {
                 window.localStorage.setItem(
                   `rugbyteam:season-review:${profile.id}:${seasonReviewMonth}:closed`,
