@@ -560,6 +560,7 @@ async function deleteMatchesWithSimulations(
       ],
     ] as const) {
       let nextToken: string | undefined;
+      const seenTokens = new Set<string>();
       do {
         const page = await fetchPage(nextToken);
         if (page.errors?.length) {
@@ -574,6 +575,12 @@ async function deleteMatchesWithSimulations(
           }
         }
         nextToken = page.nextToken ?? undefined;
+        if (nextToken && seenTokens.has(nextToken)) {
+          throw new Error(`The match ${label} cleanup query repeated a continuation token.`);
+        }
+        if (nextToken) {
+          seenTokens.add(nextToken);
+        }
       } while (nextToken);
     }
     // Simulations use the match ID as their primary key, so Get avoids a

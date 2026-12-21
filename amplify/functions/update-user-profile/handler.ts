@@ -2,7 +2,12 @@ import { CopyObjectCommand, DeleteObjectCommand, S3Client } from "@aws-sdk/clien
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
-import { SupportedLanguageSchema, TeamOnboardingSchema } from "@rugbyteam-manager/schemas";
+import {
+  KitColorSchema,
+  normalizeKitColor,
+  SupportedLanguageSchema,
+  TeamOnboardingSchema,
+} from "@rugbyteam-manager/schemas";
 import type { TeamOnboardingInput } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/update-user-profile";
 import type { Schema } from "../../data/resource";
@@ -32,6 +37,8 @@ type ConditionalProfileUpdateInput = {
   teamName?: string;
   nationality?: string;
   preferredLanguage?: string;
+  jerseyColor?: string;
+  shortsColor?: string;
   avatarCleanupKey?: string | null;
   avatarKey?: string;
   avatarUpdateLeaseToken?: string | null;
@@ -47,6 +54,7 @@ type ProfileCondition = {
   and?: Array<ProfileCondition>;
   or?: Array<ProfileCondition>;
   deletionDate?: { attributeExists?: boolean };
+  deletionStartedAt?: { attributeExists?: boolean };
   avatarKey?: { attributeExists?: boolean; eq?: string | null };
   avatarCleanupKey?: { attributeExists?: boolean; eq?: string | null };
   avatarUpdateLeaseToken?: { attributeExists?: boolean; eq?: string | null };
@@ -167,6 +175,14 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
     }
     detailsInput.preferredLanguage = parsedLanguage.data;
   }
+  const jerseyColor =
+    typeof event.arguments.jerseyColor === "string"
+      ? normalizeKitColor(KitColorSchema.parse(event.arguments.jerseyColor))
+      : undefined;
+  const shortsColor =
+    typeof event.arguments.shortsColor === "string"
+      ? normalizeKitColor(KitColorSchema.parse(event.arguments.shortsColor))
+      : undefined;
   const details = TeamOnboardingSchema.partial().parse(detailsInput);
 
   const { data: initialProfile, errors } = await client.models.ManagerProfile.get({
@@ -187,6 +203,9 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
   if (initialProfile.deletionDate) {
     throw new Error("A profile scheduled for deletion cannot be updated.");
   }
+  if (initialProfile.deletionStartedAt) {
+    throw new Error("A profile whose deletion has started cannot be updated.");
+  }
 
   // Serialize profile edits. The lease is longer than this Lambda timeout, so a timed-out
   // invocation becomes retryable after expiry. Every write below is fenced by this token.
@@ -202,6 +221,7 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
     {
       and: [
         { deletionDate: { attributeExists: false } },
+        { deletionStartedAt: { attributeExists: false } },
         {
           or: [
             { avatarUpdateLeaseUntilEpochSeconds: { attributeExists: false } },
@@ -220,7 +240,12 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
     if (rereadErrors?.length) {
       throw new Error(rereadErrors[0]?.message ?? "Could not reload the manager profile.");
     }
-    if (!profile || profile.avatarUpdateLeaseToken !== leaseToken || profile.deletionDate) {
+    if (
+      !profile ||
+      profile.avatarUpdateLeaseToken !== leaseToken ||
+      profile.deletionDate ||
+      profile.deletionStartedAt
+    ) {
       throw new Error("The manager profile changed while it was being updated.");
     }
 
@@ -259,6 +284,7 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
       and: [
         { avatarUpdateLeaseToken: { eq: leaseToken } },
         { deletionDate: { attributeExists: false } },
+        { deletionStartedAt: { attributeExists: false } },
       ],
     };
 
@@ -288,6 +314,12 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
     }
     if (details.preferredLanguage !== undefined) {
       updates.preferredLanguage = details.preferredLanguage;
+    }
+    if (jerseyColor !== undefined) {
+      updates.jerseyColor = jerseyColor;
+    }
+    if (shortsColor !== undefined) {
+      updates.shortsColor = shortsColor;
     }
 
     if (stagedAvatarKey && permanentAvatarKey && permanentAvatarKey !== currentAvatarKey) {

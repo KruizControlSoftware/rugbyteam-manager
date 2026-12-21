@@ -6,6 +6,7 @@ import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtim
 import { DynamoDBClient, TransactWriteItemsCommand } from "@aws-sdk/client-dynamodb";
 import type { TransactWriteItemsCommandInput } from "@aws-sdk/client-dynamodb";
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
+import { getBotKitColor, normalizeKitColor } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/simulate-single-match";
 import type { Schema } from "../../data/resource";
 
@@ -436,6 +437,8 @@ interface MatchTeamState {
   teamId: string;
   teamName: string;
   isBot: boolean;
+  jerseyColor: string;
+  shortsColor: string;
   division: number;
   chemistry: object;
   managerStrategy: Array<MatchStrategySetting>;
@@ -532,6 +535,8 @@ const STARTER_COORDINATES: ReadonlyArray<readonly [number, number]> = [
 
 interface MatchTeamProfile {
   id: string;
+  jerseyColor: string | null;
+  shortsColor: string | null;
   deletionDate: string | null;
   leagueLevel: number | null;
   scrumCohesion: number | null;
@@ -698,6 +703,7 @@ async function loadTeamSnapshot(
   botControlled: boolean,
   homeSide: boolean,
   profileById: ReadonlyMap<string, MatchTeamProfile>,
+  kit: { jerseyColor: string; shortsColor: string },
 ): Promise<MatchTeamState> {
   const profile = profileById.get(teamId);
   let roster: Array<MatchPlayerSnapshot> = [];
@@ -718,6 +724,7 @@ async function loadTeamSnapshot(
     teamId,
     teamName,
     isBot: botControlled || !profile || Boolean(profile.deletionDate),
+    ...kit,
     division: Number(profile?.leagueLevel ?? 1),
     chemistry: profile
       ? {
@@ -1142,6 +1149,10 @@ export const handler = async (event: MatchEvent) => {
               String(result.data.id),
               {
                 id: String(result.data.id),
+                jerseyColor:
+                  typeof result.data.jerseyColor === "string" ? result.data.jerseyColor : null,
+                shortsColor:
+                  typeof result.data.shortsColor === "string" ? result.data.shortsColor : null,
                 deletionDate:
                   typeof result.data.deletionDate === "string" ? result.data.deletionDate : null,
                 leagueLevel:
@@ -1182,6 +1193,28 @@ export const handler = async (event: MatchEvent) => {
     Boolean(match.awayIsBot) ||
     !profileById.has(awayTeamId) ||
     Boolean(profileById.get(awayTeamId)?.deletionDate);
+  const homeProfile = profileById.get(homeTeamId);
+  const awayProfile = profileById.get(awayTeamId);
+  const humanHomeJerseyColor = normalizeKitColor(homeProfile?.jerseyColor);
+  const humanHomeShortsColor = normalizeKitColor(homeProfile?.shortsColor);
+  const humanAwayJerseyColor = normalizeKitColor(awayProfile?.jerseyColor);
+  const humanAwayShortsColor = normalizeKitColor(awayProfile?.shortsColor);
+  const homeKit = {
+    jerseyColor: homeBotControlled
+      ? getBotKitColor(humanAwayJerseyColor, !awayBotControlled)
+      : humanHomeJerseyColor,
+    shortsColor: homeBotControlled
+      ? getBotKitColor(humanAwayShortsColor, !awayBotControlled)
+      : humanHomeShortsColor,
+  };
+  const awayKit = {
+    jerseyColor: awayBotControlled
+      ? getBotKitColor(humanHomeJerseyColor, !homeBotControlled)
+      : humanAwayJerseyColor,
+    shortsColor: awayBotControlled
+      ? getBotKitColor(humanHomeShortsColor, !homeBotControlled)
+      : humanAwayShortsColor,
+  };
   const initialState = {
     matchId,
     field: { length: 100, width: 70, unit: "relative-units" },
@@ -1196,6 +1229,7 @@ export const handler = async (event: MatchEvent) => {
         homeBotControlled,
         true,
         profileById,
+        homeKit,
       ),
       await loadTeamSnapshot(
         awayTeamId,
@@ -1204,6 +1238,7 @@ export const handler = async (event: MatchEvent) => {
         awayBotControlled,
         false,
         profileById,
+        awayKit,
       ),
     ],
   };

@@ -152,3 +152,4 @@ export * from "./player.ts";
 export * from "./training.ts";
 export * from "./season.ts";
 export * from "./daily-projection.ts";
+export * from "./kit.ts";

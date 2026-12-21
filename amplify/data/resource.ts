@@ -58,6 +58,14 @@ const schema = a
         owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
         alias: a.string().required(),
         teamName: a.string().required(),
+        jerseyColor: a
+          .string()
+          .default("#FFFFFF")
+          .authorization((allow) => [allow.owner().to(["read"])]),
+        shortsColor: a
+          .string()
+          .default("#FFFFFF")
+          .authorization((allow) => [allow.owner().to(["read"])]),
         nationality: a.string().required(),
         preferredLanguage: a.string().required(),
         // Chosen once during onboarding so future invitations never interrupt kickoff.
@@ -744,6 +752,8 @@ const schema = a
         teamName: a.string(),
         nationality: a.string(),
         preferredLanguage: a.string(),
+        jerseyColor: a.string(),
+        shortsColor: a.string(),
         avatarKey: a.string(),
       })
       .returns(a.boolean())

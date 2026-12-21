@@ -109,29 +109,50 @@ async function releaseCleanupLease(runId: string, token: string): Promise<void> 
 async function claimDeletionStart(
   managerProfileId: string,
   deletionDate: string,
-): Promise<boolean> {
+): Promise<"started" | "busy" | "not-due"> {
+  const nowEpochSeconds = Math.floor(Date.now() / 1000);
   const today = new Date().toISOString().slice(0, 10);
   const result = await client.graphql({
     query: CONDITIONAL_PROFILE_UPDATE,
     variables: {
       input: { id: managerProfileId, deletionStartedAt: new Date().toISOString() },
       condition: {
-        deletionDate: { eq: deletionDate, le: today },
-        deletionStartedAt: { attributeExists: false },
+        and: [
+          { deletionDate: { eq: deletionDate, le: today } },
+          { deletionStartedAt: { attributeExists: false } },
+          {
+            or: [
+              { avatarUpdateLeaseUntilEpochSeconds: { attributeExists: false } },
+              { avatarUpdateLeaseUntilEpochSeconds: { eq: null } },
+              { avatarUpdateLeaseUntilEpochSeconds: { le: nowEpochSeconds } },
+            ],
+          },
+        ],
       },
     },
   });
   if (!("errors" in result) || !result.errors?.length) {
-    return true;
+    return "started";
   }
   const current = await client.models.ManagerProfile.get({ id: managerProfileId });
   if (current.errors?.length) {
     throw new Error(current.errors[0]?.message ?? "Could not recheck the deletion claim.");
   }
   if (current.data?.deletionDate !== deletionDate) {
-    return false;
+    return "not-due";
   }
-  return Boolean(current.data.deletionStartedAt);
+  if (current.data.deletionStartedAt) {
+    return "started";
+  }
+  if (
+    typeof current.data.avatarUpdateLeaseUntilEpochSeconds === "number" &&
+    current.data.avatarUpdateLeaseUntilEpochSeconds > nowEpochSeconds
+  ) {
+    return "busy";
+  }
+  throw new Error(
+    result.errors?.[0]?.message ?? "Could not claim the due profile deletion for cleanup.",
+  );
 }
 
 interface Page<T> {
@@ -287,6 +308,7 @@ async function deleteMatchAndSimulation(matchId: string): Promise<void> {
     ],
   ] as const) {
     let nextToken: string | undefined;
+    const seenTokens = new Set<string>();
     do {
       const page = await fetchPage(nextToken);
       if (page.errors?.length) {
@@ -301,6 +323,12 @@ async function deleteMatchAndSimulation(matchId: string): Promise<void> {
         }
       }
       nextToken = page.nextToken ?? undefined;
+      if (nextToken && seenTokens.has(nextToken)) {
+        throw new Error(`The match ${label} cleanup query repeated a continuation token.`);
+      }
+      if (nextToken) {
+        seenTokens.add(nextToken);
+      }
     } while (nextToken);
   }
 
@@ -655,7 +683,11 @@ export const handler = async (event: unknown): Promise<"completed" | "busy" | "n
       if (typeof profile.deletionDate !== "string" || profile.deletionDate > today) {
         return "not-due";
       }
-      if (!(await claimDeletionStart(managerProfileId, profile.deletionDate))) {
+      const start = await claimDeletionStart(managerProfileId, profile.deletionDate);
+      if (start === "busy") {
+        return "busy";
+      }
+      if (start === "not-due") {
         return "not-due";
       }
     }

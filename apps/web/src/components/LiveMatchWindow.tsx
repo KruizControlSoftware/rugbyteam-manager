@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
+import { DEFAULT_KIT_COLOR, normalizeKitColor } from "@rugbyteam-manager/schemas";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { MatchFlowNotification } from "@/components/MatchFlowNotification";
 import type { MatchFlowKind } from "@/components/MatchFlowNotification";
@@ -62,6 +63,59 @@ interface MatchActionEvent {
   minuteLabel: string;
   text: string;
   highlight: boolean;
+}
+
+interface MatchTeamKit {
+  jerseyColor: string;
+  shortsColor: string;
+}
+
+interface MatchKitColors {
+  home: MatchTeamKit;
+  away: MatchTeamKit;
+}
+
+const DEFAULT_MATCH_KIT: MatchTeamKit = {
+  jerseyColor: DEFAULT_KIT_COLOR,
+  shortsColor: DEFAULT_KIT_COLOR,
+};
+const DEFAULT_MATCH_KIT_COLORS: MatchKitColors = {
+  home: DEFAULT_MATCH_KIT,
+  away: DEFAULT_MATCH_KIT,
+};
+
+function MatchKitSwatches({
+  teamName,
+  kit,
+  align = "left",
+}: {
+  teamName: string;
+  kit: MatchTeamKit;
+  align?: "left" | "right";
+}) {
+  return (
+    <div
+      aria-label={`${teamName} kit colors`}
+      className={`mt-1 flex items-center gap-2 text-[9px] text-slate-400 ${align === "right" ? "justify-end" : "justify-start"}`}
+    >
+      <span className="inline-flex items-center gap-1">
+        Jersey
+        <span
+          aria-label={`Jersey ${kit.jerseyColor}`}
+          className="inline-block h-3 w-3 rounded-sm border border-slate-500"
+          style={{ backgroundColor: kit.jerseyColor }}
+        />
+      </span>
+      <span className="inline-flex items-center gap-1">
+        Shorts
+        <span
+          aria-label={`Shorts ${kit.shortsColor}`}
+          className="inline-block h-3 w-3 rounded-sm border border-slate-500"
+          style={{ backgroundColor: kit.shortsColor }}
+        />
+      </span>
+    </div>
+  );
 }
 
 export interface LiveMatchWindowProps {
@@ -129,6 +183,7 @@ export function LiveMatchWindow({
 
   const [displayHomeScore, setDisplayHomeScore] = useState<number>(0);
   const [displayAwayScore, setDisplayAwayScore] = useState<number>(0);
+  const [matchKitColors, setMatchKitColors] = useState<MatchKitColors>(DEFAULT_MATCH_KIT_COLORS);
   const [matchStartedAtMs, setMatchStartedAtMs] = useState<number | null>(null);
   const [clockText, setClockText] = useState<string>("0:00");
   const [actionLog, setActionLog] = useState<Array<MatchActionEvent>>([]);
@@ -152,6 +207,28 @@ export function LiveMatchWindow({
   const triggeredMatchIdsRef = useRef<Set<string>>(new Set());
   const lastEventSequenceRef = useRef<Record<string, number>>({});
   const completionNotifiedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const retainedMatchIds = new Set(matches.map((match) => match.id));
+    if (manualMatch) {
+      retainedMatchIds.add(manualMatch.id);
+    }
+    for (const matchId of triggeredMatchIdsRef.current) {
+      if (!retainedMatchIds.has(matchId)) {
+        triggeredMatchIdsRef.current.delete(matchId);
+      }
+    }
+    for (const matchId of completionNotifiedRef.current) {
+      if (!retainedMatchIds.has(matchId)) {
+        completionNotifiedRef.current.delete(matchId);
+      }
+    }
+    for (const matchId of Object.keys(lastEventSequenceRef.current)) {
+      if (!retainedMatchIds.has(matchId)) {
+        delete lastEventSequenceRef.current[matchId];
+      }
+    }
+  }, [manualMatch, matches]);
 
   const nextScheduledKickoffMs = useMemo(() => {
     return matches
@@ -435,6 +512,7 @@ export function LiveMatchWindow({
       triggeredMatchIdsRef.current.add(match.id);
       setActiveMatchId(match.id);
       setIsModalOpen(true);
+      setMatchKitColors(DEFAULT_MATCH_KIT_COLORS);
       setHasDismissedFinishedBanner(false);
       setConnectionError(null);
       const client = await loadAmplifyDataClient();
@@ -485,6 +563,16 @@ export function LiveMatchWindow({
           const awayScore = typeof result.awayScore === "number" ? result.awayScore : 0;
           setDisplayHomeScore(homeScore);
           setDisplayAwayScore(awayScore);
+          setMatchKitColors({
+            home: {
+              jerseyColor: normalizeKitColor(result.homeJerseyColor),
+              shortsColor: normalizeKitColor(result.homeShortsColor),
+            },
+            away: {
+              jerseyColor: normalizeKitColor(result.awayJerseyColor),
+              shortsColor: normalizeKitColor(result.awayShortsColor),
+            },
+          });
           const winnersRaw = state.winners;
           const parsedWinners: unknown =
             typeof winnersRaw === "string" ? (JSON.parse(winnersRaw) as unknown) : [];
@@ -701,6 +789,7 @@ export function LiveMatchWindow({
   const candidateFlowKind = candidateMatch
     ? getMatchFlowKind(candidateMatch, myTeamId, manualMatch?.id === candidateMatch.id)
     : undefined;
+  const candidateKit = candidateMatch ? matchKitColors : undefined;
   const leftColumnStyle: CSSProperties & { "--left-column-width": string } = {
     "--left-column-width": `${leftColPct}%`,
   };
@@ -741,7 +830,7 @@ export function LiveMatchWindow({
       )}
 
       {/* Centered Live Match Window Modal */}
-      {isModalOpen && candidateMatch && (
+      {isModalOpen && candidateMatch && candidateKit && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 backdrop-blur-sm sm:p-6">
           <div className="flex h-[calc(100dvh-1.5rem)] w-[95vw] max-w-7xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl sm:h-[90vh]">
             {/* Modal Header */}
@@ -797,6 +886,10 @@ export function LiveMatchWindow({
                       <p className="truncate text-sm font-bold text-white">
                         {candidateMatch.homeTeamName}
                       </p>
+                      <MatchKitSwatches
+                        teamName={candidateMatch.homeTeamName}
+                        kit={candidateKit.home}
+                      />
                     </div>
 
                     <div className="mx-1 flex items-center gap-1.5 sm:mx-4 sm:gap-4">
@@ -821,6 +914,11 @@ export function LiveMatchWindow({
                       <p className="truncate text-sm font-bold text-white">
                         {candidateMatch.awayTeamName}
                       </p>
+                      <MatchKitSwatches
+                        teamName={candidateMatch.awayTeamName}
+                        kit={candidateKit.away}
+                        align="right"
+                      />
                     </div>
                   </div>
 
