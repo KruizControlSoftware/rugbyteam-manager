@@ -81,13 +81,27 @@ export const handler = async () => {
     if (match.status !== "scheduled") {
       continue;
     }
+    const homeProfile = profileById.get(String(match.homeTeamId));
+    const awayProfile = profileById.get(String(match.awayTeamId));
     // A due profile deletion has already fenced new challenge claims. Do not
     // turn its scheduled fixtures live while the cleanup transaction is
     // removing them. Existing live matches still resume above and can finish.
-    if (
-      profileById.get(String(match.homeTeamId))?.deletionStartedAt ||
-      profileById.get(String(match.awayTeamId))?.deletionStartedAt
-    ) {
+    if (homeProfile?.deletionStartedAt || awayProfile?.deletionStartedAt) {
+      continue;
+    }
+    // The Monday weekly workflow and this hourly dispatcher can start at
+    // 00:00 UTC. Hold a fixture while either human manager has a due pending
+    // kickoff preference. The weekly workflow updates all scheduled fixtures
+    // before it clears that pending marker, so the next dispatcher pass will
+    // see the new time without racing the rollover. This check only defers
+    // dispatch; preference activation remains exclusively in weekly rollover.
+    const hasDueKickoffPreference = [homeProfile, awayProfile].some(
+      (profile) =>
+        profile?.pendingPreferredMatchTimeGmt &&
+        profile.preferredMatchTimeEffectiveDateGmt &&
+        profile.preferredMatchTimeEffectiveDateGmt <= todayGmtDate,
+    );
+    if (hasDueKickoffPreference) {
       continue;
     }
     const matchDate = String(match.matchDateGmt ?? "");

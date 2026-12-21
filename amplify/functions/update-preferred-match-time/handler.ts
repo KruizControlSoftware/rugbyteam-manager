@@ -38,58 +38,27 @@ export const handler: Schema["updatePreferredMatchTime"]["functionHandler"] = as
   }
   const nextTimeGmt = parsedTime.data;
 
-  // 1. Update ManagerProfile preference
+  const now = new Date();
+  const weekdayGmt = now.getUTCDay();
+  // Monday through Saturday edits take effect on the next Monday. Sunday edits
+  // wait through the Monday-Sunday week that is about to begin, so they take
+  // effect on the Monday after that week has finished.
+  const daysUntilEffective = weekdayGmt === 0 ? 8 : 8 - weekdayGmt;
+  const effectiveDateGmt = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + daysUntilEffective),
+  )
+    .toISOString()
+    .slice(0, 10);
+
+  // Keep the active preference and scheduled fixtures unchanged until the
+  // Monday job applies this pending preference.
   const profileUpdate = await client.models.ManagerProfile.update({
     id: managerProfileId,
-    preferredMatchTimeGmt: nextTimeGmt,
+    pendingPreferredMatchTimeGmt: nextTimeGmt,
+    preferredMatchTimeEffectiveDateGmt: effectiveDateGmt,
   });
   if (profileUpdate.errors?.length) {
     throw new Error(profileUpdate.errors[0]?.message ?? "Could not save the kickoff preference.");
-  }
-
-  // 2. Update matchTimeGmt on all future scheduled matches (starting tomorrow at 0:00 GMT)
-  const todayGmtDate = new Date().toISOString().slice(0, 10); // 'YYYY-MM-DD'
-  const [homeResult, awayResult] = await Promise.all([
-    client.models.Match.listMatchesByHomeTeamAndDate({
-      homeTeamId: managerProfileId,
-      matchDateGmt: { gt: todayGmtDate },
-    }),
-    client.models.Match.listMatchesByAwayTeamAndDate({
-      awayTeamId: managerProfileId,
-      matchDateGmt: { gt: todayGmtDate },
-    }),
-  ]);
-  const errors = [...(homeResult.errors ?? []), ...(awayResult.errors ?? [])];
-  if (errors.length) {
-    throw new Error(errors[0]?.message ?? "Could not load upcoming club fixtures.");
-  }
-  const allMatches = [...homeResult.data, ...awayResult.data];
-
-  for (const m of allMatches) {
-    if (m.status !== "scheduled") {
-      continue;
-    }
-
-    const matchDate = String(m.matchDateGmt ?? "");
-    if (matchDate <= todayGmtDate) {
-      continue;
-    }
-
-    const isHomeHuman = String(m.homeTeamId ?? "") === managerProfileId;
-    const isAwayAgainstBot =
-      Boolean(m.homeIsBot) && String(m.awayTeamId ?? "") === managerProfileId;
-
-    if (!isHomeHuman && !isAwayAgainstBot) {
-      continue;
-    }
-
-    const updated = await client.models.Match.update({
-      id: String(m.id),
-      matchTimeGmt: nextTimeGmt,
-    });
-    if (updated.errors?.length) {
-      throw new Error(updated.errors[0]?.message ?? `Could not update fixture ${String(m.id)}.`);
-    }
   }
 
   return nextTimeGmt;

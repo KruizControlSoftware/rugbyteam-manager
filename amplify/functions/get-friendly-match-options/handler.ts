@@ -2,6 +2,7 @@ import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import { env } from "$amplify/env/get-friendly-match-options";
+import { listLiveMatchParticipantIds } from "../shared/list-live-match-participants";
 import type { Schema } from "../../data/resource";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
@@ -55,6 +56,7 @@ export const handler: Schema["getFriendlyMatchOptions"]["functionHandler"] = asy
   if (requesterRankingErrors?.length) {
     throw new Error(requesterRankingErrors[0]?.message ?? "Could not load your ranking.");
   }
+  const liveParticipantIds = await listLiveMatchParticipantIds(client);
 
   const ranking = event.arguments.ranking;
   if (typeof ranking === "number") {
@@ -95,6 +97,9 @@ export const handler: Schema["getFriendlyMatchOptions"]["functionHandler"] = asy
     }
     if (!opponent || !opponent.isSquadInitialized || opponent.deletionStartedAt) {
       throw new Error("That team is no longer available for this match.");
+    }
+    if (liveParticipantIds.has(selectedTeamId)) {
+      throw new Error("this player is currently already playing another match.");
     }
     if (
       event.arguments.expectedTeamName &&
@@ -154,7 +159,12 @@ export const handler: Schema["getFriendlyMatchOptions"]["functionHandler"] = asy
         page.data.map(async (item) => {
           const teamId = String(item.teamId ?? "");
           const teamRanking = Number(item.ranking);
-          if (!teamId || teamId === managerProfileId || !Number.isInteger(teamRanking)) {
+          if (
+            !teamId ||
+            teamId === managerProfileId ||
+            liveParticipantIds.has(teamId) ||
+            !Number.isInteger(teamRanking)
+          ) {
             return null;
           }
           const { data: opponent, errors: opponentErrors } = await client.models.ManagerProfile.get(
@@ -201,7 +211,9 @@ export const handler: Schema["getFriendlyMatchOptions"]["functionHandler"] = asy
   const otherIds = new Set<string>();
   for (const item of rankings) {
     if (item.teamId !== managerProfileId) {
-      otherIds.add(item.teamId);
+      if (!liveParticipantIds.has(item.teamId)) {
+        otherIds.add(item.teamId);
+      }
     }
   }
   const otherIdList = [...otherIds];

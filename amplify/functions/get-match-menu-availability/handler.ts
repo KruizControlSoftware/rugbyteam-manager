@@ -2,6 +2,7 @@ import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import { env } from "$amplify/env/get-match-menu-availability";
+import { listLiveMatchParticipantIds } from "../shared/list-live-match-participants";
 import type { Schema } from "../../data/resource";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
@@ -66,6 +67,7 @@ export const handler: Schema["getMatchMenuAvailability"]["functionHandler"] = as
     nextToken = page.nextToken;
   } while (nextToken);
 
+  const liveParticipantIds = await listLiveMatchParticipantIds(client);
   const currentRanking = rankings.find((entry) => entry.teamId === managerProfileId)?.ranking;
   const now = new Date();
   const todayGmt = now.toISOString().slice(0, 10);
@@ -102,7 +104,9 @@ export const handler: Schema["getMatchMenuAvailability"]["functionHandler"] = as
       friendlyMatchCount = 5;
     }
   }
-  const otherRankings = rankings.filter((entry) => entry.teamId !== managerProfileId);
+  const otherRankings = rankings.filter(
+    (entry) => entry.teamId !== managerProfileId && !liveParticipantIds.has(entry.teamId),
+  );
   const result: MatchMenuAvailability = {
     hasOtherHumans: otherRankings.length > 0,
     hasHigherRankedHumans:

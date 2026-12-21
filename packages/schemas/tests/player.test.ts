@@ -11,6 +11,9 @@ import {
 
 const BASE_CREATE_INPUT = {
   name: "Baseline Player",
+  status: "active" as const,
+  positionGroup: "Front Row" as const,
+  age: 20,
   constitution: 60,
   height: 0 as const,
   strength: 40,
@@ -26,16 +29,22 @@ const BASE_CREATE_INPUT = {
   discipline: 20,
 };
 
-describe("Virtual Rugby Player Schema (19 Attributes)", () => {
-  test("applies exact initial defaults across all 19 fields", () => {
+describe("Virtual Rugby Player Schema", () => {
+  test("applies exact initial defaults across player fields", () => {
     const player = VirtualPlayerSchema.parse({
       id: "player-001",
       name: "Pieter van Dijk",
+      status: "active",
+      positionGroup: "Front Row",
+      lineupSlot: null,
     });
 
     expect(player).toEqual({
       id: "player-001",
       name: "Pieter van Dijk",
+      status: "active",
+      positionGroup: "Front Row",
+      lineupSlot: null,
       // Core Physical (2–8)
       age: 15,
       constitution: 60,
@@ -57,6 +66,8 @@ describe("Virtual Rugby Player Schema (19 Attributes)", () => {
       // Dynamic Skill (17–18)
       energy: 100,
       morale: 0,
+      managerAttunement: 50,
+      playerSynergies: {},
       // Skill Improve (19)
       availableTrainingPoints: 5000,
     });

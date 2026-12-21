@@ -29,6 +29,7 @@ interface SeasonReviewModalProps {
   currentMonth: string;
   managerProfileId: string;
   previousLeagueLevel: number;
+  onEnterNewSeason: () => void;
   onClose: () => void;
 }
 
@@ -42,6 +43,7 @@ export function SeasonReviewModal({
   currentMonth,
   managerProfileId,
   previousLeagueLevel,
+  onEnterNewSeason,
   onClose,
 }: SeasonReviewModalProps) {
   const previousMonth = previousMonthOf(currentMonth);
@@ -127,11 +129,10 @@ export function SeasonReviewModal({
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[90dvh] w-[calc(100%-1rem)] max-w-5xl gap-5 overflow-y-auto border-slate-700 bg-slate-950 text-slate-100 sm:w-full sm:max-w-5xl">
         <DialogHeader className="pr-8 text-left">
-          <DialogTitle className="text-xl sm:text-2xl">
-            Season Review · {previousMonthLabel}
-          </DialogTitle>
+          <DialogTitle className="text-xl sm:text-2xl">Review Last Season</DialogTitle>
           <DialogDescription className="text-slate-400">
-            Final standings from your previous season in Division {standingsLeagueLevel}.
+            {previousMonthLabel} · Final standings from your previous season in Division{" "}
+            {standingsLeagueLevel}.
           </DialogDescription>
         </DialogHeader>
 
@@ -275,8 +276,8 @@ export function SeasonReviewModal({
         )}
 
         <DialogFooter className="sticky bottom-0 z-10 border-t border-slate-800 bg-slate-950 pt-3">
-          <Button className="min-h-11" onClick={onClose}>
-            Close Season
+          <Button className="min-h-11" onClick={onEnterNewSeason}>
+            Enter New Season
           </Button>
         </DialogFooter>
       </DialogContent>

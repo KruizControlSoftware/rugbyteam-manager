@@ -9,11 +9,9 @@ interface LeaderboardViewProps {
   myTeamId: string;
   currentLeagueLevel: number;
   seasonMonth: string;
-  preferredMatchTimeGmt: string;
   matches: ReadonlyArray<SeasonMatchItem>;
   archives: ReadonlyArray<ArchivedSeasonItem>;
   onMatchesLoaded?: (matches: ReadonlyArray<SeasonMatchItem>) => void;
-  onRefresh: () => void;
 }
 
 export function LeaderboardView(props: LeaderboardViewProps) {

@@ -85,6 +85,12 @@ const schema = a
         leagueLevel: a.integer().default(1), // 1 = Highest Tier
         lastMonthlyRolloverMonth: a.string(), // e.g. '2026-12'
         preferredMatchTimeGmt: a.string().default("19:00"), // 'HH:mm' in 24h GMT
+        pendingPreferredMatchTimeGmt: a
+          .string()
+          .authorization((allow) => [allow.owner().to(["read"])]),
+        preferredMatchTimeEffectiveDateGmt: a
+          .string()
+          .authorization((allow) => [allow.owner().to(["read"])]),
         lastActiveAtIso: a.string(), // ISO timestamp updated by dashboard heartbeat
         avatarCleanupKey: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         avatarUpdateLeaseToken: a.string().authorization((allow) => [allow.owner().to(["read"])]),

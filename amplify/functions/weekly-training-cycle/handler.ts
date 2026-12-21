@@ -4,6 +4,7 @@ import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import { TrainingScheduleEntrySchema, getGmtWeekStartDate } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/weekly-training-cycle";
+import { applyDuePreferredMatchTime } from "../shared/apply-due-preferred-match-time";
 import type { Schema } from "../../data/resource";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
@@ -235,6 +236,7 @@ async function processManager(managerProfileId: string, weekStartGmt: string): P
   if (await isProfileDeleting(managerProfileId)) {
     return;
   }
+  await applyDuePreferredMatchTime(client, managerProfileId, new Date().toISOString().slice(0, 10));
   const runId = `${managerProfileId}-${weekStartGmt}`;
   const firstRun = await client.models.WeeklyCycleRun.get({ id: runId });
   let run = firstRun.data;
@@ -301,10 +303,24 @@ async function processManager(managerProfileId: string, weekStartGmt: string): P
 export const handler = async (): Promise<void> => {
   const now = new Date();
   const weekStartGmt = getGmtWeekStartDate(now);
-  const { data: profiles } = await client.models.ManagerProfile.list();
-  for (const profile of profiles) {
-    if (profile.isSquadInitialized) {
-      await processManager(String(profile.id), weekStartGmt);
+  let nextToken: string | undefined;
+  const seenTokens = new Set<string>();
+  do {
+    const page = await client.models.ManagerProfile.list({ limit: 100, nextToken });
+    if (page.errors?.length) {
+      throw new Error(page.errors[0]?.message ?? "Could not load managers for weekly rollover.");
     }
-  }
+    for (const profile of page.data) {
+      if (profile.isSquadInitialized) {
+        await processManager(String(profile.id), weekStartGmt);
+      }
+    }
+    nextToken = page.nextToken ?? undefined;
+    if (nextToken && seenTokens.has(nextToken)) {
+      throw new Error("Weekly manager lookup returned a repeated continuation token.");
+    }
+    if (nextToken) {
+      seenTokens.add(nextToken);
+    }
+  } while (nextToken);
 };

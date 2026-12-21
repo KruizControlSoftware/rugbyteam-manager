@@ -114,9 +114,7 @@ export function MatchOpponentFlow({
 
   useEffect(() => {
     let active = true;
-    const gmtDate = new Date().toISOString().slice(0, 10);
     const cachePrefix = `rugbyteam:${mode}-opponents:${managerProfileId}:`;
-    const cacheKey = `${cachePrefix}${gmtDate}`;
     async function loadTeams() {
       setLoadingTeams(true);
       setError(null);
@@ -193,27 +191,13 @@ export function MatchOpponentFlow({
         try {
           for (let index = localStorage.length - 1; index >= 0; index -= 1) {
             const key = localStorage.key(index);
-            const isOldListCache = key?.startsWith(cachePrefix) && key !== cacheKey;
             const previewPrefix = `rugbyteam:${mode}-preview:${managerProfileId}:`;
-            const isOldPreviewCache =
-              key?.startsWith(previewPrefix) && !key.includes(`:${gmtDate}:`);
-            if (key !== null && (isOldListCache || isOldPreviewCache)) {
+            if (key?.startsWith(cachePrefix) || key?.startsWith(previewPrefix)) {
               localStorage.removeItem(key);
             }
           }
-          const cached = localStorage.getItem(cacheKey);
-          if (cached) {
-            const parsed = parseResponse(cached);
-            if (parsed?.kind === "teams") {
-              if (active) {
-                setTeams(parsed.teams);
-              }
-              return;
-            }
-            localStorage.removeItem(cacheKey);
-          }
         } catch {
-          // Use the live result if browser storage is unavailable.
+          // Opponent availability is loaded fresh from the server on each open.
         }
         const client = await loadAmplifyDataClient();
         const { data, errors } = await client.queries.getFriendlyMatchOptions({
@@ -229,11 +213,6 @@ export function MatchOpponentFlow({
         }
         if (active) {
           setTeams(parsed.teams);
-        }
-        try {
-          localStorage.setItem(cacheKey, JSON.stringify(parsed));
-        } catch {
-          // The view remains usable without local caching.
         }
       } catch (error_) {
         if (active) {
@@ -267,26 +246,8 @@ export function MatchOpponentFlow({
   async function selectTeam(team: TeamOption) {
     setLoadingRanking(team.ranking);
     setError(null);
-    const gmtDate = new Date().toISOString().slice(0, 10);
-    const cacheKey = `rugbyteam:${mode}-preview:${managerProfileId}:${gmtDate}:${team.ranking}:${encodeURIComponent(team.teamName)}`;
+    setPreview(null);
     try {
-      try {
-        const cached = localStorage.getItem(cacheKey);
-        if (cached) {
-          const parsed = parseResponse(cached);
-          if (
-            parsed?.kind === "preview" &&
-            parsed.ranking === team.ranking &&
-            parsed.teamName === team.teamName
-          ) {
-            setPreview({ ...parsed, ranking: team.ranking });
-            return;
-          }
-          localStorage.removeItem(cacheKey);
-        }
-      } catch {
-        // Continue with the server lookup when browser storage is unavailable.
-      }
       const client = await loadAmplifyDataClient();
       const { data, errors } = await client.queries.getFriendlyMatchOptions({
         managerProfileId,
@@ -302,11 +263,6 @@ export function MatchOpponentFlow({
         throw new Error("The selected team details were invalid.");
       }
       setPreview({ ...parsed, ranking: team.ranking });
-      try {
-        localStorage.setItem(cacheKey, JSON.stringify({ ...parsed, ranking: team.ranking }));
-      } catch {
-        // The preview remains usable without local caching.
-      }
     } catch (error_) {
       setError(error_ instanceof Error ? error_.message : "Could not load team details.");
     } finally {
@@ -322,8 +278,8 @@ export function MatchOpponentFlow({
     setStartingMatch(true);
     setError(null);
     try {
-      // Recheck the ranking and profile immediately before starting. The daily
-      // preview cache is only a display optimization and may be stale.
+      // Recheck opponent availability immediately before starting because an
+      // opponent can enter a live match after the list was loaded.
       const client = await loadAmplifyDataClient();
       const { data, errors } =
         mode === "challenge"

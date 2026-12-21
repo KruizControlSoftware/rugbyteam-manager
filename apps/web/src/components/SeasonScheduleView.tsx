@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import {
@@ -9,6 +9,11 @@ import {
 } from "@rugbyteam-manager/schemas";
 import type { LeagueStandingRow, ScheduledMatchFixture } from "@rugbyteam-manager/schemas";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+
+const KICKOFF_TIME_OPTIONS_GMT = Array.from(
+  { length: 23 },
+  (_, hour) => `${String(hour + 1).padStart(2, "0")}:00`,
+);
 
 const seasonViewCacheSchema = z.object({
   matches: z.array(
@@ -48,32 +53,6 @@ const seasonViewCacheSchema = z.object({
   ),
 });
 
-const KICKOFF_TIME_OPTIONS_GMT: ReadonlyArray<string> = [
-  "01:00",
-  "02:00",
-  "03:00",
-  "04:00",
-  "05:00",
-  "06:00",
-  "07:00",
-  "08:00",
-  "09:00",
-  "10:00",
-  "11:00",
-  "12:00",
-  "13:00",
-  "14:00",
-  "15:00",
-  "16:00",
-  "17:00",
-  "18:00",
-  "19:00",
-  "20:00",
-  "21:00",
-  "22:00",
-  "23:00",
-];
-
 export interface SeasonMatchItem extends ScheduledMatchFixture {
   id: string;
   initiatedByHomeTeam?: boolean;
@@ -94,10 +73,13 @@ export interface SeasonScheduleViewProps {
   myTeamId: string;
   currentLeagueLevel: number;
   seasonMonth: string;
-  preferredMatchTimeGmt: string;
+  preferredMatchTimeGmt?: string;
+  pendingPreferredMatchTimeGmt?: string | null;
+  preferredMatchTimeEffectiveDateGmt?: string | null;
+  showKickoffTimeControl?: boolean;
   matches: ReadonlyArray<SeasonMatchItem>;
   archives: ReadonlyArray<ArchivedSeasonItem>;
-  onRefresh: () => void;
+  onRefresh?: () => void;
   onMatchesLoaded?: (matches: ReadonlyArray<SeasonMatchItem>) => void;
 }
 
@@ -135,7 +117,10 @@ export function SeasonScheduleView({
   myTeamId,
   currentLeagueLevel,
   seasonMonth,
-  preferredMatchTimeGmt,
+  preferredMatchTimeGmt = DEFAULT_MATCH_TIME_GMT,
+  pendingPreferredMatchTimeGmt,
+  preferredMatchTimeEffectiveDateGmt,
+  showKickoffTimeControl = true,
   matches,
   archives,
   onRefresh,
@@ -143,42 +128,84 @@ export function SeasonScheduleView({
 }: SeasonScheduleViewProps) {
   const [activeTab, setActiveTab] = useState<"current" | "archives">("current");
   const [selectedArchiveId, setSelectedArchiveId] = useState<string>(archives[0]?.id ?? "");
-  const [selectedTimeGmt, setSelectedTimeGmt] = useState<string>(
-    preferredMatchTimeGmt || DEFAULT_MATCH_TIME_GMT,
-  );
-  const [isSavingTime, setIsSavingTime] = useState(false);
-  const [kickoffError, setKickoffError] = useState<string | null>(null);
   const [viewMatches, setViewMatches] = useState<ReadonlyArray<SeasonMatchItem>>(matches);
   const [viewArchives, setViewArchives] = useState<ReadonlyArray<ArchivedSeasonItem>>(archives);
   const [viewStandings, setViewStandings] = useState<ReadonlyArray<LeagueStandingRow>>([]);
   const [viewLoading, setViewLoading] = useState(false);
   const [viewError, setViewError] = useState<string | null>(null);
-  const [viewLoaded, setViewLoaded] = useState(false);
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
+  const loadRequestId = useRef(0);
+  const queryKey = `${displayMode}:${myTeamId}:${seasonMonth}:${currentLeagueLevel}`;
+  const viewLoaded = loadedQueryKey === queryKey;
+  const [kickoffError, setKickoffError] = useState<string | null>(null);
+  const [isSavingTime, setIsSavingTime] = useState(false);
+  const [kickoffTimingNotice, setKickoffTimingNotice] = useState<string | null>(null);
+  const persistedPreferredTime =
+    pendingPreferredMatchTimeGmt || preferredMatchTimeGmt || DEFAULT_MATCH_TIME_GMT;
+  const [selectedTimeState, setSelectedTimeState] = useState({
+    persistedPreferredTime,
+    value: persistedPreferredTime,
+  });
+  const selectedTimeGmt =
+    selectedTimeState.persistedPreferredTime === persistedPreferredTime
+      ? selectedTimeState.value
+      : persistedPreferredTime;
+
+  function showKickoffTimingNotice() {
+    setKickoffTimingNotice(
+      new Date().getUTCDay() === 0
+        ? "If you change the preferred start time on Sundays, that new start time will only come into effect after the next week has finished and not as of tomorrow."
+        : "If you change the preferred start time now, that new start time will only come into effect after this week has finished.",
+    );
+  }
 
   useEffect(() => {
-    void loadSeasonView();
-    // The full-size view loads its current-month data when opened.
+    const requestId = ++loadRequestId.current;
+    void loadSeasonView(requestId, true);
+    return () => {
+      if (loadRequestId.current === requestId) {
+        loadRequestId.current += 1;
+      }
+    };
+    // Load once per manager, month, level, and view. The loader is deliberately
+    // not a dependency because it closes over this exact query identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [displayMode]);
+  }, [queryKey]);
 
-  async function loadSeasonView() {
-    if (viewLoaded || viewLoading) {
+  async function loadSeasonView(requestId?: number, force = false) {
+    const activeRequestId = requestId ?? loadRequestId.current;
+    if (!force && (viewLoaded || viewLoading)) {
       return;
     }
     const gmtDate = new Date().toISOString().slice(0, 10);
     const cacheKey = `rugbyteam:season-view:${myTeamId}:${seasonMonth}:${currentLeagueLevel}:${gmtDate}`;
     const cachePrefix = "rugbyteam:season-view:";
-    for (let index = localStorage.length - 1; index >= 0; index -= 1) {
-      const cachedKey = localStorage.key(index);
-      if (cachedKey?.startsWith(cachePrefix) && !cachedKey.endsWith(`:${gmtDate}`)) {
-        localStorage.removeItem(cachedKey);
+    try {
+      for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+        const cachedKey = localStorage.key(index);
+        if (cachedKey?.startsWith(cachePrefix) && !cachedKey.endsWith(`:${gmtDate}`)) {
+          localStorage.removeItem(cachedKey);
+        }
       }
+    } catch {
+      // Storage is an optional cache; the server query remains authoritative.
     }
     setViewLoading(true);
     setViewError(null);
     try {
       let payload: unknown;
-      const cached = localStorage.getItem(cacheKey);
+      // Fixtures can change when a match finishes during the current day, so
+      // the schedule view always reads a fresh server snapshot. Standings can
+      // use the existing daily cache because that screen already refreshes
+      // after match completion through the authenticated route.
+      let cached: string | null = null;
+      if (displayMode !== "schedule") {
+        try {
+          cached = localStorage.getItem(cacheKey);
+        } catch {
+          // Continue with the fresh query when storage is disabled.
+        }
+      }
       if (cached) {
         payload = JSON.parse(cached);
       } else {
@@ -192,7 +219,13 @@ export function SeasonScheduleView({
           throw new Error(errors?.[0]?.message ?? "Could not load season data.");
         }
         payload = data;
-        localStorage.setItem(cacheKey, JSON.stringify(data));
+        if (displayMode !== "schedule") {
+          try {
+            localStorage.setItem(cacheKey, JSON.stringify(data));
+          } catch {
+            // Caching standings is optional.
+          }
+        }
       }
       if (typeof payload === "string") {
         payload = JSON.parse(payload);
@@ -203,6 +236,9 @@ export function SeasonScheduleView({
       const validatedPayload = seasonViewCacheSchema.safeParse(payload);
       if (!validatedPayload.success) {
         throw new Error("Season data was invalid.");
+      }
+      if (activeRequestId !== loadRequestId.current) {
+        return;
       }
       const record = validatedPayload.data;
       const loadedMatches = (record.matches ?? []).flatMap((item) => {
@@ -272,16 +308,20 @@ export function SeasonScheduleView({
             : [];
         }),
       );
-      setViewLoaded(true);
+      setLoadedQueryKey(queryKey);
     } catch (error) {
-      setViewError(error instanceof Error ? error.message : "Could not load season data.");
+      if (activeRequestId === loadRequestId.current) {
+        setViewError(error instanceof Error ? error.message : "Could not load season data.");
+      }
     } finally {
-      setViewLoading(false);
+      if (activeRequestId === loadRequestId.current) {
+        setViewLoading(false);
+      }
     }
   }
 
   async function handleKickoffTimeChange(nextTime: string) {
-    setSelectedTimeGmt(nextTime);
+    setSelectedTimeState({ persistedPreferredTime, value: nextTime });
     setIsSavingTime(true);
     setKickoffError(null);
     try {
@@ -293,9 +333,9 @@ export function SeasonScheduleView({
       if (errors?.length) {
         throw new Error(errors[0]?.message ?? "Could not save the kickoff preference.");
       }
-      onRefresh();
+      onRefresh?.();
     } catch (error) {
-      setSelectedTimeGmt(preferredMatchTimeGmt || DEFAULT_MATCH_TIME_GMT);
+      setSelectedTimeState({ persistedPreferredTime, value: persistedPreferredTime });
       setKickoffError(error instanceof Error ? error.message : "Could not save the kickoff time.");
     } finally {
       setIsSavingTime(false);
@@ -439,83 +479,98 @@ export function SeasonScheduleView({
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold text-white">
-            {displayMode === "schedule" ? "Monthly Schedule" : "Leaderboard"}
+            {displayMode === "schedule" ? "Review Match Schedule" : "Leaderboard"}
           </h2>
           <p className="text-xs text-slate-400">
             Division {currentLeagueLevel} · Season {seasonMonth}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-4">
-          {displayMode === "schedule" && (
-            <div className="flex flex-col items-end">
-              <div className="flex items-center gap-2">
-                <label
-                  htmlFor="dashboardKickoffTimeGmt"
-                  className="text-xs font-medium text-slate-300"
+        {displayMode === "schedule" && showKickoffTimeControl && (
+          <div className="flex flex-col items-start gap-1 sm:items-end">
+            <label htmlFor="reviewKickoffTimeGmt" className="text-xs font-medium text-slate-300">
+              Home Kick-Off (GMT)
+            </label>
+            <select
+              id="reviewKickoffTimeGmt"
+              value={selectedTimeGmt}
+              disabled={isSavingTime}
+              onFocus={showKickoffTimingNotice}
+              onClick={showKickoffTimingNotice}
+              onChange={(event) => void handleKickoffTimeChange(event.target.value)}
+              className="min-h-10 rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none disabled:opacity-50"
+            >
+              {KICKOFF_TIME_OPTIONS_GMT.map((slot) => (
+                <option key={slot} value={slot}>
+                  {slot}
+                </option>
+              ))}
+            </select>
+            <span
+              className={`max-w-64 text-right text-[11px] ${kickoffError ? "text-rose-300" : "text-slate-400"}`}
+            >
+              {kickoffError ??
+                (isSavingTime
+                  ? "Saving kickoff preference…"
+                  : pendingPreferredMatchTimeGmt && preferredMatchTimeEffectiveDateGmt
+                    ? `Pending change applies ${preferredMatchTimeEffectiveDateGmt} at 00:00 GMT`
+                    : "Changes take effect on Monday at 00:00 GMT")}
+            </span>
+            {kickoffTimingNotice && (
+              <div
+                role="tooltip"
+                className="max-w-72 rounded-lg border border-amber-400/40 bg-slate-950 p-3 text-xs leading-relaxed text-slate-100 shadow-xl"
+              >
+                {kickoffTimingNotice}
+                <button
+                  type="button"
+                  aria-label="Dismiss kickoff timing notice"
+                  onClick={() => setKickoffTimingNotice(null)}
+                  className="ml-2 rounded px-1 text-slate-300 hover:text-white"
                 >
-                  Home Kick-Off (GMT):
-                </label>
-                <select
-                  id="dashboardKickoffTimeGmt"
-                  value={selectedTimeGmt}
-                  disabled={isSavingTime}
-                  onChange={(e) => {
-                    void handleKickoffTimeChange(e.target.value);
-                  }}
-                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none disabled:opacity-50"
-                >
-                  {KICKOFF_TIME_OPTIONS_GMT.map((slot) => (
-                    <option key={slot} value={slot}>
-                      {slot} GMT
-                    </option>
-                  ))}
-                </select>
+                  ×
+                </button>
               </div>
-              <span
-                className={`mt-0.5 text-[11px] ${kickoffError ? "text-rose-300" : "text-slate-400"}`}
-              >
-                {kickoffError ??
-                  (isSavingTime
-                    ? "Saving kick-off preference..."
-                    : "Changes apply starting tomorrow at 0:00 GMT")}
-              </span>
-            </div>
-          )}
+            )}
+          </div>
+        )}
 
-          {displayMode === "leaderboard" && (
-            <div className="flex gap-1.5 rounded-lg border border-slate-800 bg-slate-950 p-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab("current");
-                  void loadSeasonView();
-                }}
-                className={`rounded-md px-3 py-1 text-xs font-medium transition ${
-                  activeTab === "current"
-                    ? "bg-emerald-500 text-slate-950"
-                    : "text-slate-400 hover:text-white"
-                }`}
-              >
-                Current Season
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab("archives");
-                  void loadSeasonView();
-                }}
-                className={`rounded-md px-3 py-1 text-xs font-medium transition ${
-                  activeTab === "archives"
-                    ? "bg-emerald-500 text-slate-950"
-                    : "text-slate-400 hover:text-white"
-                }`}
-              >
-                Past Seasons ({viewArchives.length})
-              </button>
-            </div>
-          )}
-        </div>
+        {displayMode === "leaderboard" && (
+          <div className="flex flex-wrap items-center gap-4">
+            {displayMode === "leaderboard" && (
+              <div className="flex gap-1.5 rounded-lg border border-slate-800 bg-slate-950 p-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab("current");
+                    void loadSeasonView();
+                  }}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition ${
+                    activeTab === "current"
+                      ? "bg-emerald-500 text-slate-950"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  Current Season
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab("archives");
+                    void loadSeasonView();
+                  }}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition ${
+                    activeTab === "archives"
+                      ? "bg-emerald-500 text-slate-950"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  Past Seasons ({viewArchives.length})
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {viewError && (
@@ -533,94 +588,65 @@ export function SeasonScheduleView({
         <div className="grid grid-cols-1 gap-6">
           {displayMode === "schedule" && (
             <div>
-              <h3 className="mb-2 text-sm font-semibold text-slate-200">
-                Club Fixtures ({myFixtures.length})
-              </h3>
               {myFixtures.length === 0 ? (
-                <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">
-                  No competitive matches remaining this month. You can play friendly matches until
-                  the next season starts on the 1st of the month.
+                <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-5 text-sm text-slate-400">
+                  There are no fixtures for your team this month.
                 </p>
               ) : (
-                <>
-                  <div className="hidden max-h-96 overflow-y-auto rounded-lg border border-slate-800 lg:block">
-                    <table className="w-full text-left text-xs">
-                      <thead className="sticky top-0 bg-slate-950 text-slate-400">
-                        <tr>
-                          <th className="px-3 py-2 font-medium">Date / Time</th>
-                          <th className="px-3 py-2 font-medium">Competition</th>
-                          <th className="px-3 py-2 font-medium">Fixture</th>
-                          <th className="px-3 py-2 text-right font-medium">Result</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/80 bg-slate-950/40">
-                        {myFixtures.map((m) => {
-                          const isHome = m.homeTeamId === myTeamId;
-                          return (
-                            <tr key={m.id} className="hover:bg-slate-900/60">
-                              <td className="px-3 py-2 font-mono text-xs text-slate-300">
-                                {m.matchDateGmt} {m.matchTimeGmt} GMT
-                              </td>
-                              <td className="px-3 py-2 text-slate-300">{getCompetitionLabel(m)}</td>
-                              <td className="px-3 py-2 text-slate-200">
-                                <span className={isHome ? "font-semibold text-emerald-400" : ""}>
-                                  {m.homeTeamName}
-                                </span>{" "}
-                                <span className="text-slate-500">vs</span>{" "}
-                                <span className={!isHome ? "font-semibold text-emerald-400" : ""}>
-                                  {m.awayTeamName}
-                                </span>
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono text-slate-200">
-                                {m.status === "completed" &&
-                                m.homeScore !== null &&
-                                m.awayScore !== null
-                                  ? `${m.homeScore} - ${m.awayScore}`
-                                  : "Scheduled"}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                  <div className="space-y-2 lg:hidden">
-                    {myFixtures.map((match) => {
-                      const isHome = match.homeTeamId === myTeamId;
-                      return (
-                        <article
-                          key={match.id}
-                          className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs"
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                  {myFixtures.map((match) => {
+                    const isHome = match.homeTeamId === myTeamId;
+                    const matchDate = new Date(`${match.matchDateGmt}T00:00:00.000Z`);
+                    const dateLabel = new Intl.DateTimeFormat("en", {
+                      weekday: "short",
+                      month: "short",
+                      day: "numeric",
+                      timeZone: "UTC",
+                    }).format(matchDate);
+                    const resultLabel =
+                      match.status === "completed" &&
+                      match.homeScore !== null &&
+                      match.awayScore !== null
+                        ? `${match.homeScore} – ${match.awayScore}`
+                        : match.status === "live"
+                          ? "In progress"
+                          : "Scheduled";
+
+                    return (
+                      <article
+                        key={match.id}
+                        className="min-w-0 rounded-xl border border-slate-800 bg-slate-950/60 p-4"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <time
+                            dateTime={match.matchDateGmt}
+                            className="text-sm font-semibold text-slate-100"
+                          >
+                            {dateLabel}
+                          </time>
+                          <span className="rounded-full bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300">
+                            {getCompetitionLabel(match)}
+                          </span>
+                        </div>
+                        <p className="mt-2 text-xs text-slate-400">{match.matchTimeGmt} GMT</p>
+                        <p className="mt-3 break-words text-sm leading-6 text-slate-100">
+                          <span className={isHome ? "font-semibold text-emerald-300" : ""}>
+                            {match.homeTeamName}
+                          </span>
+                          <span className="px-2 text-slate-500">vs</span>
+                          <span className={!isHome ? "font-semibold text-emerald-300" : ""}>
+                            {match.awayTeamName}
+                          </span>
+                        </p>
+                        <p
+                          className={`mt-3 border-t border-slate-800 pt-3 text-sm font-semibold ${match.status === "completed" ? "text-emerald-300" : "text-slate-300"}`}
                         >
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <span className="font-mono text-slate-300">
-                              {match.matchDateGmt} {match.matchTimeGmt} GMT
-                            </span>
-                            <span className="rounded bg-slate-900 px-2 py-0.5 text-slate-300">
-                              {getCompetitionLabel(match)}
-                            </span>
-                          </div>
-                          <div className="mt-2 text-sm text-slate-100">
-                            <span className={isHome ? "font-semibold text-emerald-400" : ""}>
-                              {match.homeTeamName}
-                            </span>
-                            <span className="px-2 text-slate-500">vs</span>
-                            <span className={!isHome ? "font-semibold text-emerald-400" : ""}>
-                              {match.awayTeamName}
-                            </span>
-                          </div>
-                          <div className="mt-2 font-mono text-slate-300">
-                            {match.status === "completed" &&
-                            match.homeScore !== null &&
-                            match.awayScore !== null
-                              ? `${match.homeScore} - ${match.awayScore}`
-                              : "Scheduled"}
-                          </div>
-                        </article>
-                      );
-                    })}
-                  </div>
-                </>
+                          {resultLabel}
+                        </p>
+                      </article>
+                    );
+                  })}
+                </div>
               )}
             </div>
           )}

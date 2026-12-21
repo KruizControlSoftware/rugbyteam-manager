@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { z } from "zod";
 import { createFileRoute, Link, redirect, useNavigate, useRouter } from "@tanstack/react-router";
 import { getCurrentUser } from "aws-amplify/auth";
@@ -71,6 +71,11 @@ const MatchOpponentFlow = lazy(() =>
 const SeasonReviewModal = lazy(() =>
   import("@/components/SeasonReviewModal").then((module) => ({
     default: module.SeasonReviewModal,
+  })),
+);
+const ReviewFixturesModal = lazy(() =>
+  import("@/components/ReviewFixturesModal").then((module) => ({
+    default: module.ReviewFixturesModal,
   })),
 );
 import { LiveMatchWindow } from "#/components/LiveMatchWindow";
@@ -300,6 +305,14 @@ export async function loadDashboardData() {
       preferredLanguage: language,
       avatarKey: typeof rawProfile.avatarKey === "string" ? rawProfile.avatarKey : undefined,
       preferredMatchTimeGmt: String(rawProfile.preferredMatchTimeGmt ?? "19:00"),
+      pendingPreferredMatchTimeGmt:
+        typeof rawProfile.pendingPreferredMatchTimeGmt === "string"
+          ? rawProfile.pendingPreferredMatchTimeGmt
+          : null,
+      preferredMatchTimeEffectiveDateGmt:
+        typeof rawProfile.preferredMatchTimeEffectiveDateGmt === "string"
+          ? rawProfile.preferredMatchTimeEffectiveDateGmt
+          : null,
       deletionDate: typeof rawProfile.deletionDate === "string" ? rawProfile.deletionDate : null,
       leagueLevel: Number(rawProfile.leagueLevel ?? 1),
       previousLeagueLevel: Number(rawProfile.previousLeagueLevel ?? rawProfile.leagueLevel ?? 1),
@@ -367,6 +380,8 @@ function ManagerDashboard() {
     useState<ReadonlyArray<SeasonMatchItem>>(seasonMatches);
   const [now, setNow] = useState(() => new Date());
   const [seasonReviewMonth, setSeasonReviewMonth] = useState<string | null>(null);
+  const [reviewFixturesMonth, setReviewFixturesMonth] = useState<string | null>(null);
+  const dismissedSeasonReviews = useRef(new Set<string>());
   useEffect(() => {
     let interval: number | undefined;
     const resyncClock = () => {
@@ -399,13 +414,13 @@ function ManagerDashboard() {
       const monthStartAtTwoGmt = Date.UTC(current.getUTCFullYear(), current.getUTCMonth(), 1, 2);
       const isDue = current.getTime() >= monthStartAtTwoGmt;
       const dismissedKey = `rugbyteam:season-review:${profile.id}:${reviewMonth}:closed`;
-      let isDismissed = false;
+      let isDismissed = dismissedSeasonReviews.current.has(reviewMonth);
       try {
-        isDismissed = window.localStorage.getItem(dismissedKey) === "true";
+        isDismissed ||= window.localStorage.getItem(dismissedKey) === "true";
       } catch {
         // If browser storage is unavailable, show the review for this session.
       }
-      setSeasonReviewMonth(isDue && !isDismissed ? reviewMonth : null);
+      setSeasonReviewMonth(isDue && !isDismissed && !reviewFixturesMonth ? reviewMonth : null);
 
       const nextBoundary = isDue
         ? Date.UTC(current.getUTCFullYear(), current.getUTCMonth() + 1, 1, 2)
@@ -430,7 +445,7 @@ function ManagerDashboard() {
       window.removeEventListener("pageshow", refreshWhenVisible);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [profile.id]);
+  }, [profile.id, reviewFixturesMonth]);
   const gmtDate = now.toISOString().slice(0, 10);
   const isSundayGmt = now.getUTCDay() === 0;
   const currentChallengePlayedStorageKey = `rugbyteam:challenge-match:${profile.id}:${gmtDate}`;
@@ -604,7 +619,21 @@ function ManagerDashboard() {
             currentMonth={seasonReviewMonth}
             managerProfileId={profile.id}
             previousLeagueLevel={profile.previousLeagueLevel}
+            onEnterNewSeason={() => {
+              dismissedSeasonReviews.current.add(seasonReviewMonth);
+              try {
+                window.localStorage.setItem(
+                  `rugbyteam:season-review:${profile.id}:${seasonReviewMonth}:closed`,
+                  "true",
+                );
+              } catch {
+                // Continue into the fixture review even when browser storage is blocked.
+              }
+              setReviewFixturesMonth(seasonReviewMonth);
+              setSeasonReviewMonth(null);
+            }}
             onClose={() => {
+              dismissedSeasonReviews.current.add(seasonReviewMonth);
               try {
                 window.localStorage.setItem(
                   `rugbyteam:season-review:${profile.id}:${seasonReviewMonth}:closed`,
@@ -615,6 +644,24 @@ function ManagerDashboard() {
               }
               setSeasonReviewMonth(null);
             }}
+          />
+        </Suspense>
+      )}
+      {reviewFixturesMonth && (
+        <Suspense fallback={<SectionLoading label="Review Fixtures" />}>
+          <ReviewFixturesModal
+            key={reviewFixturesMonth}
+            managerProfileId={profile.id}
+            currentLeagueLevel={currentLeagueLevel}
+            seasonMonth={reviewFixturesMonth}
+            preferredMatchTimeGmt={profile.preferredMatchTimeGmt}
+            pendingPreferredMatchTimeGmt={profile.pendingPreferredMatchTimeGmt}
+            preferredMatchTimeEffectiveDateGmt={profile.preferredMatchTimeEffectiveDateGmt}
+            matches={seasonMatches}
+            archives={seasonArchives}
+            onMatchesLoaded={setSeasonViewMatches}
+            onRefresh={() => void router.invalidate()}
+            onClose={() => setReviewFixturesMonth(null)}
           />
         </Suspense>
       )}
@@ -766,8 +813,10 @@ function ManagerDashboard() {
                 displayMode="schedule"
                 myTeamId={profile.id}
                 currentLeagueLevel={currentLeagueLevel}
-                seasonMonth={seasonMonth}
+                seasonMonth={now.toISOString().slice(0, 7)}
                 preferredMatchTimeGmt={profile.preferredMatchTimeGmt}
+                pendingPreferredMatchTimeGmt={profile.pendingPreferredMatchTimeGmt}
+                preferredMatchTimeEffectiveDateGmt={profile.preferredMatchTimeEffectiveDateGmt}
                 matches={seasonMatches}
                 archives={seasonArchives}
                 onMatchesLoaded={setSeasonViewMatches}
@@ -780,11 +829,9 @@ function ManagerDashboard() {
                 myTeamId={profile.id}
                 currentLeagueLevel={currentLeagueLevel}
                 seasonMonth={seasonMonth}
-                preferredMatchTimeGmt={profile.preferredMatchTimeGmt}
                 matches={seasonMatches}
                 archives={seasonArchives}
                 onMatchesLoaded={setSeasonViewMatches}
-                onRefresh={() => void router.invalidate()}
               />
             </Suspense>
           )}

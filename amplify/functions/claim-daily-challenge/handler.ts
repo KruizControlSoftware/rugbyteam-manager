@@ -4,6 +4,7 @@ import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtim
 import { SFNClient } from "@aws-sdk/client-sfn";
 import { env } from "$amplify/env/claim-daily-challenge";
 import { startAdHocMatch } from "../shared/start-ad-hoc-match";
+import { listLiveMatchParticipantIds } from "../shared/list-live-match-participants";
 import type { Schema } from "../../data/resource";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
@@ -306,6 +307,9 @@ export const handler: Schema["claimDailyChallenge"]["functionHandler"] = async (
   }
   if (String(opponent.teamName) !== expectedTeamName) {
     throw new Error("The team ranking changed. Refresh the opponent list and try again.");
+  }
+  if ((await listLiveMatchParticipantIds(client)).has(opponentTeamId)) {
+    throw new Error("this player is currently already playing another match.");
   }
 
   const seedValues = new Uint32Array(1);
