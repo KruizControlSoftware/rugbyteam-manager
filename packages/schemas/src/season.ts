@@ -44,7 +44,7 @@ export const MatchTimeGmtSchema = z
 
 export const ScheduledMatchFixtureSchema = z.object({
   seasonMonth: z.string(),
-  competitionType: z.enum(["league", "cup", "challenge"]),
+  competitionType: z.enum(["league", "cup", "friendly", "challenge"]),
   leagueLevel: z.number().int().min(1).optional(),
   cupLevel: z.number().int().min(1).optional(),
   cupRound: z.number().int().min(1).max(4).optional(),
@@ -56,6 +56,12 @@ export const ScheduledMatchFixtureSchema = z.object({
   awayTeamId: z.string(),
   awayTeamName: z.string(),
   awayIsBot: z.boolean(),
+  // For friendly/challenge matches, tells which side initiated the request.
+  initiatedByHomeTeam: z.boolean().optional(),
+  initiatorTeamId: z.string().optional(),
+  initiatorFriendlySlot: z.number().int().optional(),
+  initiatorFriendlyWeek: z.string().optional(),
+  liveStartedAtIso: z.string().optional(),
   homeScore: z.number().int().nullable(),
   awayScore: z.number().int().nullable(),
   status: z.enum(["scheduled", "live", "completed"]),
@@ -718,8 +724,19 @@ export function generateFakeMatchResult(params: {
   awayTeamName: string;
   awayIsBot: boolean;
   awayPreferredTimeGmt?: string;
+  /** Stable seed for idempotent display-only challenge retries. */
+  seed?: number;
 }): FakeMatchResult {
-  const homeWins = Math.random() < 0.5;
+  let homeWins: boolean;
+  if (typeof params.seed === "number") {
+    let value = params.seed >>> 0;
+    value ^= value << 13;
+    value ^= value >>> 17;
+    value ^= value << 5;
+    homeWins = (value >>> 0) / 0x1_00_00_00_00 < 0.5;
+  } else {
+    homeWins = Math.random() < 0.5;
+  }
   if (homeWins) {
     return {
       homeScore: 14,

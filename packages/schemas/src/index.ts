@@ -27,7 +27,6 @@ export const ResetPasswordSchema = z.object({
 });
 
 export const SupportedLanguageSchema = z.enum(["en", "fr", "de", "es", "it", "nl"]);
-
 export const TeamOnboardingSchema = z.object({
   alias: z
     .string()

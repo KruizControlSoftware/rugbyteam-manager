@@ -135,17 +135,6 @@ function OnboardingChemistryPage() {
         throw new Error(errors[0]?.message ?? "Failed to save team chemistry.");
       }
 
-      // 2. Initialize the first season (10 bots, League Div 1 fixtures, and Cup bracket)
-      //    if this is the very first registered manager in the active month
-      const responseFromFirstInit = await client.mutations.initializeFirstSeason({
-        managerProfileId: profile.id,
-      });
-      if (responseFromFirstInit?.errors?.length) {
-        throw new Error(
-          responseFromFirstInit.errors[0]?.message ?? "Failed to initialize the season.",
-        );
-      }
-
       const playerUpdates = await Promise.all(
         playerIds.map((playerId) =>
           client.models.Player.update({
@@ -162,6 +151,16 @@ function OnboardingChemistryPage() {
       if (failedPlayerUpdate?.errors?.length) {
         throw new Error(
           failedPlayerUpdate.errors[0]?.message ?? "Could not initialize player chemistry.",
+        );
+      }
+
+      // 2. Initialize the first season and assign the global ranking after player setup succeeds.
+      const responseFromFirstInit = await client.mutations.initializeFirstSeason({
+        managerProfileId: profile.id,
+      });
+      if (responseFromFirstInit?.errors?.length) {
+        throw new Error(
+          responseFromFirstInit.errors[0]?.message ?? "Failed to initialize the season.",
         );
       }
 

@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
+import { MatchFlowNotification } from "@/components/MatchFlowNotification";
+import type { MatchFlowKind } from "@/components/MatchFlowNotification";
 import type { SeasonMatchItem } from "./SeasonScheduleView";
 
 interface TacticalInstruction {
@@ -64,11 +67,40 @@ interface MatchActionEvent {
 export interface LiveMatchWindowProps {
   myTeamId: string;
   matches: ReadonlyArray<SeasonMatchItem>;
-  onMatchCompleted: () => void;
+  manualMatch?: SeasonMatchItem | null;
+  onManualMatchClosed?: () => void;
+  onMatchCompleted: (match: SeasonMatchItem, source: "scheduled" | "manual") => void;
 }
 
 function parseMatchKickoffMs(match: SeasonMatchItem): number {
   return Date.parse(`${match.matchDateGmt}T${match.matchTimeGmt}:00Z`);
+}
+
+function getMatchFlowKind(
+  match: SeasonMatchItem,
+  myTeamId: string,
+  isManual: boolean,
+): MatchFlowKind {
+  if (match.competitionType === "cup") {
+    return "cup";
+  }
+  if (match.competitionType === "friendly") {
+    const viewerIsHome = match.homeTeamId === myTeamId;
+    const viewerInitiated =
+      typeof match.initiatedByHomeTeam === "boolean"
+        ? match.initiatedByHomeTeam === viewerIsHome
+        : isManual;
+    return viewerInitiated ? "outgoing-friendly" : "incoming-friendly";
+  }
+  if (match.competitionType === "challenge") {
+    const viewerIsHome = match.homeTeamId === myTeamId;
+    const viewerInitiated =
+      typeof match.initiatedByHomeTeam === "boolean"
+        ? match.initiatedByHomeTeam === viewerIsHome
+        : isManual;
+    return viewerInitiated ? "outgoing-challenge" : "incoming-challenge";
+  }
+  return "championship";
 }
 
 function formatMmSs(totalSeconds: number): string {
@@ -82,7 +114,13 @@ const COUNTDOWN_WINDOW_MS = 5 * 60 * 1000;
 const LIVE_MATCH_WINDOW_MS = 4 * 60 * 1000;
 const PRESENCE_HEARTBEAT_INTERVAL_MS = 90 * 1000;
 
-export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMatchWindowProps) {
+export function LiveMatchWindow({
+  myTeamId,
+  matches,
+  manualMatch = null,
+  onManualMatchClosed,
+  onMatchCompleted,
+}: LiveMatchWindowProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
@@ -91,8 +129,11 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
 
   const [displayHomeScore, setDisplayHomeScore] = useState<number>(0);
   const [displayAwayScore, setDisplayAwayScore] = useState<number>(0);
+  const [matchStartedAtMs, setMatchStartedAtMs] = useState<number | null>(null);
   const [clockText, setClockText] = useState<string>("0:00");
   const [actionLog, setActionLog] = useState<Array<MatchActionEvent>>([]);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [reconnectNonce, setReconnectNonce] = useState(0);
   const [switches, setSwitches] = useState<Record<string, boolean>>({
     blitzDefense: false,
     territoryKick: true,
@@ -109,6 +150,8 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
   const leftColRef = useRef<HTMLDivElement | null>(null);
   const draggingAxisRef = useRef<"horizontal" | "vertical" | null>(null);
   const triggeredMatchIdsRef = useRef<Set<string>>(new Set());
+  const lastEventSequenceRef = useRef<Record<string, number>>({});
+  const completionNotifiedRef = useRef<Set<string>>(new Set());
 
   const nextScheduledKickoffMs = useMemo(() => {
     return matches
@@ -277,6 +320,9 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
 
   // Find next upcoming match (within 5 minutes) or currently live match
   const candidateMatch = useMemo(() => {
+    if (manualMatch) {
+      return manualMatch;
+    }
     const myMatches = matches.filter((m) => m.homeTeamId === myTeamId || m.awayTeamId === myTeamId);
 
     if (activeMatchId) {
@@ -300,7 +346,7 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
       .sort((a, b) => a.kickoffMs - b.kickoffMs);
 
     return upcoming[0]?.match ?? null;
-  }, [matches, myTeamId, activeMatchId, nowMs]);
+  }, [matches, myTeamId, activeMatchId, nowMs, manualMatch]);
 
   const secondsUntilKickoff = useMemo(() => {
     if (!candidateMatch) {
@@ -310,99 +356,261 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
     return Math.ceil((kickoffMs - nowMs) / 1000);
   }, [candidateMatch, nowMs]);
 
-  // Trigger fake match completion immediately at 00:00 kick-off when online
-  const launchAndSimulateFakeMatch = useCallback(
-    async (match: SeasonMatchItem) => {
-      if (triggeredMatchIdsRef.current.has(match.id)) {
+  // Both participants observe the same server events through Amplify Data's
+  // owner-authorized AppSync WebSocket subscriptions. Clients never simulate or
+  // persist a match score themselves.
+  const applyMatchPayload = useCallback(
+    (match: SeasonMatchItem, sequence: number, eventType: string, value: unknown) => {
+      if (sequence <= (lastEventSequenceRef.current[match.id] ?? -1)) {
         return;
       }
-      triggeredMatchIdsRef.current.add(match.id);
-      if (triggeredMatchIdsRef.current.size > 100) {
-        const oldestMatchId = triggeredMatchIdsRef.current.values().next().value;
-        if (oldestMatchId) {
-          triggeredMatchIdsRef.current.delete(oldestMatchId);
+      lastEventSequenceRef.current[match.id] = sequence;
+      const payload = typeof value === "string" ? (JSON.parse(value) as unknown) : value;
+      if (typeof payload !== "object" || payload === null) {
+        return;
+      }
+      // AppSync JSON is checked for an object before individual fields are narrowed below.
+      // oxlint-disable-next-line quality/no-unsafe-dictionary-type, typescript/no-unsafe-type-assertion
+      const data = payload as Record<string, unknown>;
+      if (eventType === "started") {
+        const startedAt =
+          typeof data.startedAtIso === "string" ? Date.parse(data.startedAtIso) : Date.now();
+        setMatchStartedAtMs(Number.isFinite(startedAt) ? startedAt : Date.now());
+        setClockText("4:00");
+        setIsMatchFinished(false);
+        setActionLog([
+          {
+            id: `${match.id}-kickoff`,
+            minuteLabel: "0:00",
+            text: `Kick-off! ${match.homeTeamName} vs ${match.awayTeamName}.`,
+            highlight: false,
+          },
+        ]);
+        return;
+      }
+      if (eventType === "try") {
+        const teamName = String(data.teamName ?? "A team");
+        const homeScore = Number(data.homeScore ?? 0);
+        const awayScore = Number(data.awayScore ?? 0);
+        setDisplayHomeScore(homeScore);
+        setDisplayAwayScore(awayScore);
+        setActionLog((current) => [
+          ...current.filter((item) => item.id !== `${match.id}-try-${sequence}`),
+          {
+            id: `${match.id}-try-${sequence}`,
+            minuteLabel: `${sequence}:00`,
+            text: `TRY! ${teamName} score. ${homeScore} – ${awayScore}.`,
+            highlight: true,
+          },
+        ]);
+        return;
+      }
+      if (eventType === "completed") {
+        const homeScore = Number(data.homeScore ?? 0);
+        const awayScore = Number(data.awayScore ?? 0);
+        setDisplayHomeScore(homeScore);
+        setDisplayAwayScore(awayScore);
+        setClockText("0:00");
+        setIsMatchFinished(true);
+        setActionLog((current) => [
+          ...current.filter((item) => item.id !== `${match.id}-fulltime`),
+          {
+            id: `${match.id}-fulltime`,
+            minuteLabel: "4:00",
+            text: `Full-time: ${match.homeTeamName} ${homeScore} – ${awayScore} ${match.awayTeamName}.`,
+            highlight: true,
+          },
+        ]);
+        if (!completionNotifiedRef.current.has(match.id)) {
+          completionNotifiedRef.current.add(match.id);
+          onMatchCompleted(match, manualMatch?.id === match.id ? "manual" : "scheduled");
         }
       }
+    },
+    [manualMatch, onMatchCompleted],
+  );
 
+  const launchAndObserveMatch = useCallback(
+    async (match: SeasonMatchItem) => {
+      triggeredMatchIdsRef.current.add(match.id);
       setActiveMatchId(match.id);
       setIsModalOpen(true);
       setHasDismissedFinishedBanner(false);
-
-      // Immediate fake match presentation: set timer to 4:00 & show 14-7 or 7-14
+      setConnectionError(null);
       const client = await loadAmplifyDataClient();
-      const { data: result, errors } = await client.mutations.completeFakeMatch({
-        matchId: match.id,
+      const subscription = client.models.MatchLiveEvent.onCreate().subscribe({
+        next: (event) => {
+          if (event.matchId !== match.id) {
+            return;
+          }
+          const sequence = Number(event.sequence);
+          applyMatchPayload(match, sequence, String(event.eventType), event.payload);
+        },
+        error: () => setConnectionError("The live match connection was interrupted."),
       });
-      if (errors?.length || !result) {
-        throw new Error(errors?.[0]?.message ?? "Match simulation failed.");
+      const { data, errors } = await client.queries.getActiveMatchSession({
+        matchId: match.id,
+        managerProfileId: myTeamId,
+      });
+      if (errors?.length || !data) {
+        subscription.unsubscribe();
+        throw new Error(errors?.[0]?.message ?? "Could not reconnect to the match session.");
       }
-      const parsedResult: unknown = typeof result === "string" ? JSON.parse(result) : result;
-      if (
-        typeof parsedResult !== "object" ||
-        parsedResult === null ||
-        !("homeScore" in parsedResult) ||
-        !("awayScore" in parsedResult) ||
-        typeof parsedResult.homeScore !== "number" ||
-        typeof parsedResult.awayScore !== "number"
-      ) {
-        throw new Error("Match simulation returned an invalid score.");
+      let snapshot: unknown = data;
+      if (typeof snapshot === "string") {
+        snapshot = JSON.parse(snapshot) as unknown;
       }
-      const homeScore = parsedResult.homeScore;
-      const awayScore = parsedResult.awayScore;
-      const homeWins = homeScore > awayScore;
-      const winnerName = homeWins ? match.homeTeamName : match.awayTeamName;
-      const loserName = homeWins ? match.awayTeamName : match.homeTeamName;
-
-      setClockText("4:00");
-      setDisplayHomeScore(homeScore);
-      setDisplayAwayScore(awayScore);
-      setActionLog([
-        {
-          id: "kickoff",
-          minuteLabel: "0:00",
-          text: `Kick-off! ${match.homeTeamName} vs ${match.awayTeamName}.`,
-          highlight: false,
-        },
-        {
-          id: "try1",
-          minuteLabel: "1:15",
-          text: `TRY & CONVERSION! ${winnerName} break the line to take a 7 - 0 lead.`,
-          highlight: true,
-        },
-        {
-          id: "try2",
-          minuteLabel: "2:40",
-          text: `TRY & CONVERSION! ${loserName} respond off a quick phase play to level at 7 - 7.`,
-          highlight: true,
-        },
-        {
-          id: "try3",
-          minuteLabel: "3:35",
-          text: `TRY & CONVERSION! ${winnerName} score the decisive second try (${homeScore} - ${awayScore}).`,
-          highlight: true,
-        },
-        {
-          id: "fulltime",
-          minuteLabel: "4:00",
-          text: `Full-Time! Final Score: ${match.homeTeamName} ${homeScore} - ${awayScore} ${match.awayTeamName}.`,
-          highlight: true,
-        },
-      ]);
-      setIsMatchFinished(true);
-
-      onMatchCompleted();
+      if (typeof snapshot === "object" && snapshot !== null) {
+        // The authorized session response is JSON; each accessed value is narrowed below.
+        // oxlint-disable-next-line quality/no-unsafe-dictionary-type, typescript/no-unsafe-type-assertion
+        const state = snapshot as Record<string, unknown>;
+        const sessionSequence = Number(state.eventSequence ?? 0);
+        if (Number.isFinite(sessionSequence)) {
+          lastEventSequenceRef.current[match.id] = Math.max(
+            lastEventSequenceRef.current[match.id] ?? -1,
+            sessionSequence,
+          );
+        }
+        const startedAt =
+          typeof state.startedAtIso === "string" ? Date.parse(state.startedAtIso) : Number.NaN;
+        if (Number.isFinite(startedAt)) {
+          setMatchStartedAtMs(startedAt);
+        }
+        const matchData = state.match;
+        if (typeof matchData === "object" && matchData !== null) {
+          // The nested match values are narrowed by typeof checks before use.
+          // oxlint-disable-next-line quality/no-unsafe-dictionary-type, typescript/no-unsafe-type-assertion
+          const result = matchData as Record<string, unknown>;
+          const homeScore = typeof result.homeScore === "number" ? result.homeScore : 0;
+          const awayScore = typeof result.awayScore === "number" ? result.awayScore : 0;
+          setDisplayHomeScore(homeScore);
+          setDisplayAwayScore(awayScore);
+          const winnersRaw = state.winners;
+          const parsedWinners: unknown =
+            typeof winnersRaw === "string" ? (JSON.parse(winnersRaw) as unknown) : [];
+          const winners = Array.isArray(parsedWinners)
+            ? parsedWinners.filter((winner): winner is string => typeof winner === "string")
+            : [];
+          let runningHome = 0;
+          let runningAway = 0;
+          const restored: Array<MatchActionEvent> = [
+            {
+              id: `${match.id}-kickoff`,
+              minuteLabel: "0:00",
+              text: `Kick-off! ${match.homeTeamName} vs ${match.awayTeamName}.`,
+              highlight: false,
+            },
+          ];
+          winners.forEach((winnerId, index) => {
+            if (index >= Number(state.eventSequence ?? 0)) {
+              return;
+            }
+            if (winnerId === match.homeTeamId) {
+              runningHome += 5;
+            } else {
+              runningAway += 5;
+            }
+            restored.push({
+              id: `${match.id}-try-${index + 1}`,
+              minuteLabel: `${index + 1}:00`,
+              text: `TRY! ${winnerId === match.homeTeamId ? match.homeTeamName : match.awayTeamName} score. ${runningHome} – ${runningAway}.`,
+              highlight: true,
+            });
+          });
+          if (state.status === "completed") {
+            restored.push({
+              id: `${match.id}-fulltime`,
+              minuteLabel: "4:00",
+              text: `Full-time: ${match.homeTeamName} ${homeScore} – ${awayScore} ${match.awayTeamName}.`,
+              highlight: true,
+            });
+            setIsMatchFinished(true);
+            if (!completionNotifiedRef.current.has(match.id)) {
+              completionNotifiedRef.current.add(match.id);
+              onMatchCompleted(match, manualMatch?.id === match.id ? "manual" : "scheduled");
+            }
+          } else {
+            setIsMatchFinished(false);
+          }
+          setActionLog(restored);
+          lastEventSequenceRef.current[match.id] = Number(state.eventSequence ?? 0);
+        }
+      }
+      return () => subscription.unsubscribe();
     },
-    [onMatchCompleted],
+    [applyMatchPayload, manualMatch, myTeamId, onMatchCompleted],
   );
 
   useEffect(() => {
-    if (!candidateMatch || secondsUntilKickoff === null) {
+    if (!matchStartedAtMs || isMatchFinished) {
       return;
     }
-    if (secondsUntilKickoff <= 0 && !triggeredMatchIdsRef.current.has(candidateMatch.id)) {
-      void launchAndSimulateFakeMatch(candidateMatch);
+    const updateClock = () => {
+      const remaining = Math.max(0, 240 - Math.floor((Date.now() - matchStartedAtMs) / 1000));
+      setClockText(`${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`);
+    };
+    updateClock();
+    const timer = window.setInterval(updateClock, 1000);
+    return () => window.clearInterval(timer);
+  }, [matchStartedAtMs, isMatchFinished]);
+
+  useEffect(() => {
+    if (!candidateMatch) {
+      return;
     }
-  }, [candidateMatch, secondsUntilKickoff, launchAndSimulateFakeMatch]);
+    if (manualMatch?.id === candidateMatch.id) {
+      let disposed = false;
+      let unsubscribe: (() => void) | undefined;
+      // This effect synchronizes the modal with its server session subscription.
+      // oxlint-disable-next-line react/set-state-in-effect
+      void launchAndObserveMatch(candidateMatch)
+        .then((cleanup) => {
+          if (disposed) {
+            cleanup?.();
+          } else {
+            unsubscribe = cleanup;
+          }
+        })
+        .catch((error: unknown) => {
+          triggeredMatchIdsRef.current.delete(candidateMatch.id);
+          setConnectionError(
+            error instanceof Error ? error.message : "Could not reconnect to match.",
+          );
+        });
+      return () => {
+        disposed = true;
+        unsubscribe?.();
+      };
+    }
+    if (secondsUntilKickoff === null) {
+      return;
+    }
+    if (
+      secondsUntilKickoff <= 0 &&
+      (!triggeredMatchIdsRef.current.has(candidateMatch.id) || reconnectNonce > 0)
+    ) {
+      let disposed = false;
+      let unsubscribe: (() => void) | undefined;
+      void launchAndObserveMatch(candidateMatch)
+        .then((cleanup) => {
+          if (disposed) {
+            cleanup?.();
+          } else {
+            unsubscribe = cleanup;
+          }
+        })
+        .catch((error: unknown) => {
+          triggeredMatchIdsRef.current.delete(candidateMatch.id);
+          setConnectionError(
+            error instanceof Error ? error.message : "Could not reconnect to match.",
+          );
+        });
+      return () => {
+        disposed = true;
+        unsubscribe?.();
+      };
+    }
+  }, [candidateMatch, manualMatch, reconnectNonce, secondsUntilKickoff, launchAndObserveMatch]);
 
   // Draggable splitter pointer handlers
   useEffect(() => {
@@ -435,8 +643,46 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
 
   function handleCloseModal() {
     setIsModalOpen(false);
+    if (manualMatch) {
+      setActiveMatchId(null);
+      // Keep an unfinished manual claim in the dashboard so it can be reopened.
+      // Once finished, closing the view dismisses its client-side placeholder.
+      if (isMatchFinished) {
+        onManualMatchClosed?.();
+      }
+      return;
+    }
     if (isMatchFinished) {
       setHasDismissedFinishedBanner(true);
+    }
+  }
+
+  async function toggleTactic(switchId: string) {
+    const enabled = !switches[switchId];
+    setSwitches((current) => ({ ...current, [switchId]: enabled }));
+    if (!activeMatchId) {
+      return;
+    }
+    try {
+      const client = await loadAmplifyDataClient();
+      const result = await client.mutations.submitMatchCommand({
+        matchId: activeMatchId,
+        managerProfileId: myTeamId,
+        commandId: crypto.randomUUID(),
+        commandType: "strategy",
+        payload: { switchId, enabled },
+      });
+      if (result.errors?.length) {
+        setSwitches((current) =>
+          current[switchId] === enabled ? { ...current, [switchId]: !enabled } : current,
+        );
+        setConnectionError(result.errors[0]?.message ?? "Could not save this tactic.");
+      }
+    } catch (error) {
+      setSwitches((current) =>
+        current[switchId] === enabled ? { ...current, [switchId]: !enabled } : current,
+      );
+      setConnectionError(error instanceof Error ? error.message : "Could not save this tactic.");
     }
   }
 
@@ -452,56 +698,55 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
     secondsUntilKickoff !== null &&
     secondsUntilKickoff <= 0 &&
     !hasDismissedFinishedBanner;
+  const candidateFlowKind = candidateMatch
+    ? getMatchFlowKind(candidateMatch, myTeamId, manualMatch?.id === candidateMatch.id)
+    : undefined;
+  const leftColumnStyle: CSSProperties & { "--left-column-width": string } = {
+    "--left-column-width": `${leftColPct}%`,
+  };
+  const topRowStyle: CSSProperties & { "--top-row-height": string } = {
+    "--top-row-height": `${topRowPct}%`,
+  };
 
   return (
     <>
-      {/* Pre-match non-closable T-5m blinking countdown banner */}
-      {showCountdownBanner && candidateMatch && secondsUntilKickoff !== null && (
-        <div className="fixed inset-x-0 top-4 z-50 mx-auto max-w-xl px-4">
-          <div className="rounded-2xl border-2 border-amber-400 bg-slate-950/95 p-5 text-center shadow-2xl shadow-amber-500/20">
-            <div className="animate-pulse font-mono text-5xl font-black tracking-widest text-amber-400">
-              {formatMmSs(secondsUntilKickoff)}
-            </div>
-            <p className="mt-2 text-sm font-medium text-slate-100">
-              Stand-by for your next match...
-            </p>
-            <p className="mt-1 text-xs text-slate-400">
-              {candidateMatch.homeTeamName} vs {candidateMatch.awayTeamName} (
-              {candidateMatch.matchTimeGmt} GMT)
-            </p>
+      {showCountdownBanner &&
+        candidateMatch &&
+        secondsUntilKickoff !== null &&
+        candidateFlowKind && (
+          <div className="sticky top-14 z-40 px-4 pt-3">
+            <MatchFlowNotification
+              flow={candidateFlowKind}
+              state="countdown"
+              teams={`${candidateMatch.homeTeamName} vs ${candidateMatch.awayTeamName}`}
+              countdown={formatMmSs(secondsUntilKickoff)}
+              kickoffTimeGmt={candidateMatch.matchTimeGmt}
+            />
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Background notification with "Open Live Match Window" button */}
-      {showReopenNotification && candidateMatch && (
-        <div className="fixed bottom-5 right-5 z-40 flex items-center gap-4 rounded-xl border border-emerald-500/60 bg-slate-950/95 px-4 py-3 shadow-xl">
-          <div>
-            <p className="text-xs font-semibold text-emerald-400">
-              {isMatchFinished ? "Match Completed" : "Match In Progress"}
-            </p>
-            <p className="text-xs text-slate-300">
-              {candidateMatch.homeTeamName} {displayHomeScore} - {displayAwayScore}{" "}
-              {candidateMatch.awayTeamName}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setIsModalOpen(true)}
-            className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
-          >
-            Open Live Match Window
-          </button>
+      {showReopenNotification && candidateMatch && candidateFlowKind && (
+        <div className="sticky top-14 z-40 px-4 pt-3">
+          <MatchFlowNotification
+            flow={candidateFlowKind}
+            state={isMatchFinished ? "completed" : "in-progress"}
+            teams={`${candidateMatch.homeTeamName} vs ${candidateMatch.awayTeamName}`}
+            score={`${displayHomeScore} – ${displayAwayScore}`}
+            onOpen={() => {
+              setIsModalOpen(true);
+              setReconnectNonce((value) => value + 1);
+            }}
+          />
         </div>
       )}
 
       {/* Centered Live Match Window Modal */}
       {isModalOpen && candidateMatch && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 backdrop-blur-sm sm:p-6">
-          <div className="flex h-[90vh] w-[95vw] max-w-7xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
+          <div className="flex h-[calc(100dvh-1.5rem)] w-[95vw] max-w-7xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl sm:h-[90vh]">
             {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950 px-5 py-3">
-              <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-slate-800 bg-slate-950 px-3 py-2.5 sm:flex-nowrap sm:px-5 sm:py-3">
+              <div className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap sm:gap-3">
                 <span className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-400" />
                 <h2 className="text-sm font-bold uppercase tracking-wider text-white">
                   live match window
@@ -520,21 +765,33 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
               </button>
             </div>
 
+            {connectionError && (
+              <p
+                role="alert"
+                className="border-b border-amber-900 bg-amber-950/60 px-4 py-2 text-sm text-amber-200"
+              >
+                {connectionError} Close and reopen the match window to reconnect.
+              </p>
+            )}
+
             {/* Two-Column Split Body */}
-            <div ref={containerRef} className="flex min-h-0 flex-1 flex-col lg:flex-row">
+            <div
+              ref={containerRef}
+              className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain lg:flex-row lg:overflow-hidden"
+            >
               {/* Left Column (2 Rows separated by horizontal draggable splitter) */}
               <div
                 ref={leftColRef}
-                style={{ width: `${leftColPct}%` }}
-                className="flex min-h-0 w-full flex-col lg:w-auto"
+                style={leftColumnStyle}
+                className="flex min-h-0 w-full flex-none flex-col lg:w-[var(--left-column-width)]"
               >
                 {/* Upper-Left Subview: Rugby Pitch + Scoreboard + 0:00 -> 4:00 Timer */}
                 <div
-                  style={{ height: `${topRowPct}%` }}
-                  className="flex min-h-0 flex-col justify-between bg-slate-950 p-4"
+                  style={topRowStyle}
+                  className="flex h-auto min-h-60 flex-col justify-between bg-slate-950 p-3 sm:p-4 lg:h-[var(--top-row-height)] lg:min-h-0"
                 >
                   {/* Scoreboard & Clock */}
-                  <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/90 px-4 py-2.5">
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/90 px-2 py-2.5 sm:px-4">
                     <div className="min-w-0 flex-1">
                       <p className="text-[11px] uppercase tracking-wider text-slate-400">Home</p>
                       <p className="truncate text-sm font-bold text-white">
@@ -542,11 +799,11 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
                       </p>
                     </div>
 
-                    <div className="mx-4 flex items-center gap-4">
-                      <span className="font-mono text-2xl font-black text-emerald-400">
+                    <div className="mx-1 flex items-center gap-1.5 sm:mx-4 sm:gap-4">
+                      <span className="font-mono text-xl font-black text-emerald-400 sm:text-2xl">
                         {displayHomeScore}
                       </span>
-                      <div className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1 text-center">
+                      <div className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center sm:px-3">
                         <div className="font-mono text-sm font-bold text-amber-400">
                           {clockText}
                         </div>
@@ -554,7 +811,7 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
                           {isMatchFinished ? "Full Time" : "Live"}
                         </div>
                       </div>
-                      <span className="font-mono text-2xl font-black text-emerald-400">
+                      <span className="font-mono text-xl font-black text-emerald-400 sm:text-2xl">
                         {displayAwayScore}
                       </span>
                     </div>
@@ -642,8 +899,8 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
                 </div>
 
                 {/* Lower-Left Subview: Tactical Remote Control */}
-                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-slate-900/90 p-4">
-                  <div className="mb-3 flex items-center justify-between">
+                <div className="flex min-h-72 flex-none flex-col overflow-y-auto bg-slate-900/90 p-3 sm:p-4 lg:min-h-0 lg:flex-1">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
                       Tactical Remote Control
                     </h3>
@@ -677,12 +934,7 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
                             role="switch"
                             aria-checked={isOn}
                             aria-label={instr.label}
-                            onClick={() =>
-                              setSwitches((prev) => ({
-                                ...prev,
-                                [instr.id]: !prev[instr.id],
-                              }))
-                            }
+                            onClick={() => void toggleTactic(instr.id)}
                             className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
                               isOn ? "bg-emerald-500" : "bg-slate-700"
                             }`}
@@ -718,7 +970,7 @@ export function LiveMatchWindow({ myTeamId, matches, onMatchCompleted }: LiveMat
               </div>
 
               {/* Right Column: Vertical Scrollable Match Action Feed */}
-              <div className="flex min-h-0 flex-1 flex-col bg-slate-950/90 p-4">
+              <div className="flex min-h-72 flex-none flex-col bg-slate-950/90 p-3 sm:p-4 lg:min-h-0 lg:flex-1">
                 <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-300">
                   Match Commentary &amp; Actions
                 </h3>

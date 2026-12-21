@@ -141,8 +141,12 @@ export const handler = async (): Promise<{ seasonMonth: string; roundsCreated: n
     humanIds.map((id) => client.models.ManagerProfile.get({ id })),
   );
   const preferredById = new Map<string, string>();
+  const scheduledDeletionById = new Set<string>();
   for (const profile of profiles) {
     if (profile.data) {
+      if (profile.data.deletionDate) {
+        scheduledDeletionById.add(String(profile.data.id));
+      }
       preferredById.set(
         String(profile.data.id),
         String(profile.data.preferredMatchTimeGmt ?? DEFAULT_MATCH_TIME_GMT),
@@ -159,6 +163,8 @@ export const handler = async (): Promise<{ seasonMonth: string; roundsCreated: n
         continue;
       }
       const id = `${seasonMonth}-cup-${round.level}-round-${round.nextRound}-${index / 2}`;
+      const homeIsBot = home.isBot || scheduledDeletionById.has(home.id);
+      const awayIsBot = away.isBot || scheduledDeletionById.has(away.id);
       await ensureFixture({
         id,
         seasonMonth,
@@ -167,17 +173,17 @@ export const handler = async (): Promise<{ seasonMonth: string; roundsCreated: n
         cupRound: round.nextRound,
         matchDateGmt: round.matchDate,
         matchTimeGmt: resolveFixtureKickoffTimeGmt({
-          homeIsBot: home.isBot,
+          homeIsBot,
           homePreferredTimeGmt: preferredById.get(home.id),
-          awayIsBot: away.isBot,
+          awayIsBot,
           awayPreferredTimeGmt: preferredById.get(away.id),
         }),
         homeTeamId: home.id,
         homeTeamName: home.name,
-        homeIsBot: home.isBot,
+        homeIsBot,
         awayTeamId: away.id,
         awayTeamName: away.name,
-        awayIsBot: away.isBot,
+        awayIsBot,
         homeScore: null,
         awayScore: null,
         status: "scheduled",

@@ -7,5 +7,6 @@ export const storage = defineStorage({
       allow.entity("identity").to(["read", "write", "delete"]),
       allow.authenticated.to(["read"]),
     ],
+    "avatar-staging/{entity_id}/*": [allow.entity("identity").to(["read", "write", "delete"])],
   }),
 });

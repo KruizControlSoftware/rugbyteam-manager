@@ -19,6 +19,21 @@ const WeeklyCyclePlanSchema = z.object({
 
 type WeeklyCyclePlan = z.infer<typeof WeeklyCyclePlanSchema>;
 
+async function isProfileDeleting(managerProfileId: string): Promise<boolean> {
+  const [deletion, profile] = await Promise.all([
+    client.models.ProfileDeletionRun.get({ id: managerProfileId }),
+    client.models.ManagerProfile.get({ id: managerProfileId }),
+  ]);
+  if (deletion.errors?.length || profile.errors?.length) {
+    throw new Error(
+      deletion.errors?.[0]?.message ??
+        profile.errors?.[0]?.message ??
+        "Could not verify profile deletion state.",
+    );
+  }
+  return Boolean(deletion.data) || !profile.data || Boolean(profile.data.deletionDate);
+}
+
 function parsePlan(raw: unknown): WeeklyCyclePlan {
   let value: unknown = raw;
   if (typeof value === "string") {
@@ -149,7 +164,15 @@ async function buildPlan(managerProfileId: string, weekStartGmt: string): Promis
 }
 
 async function ensureSchedule(input: WeeklyCyclePlan["scheduleCreates"][number]): Promise<void> {
-  const { data: existing } = await client.models.TrainingSchedule.get({ id: input.id });
+  if (await isProfileDeleting(input.managerProfileId)) {
+    return;
+  }
+  const { data: existing, errors: existingErrors } = await client.models.TrainingSchedule.get({
+    id: input.id,
+  });
+  if (existingErrors?.length) {
+    throw new Error(existingErrors[0]?.message ?? "Could not check the weekly schedule item.");
+  }
   if (existing) {
     return;
   }
@@ -157,13 +180,19 @@ async function ensureSchedule(input: WeeklyCyclePlan["scheduleCreates"][number])
     ...input,
     expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
   });
-  if (
-    created.errors?.length &&
-    !(await client.models.TrainingSchedule.get({ id: input.id })).data
-  ) {
-    throw new Error(
-      created.errors[0]?.message ?? `Could not persist weekly schedule item ${input.id}.`,
-    );
+  if (created.errors?.length) {
+    const recovered = await client.models.TrainingSchedule.get({ id: input.id });
+    if (recovered.errors?.length || !recovered.data) {
+      throw new Error(
+        created.errors[0]?.message ?? `Could not persist weekly schedule item ${input.id}.`,
+      );
+    }
+  }
+  if (await isProfileDeleting(input.managerProfileId)) {
+    const cleanup = await client.models.TrainingSchedule.delete({ id: input.id });
+    if (cleanup.errors?.length) {
+      throw new Error(cleanup.errors[0]?.message ?? "Could not clean a schedule during deletion.");
+    }
   }
 }
 
@@ -171,6 +200,18 @@ async function applyPlan(rawPlan: unknown): Promise<void> {
   const plan = parsePlan(rawPlan);
   for (const entry of plan.scheduleCreates) {
     await ensureSchedule(entry);
+  }
+  if (await isProfileDeleting(plan.managerProfileId)) {
+    return;
+  }
+  const { data: currentProfile, errors: profileErrors } = await client.models.ManagerProfile.get({
+    id: plan.managerProfileId,
+  });
+  if (profileErrors?.length) {
+    throw new Error(profileErrors[0]?.message ?? "Could not verify the manager profile.");
+  }
+  if (!currentProfile) {
+    return;
   }
   const profileUpdate = await client.models.ManagerProfile.update({
     id: plan.managerProfileId,
@@ -191,13 +232,26 @@ async function applyPlan(rawPlan: unknown): Promise<void> {
 }
 
 async function processManager(managerProfileId: string, weekStartGmt: string): Promise<void> {
+  if (await isProfileDeleting(managerProfileId)) {
+    return;
+  }
   const runId = `${managerProfileId}-${weekStartGmt}`;
-  let { data: run } = await client.models.WeeklyCycleRun.get({ id: runId });
+  const firstRun = await client.models.WeeklyCycleRun.get({ id: runId });
+  let run = firstRun.data;
+  const runErrors = firstRun.errors;
+  if (runErrors?.length) {
+    throw new Error(runErrors[0]?.message ?? "Could not load the weekly cycle journal.");
+  }
   if (run?.status === "completed") {
     return;
   }
 
-  const { data: profile } = await client.models.ManagerProfile.get({ id: managerProfileId });
+  const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
+    id: managerProfileId,
+  });
+  if (profileErrors?.length) {
+    throw new Error(profileErrors[0]?.message ?? "Could not load the manager profile.");
+  }
   if (!profile?.isSquadInitialized) {
     return;
   }
@@ -222,8 +276,25 @@ async function processManager(managerProfileId: string, weekStartGmt: string): P
       run = created.data;
     }
   }
+  if (await isProfileDeleting(managerProfileId)) {
+    const cleanup = await client.models.WeeklyCycleRun.delete({ id: runId });
+    if (cleanup.errors?.length) {
+      throw new Error(
+        cleanup.errors[0]?.message ?? "Could not clean a weekly cycle during deletion.",
+      );
+    }
+    return;
+  }
   if (run?.status === "planned") {
     await applyPlan(run.plan);
+    if (await isProfileDeleting(managerProfileId)) {
+      const cleanup = await client.models.WeeklyCycleRun.delete({ id: runId });
+      if (cleanup.errors?.length) {
+        throw new Error(
+          cleanup.errors[0]?.message ?? "Could not clean a weekly cycle during deletion.",
+        );
+      }
+    }
   }
 }
 

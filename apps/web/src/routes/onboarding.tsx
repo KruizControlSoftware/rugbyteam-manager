@@ -2,7 +2,7 @@ import { useState } from "react";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { useForm } from "@tanstack/react-form";
 import { getCurrentUser, signOut } from "aws-amplify/auth";
-import { uploadData } from "aws-amplify/storage";
+import { remove, uploadData } from "aws-amplify/storage";
 import { TeamOnboardingSchema } from "@rugbyteam-manager/schemas";
 import type { SupportedLanguage } from "@rugbyteam-manager/schemas";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
@@ -109,11 +109,14 @@ function OnboardingPage() {
       preferredLanguage: "en" as SupportedLanguage,
     },
     validators: {
-      onSubmit: TeamOnboardingSchema.omit({ avatarKey: true }),
+      onSubmit: TeamOnboardingSchema,
     },
     onSubmit: async ({ value }) => {
       setServerError(null);
+      let uploadedAvatarKey: string | undefined;
+      let profileCreated = false;
       try {
+        const user = await getCurrentUser();
         const client = await loadAmplifyDataClient();
         // 1. Check if alias is already claimed by another MMO manager (case-insensitive)
         // Once your MMO scales beyond a few hundred managers, you can move that uniqueness check into
@@ -129,10 +132,9 @@ function OnboardingPage() {
         }
 
         // 2. Upload 128x128 JPEG avatar to S3 if provided
-        let uploadedAvatarKey: string | undefined;
         if (avatarBlob) {
           const uploadResult = await uploadData({
-            path: ({ identityId }) => `avatars/${identityId}/avatar-128.jpg`,
+            path: ({ identityId }) => `avatars/${identityId}/${user.userId}/avatar-128.jpg`,
             data: avatarBlob,
             options: { contentType: "image/jpeg" },
           }).result;
@@ -145,6 +147,7 @@ function OnboardingPage() {
           teamName: value.teamName.trim(),
           nationality: value.nationality,
           preferredLanguage: value.preferredLanguage,
+          preferredMatchTimeGmt,
           avatarKey: uploadedAvatarKey,
         });
 
@@ -152,26 +155,61 @@ function OnboardingPage() {
           throw new Error(errors?.[0]?.message ?? "Failed to initialize rugby club.");
         }
 
-        // 4. Persist ManagerProfile to DynamoDB
-        const { errors: createErrors } = await client.models.ManagerProfile.create({
-          alias: String(initializedClub.alias),
-          teamName: String(initializedClub.teamName),
-          nationality: String(initializedClub.nationality),
-          preferredLanguage: value.preferredLanguage,
-          squadState: "inactive",
-          avatarKey: uploadedAvatarKey,
-          leagueLevel: Number(initializedClub.leagueLevel ?? 1),
-          preferredMatchTimeGmt,
-          budget: Number(initializedClub.budget ?? 500_000),
-          isSquadInitialized: false,
-        });
-
-        if (createErrors?.length) {
-          throw new Error(createErrors[0]?.message ?? "Could not save club profile.");
-        }
+        profileCreated = true;
 
         await navigate({ to: "/onboarding-squad" });
       } catch (error) {
+        if (uploadedAvatarKey && !profileCreated) {
+          let confirmedNotPersisted = false;
+          try {
+            const client = await loadAmplifyDataClient();
+            let nextToken: string | undefined;
+            const seenTokens = new Set<string>();
+            let isAvatarReferenced = false;
+            let queryCompleted = true;
+            do {
+              const {
+                data: profiles,
+                errors,
+                nextToken: pageToken,
+              } = await client.models.ManagerProfile.list({ nextToken });
+              if (errors?.length) {
+                queryCompleted = false;
+                break;
+              }
+              isAvatarReferenced = profiles.some(
+                (profile) => profile.avatarKey === uploadedAvatarKey,
+              );
+              if (isAvatarReferenced) {
+                break;
+              }
+              nextToken = pageToken ?? undefined;
+              if (nextToken && seenTokens.has(nextToken)) {
+                queryCompleted = false;
+                break;
+              }
+              if (nextToken) {
+                seenTokens.add(nextToken);
+              }
+            } while (nextToken);
+            confirmedNotPersisted = queryCompleted && !isAvatarReferenced;
+          } catch (cleanupError) {
+            console.error(
+              "Could not verify an avatar uploaded for a failed registration.",
+              cleanupError,
+            );
+          }
+          if (confirmedNotPersisted) {
+            try {
+              await remove({ path: uploadedAvatarKey });
+            } catch (cleanupError) {
+              console.error(
+                "Could not remove an avatar uploaded for a failed registration.",
+                cleanupError,
+              );
+            }
+          }
+        }
         setServerError(error instanceof Error ? error.message : "Something went wrong.");
       }
     },

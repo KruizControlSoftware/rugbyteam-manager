@@ -28,6 +28,9 @@ export const handler: Schema["updatePreferredMatchTime"]["functionHandler"] = as
   ) {
     throw new Error("Not authorized to update this manager profile.");
   }
+  if (targetProfile?.deletionDate) {
+    throw new Error("A profile scheduled for deletion is managed as a bot.");
+  }
 
   const parsedTime = MatchTimeGmtSchema.safeParse(event.arguments.preferredMatchTimeGmt);
   if (!parsedTime.success) {

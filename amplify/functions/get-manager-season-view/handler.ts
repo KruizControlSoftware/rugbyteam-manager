@@ -13,7 +13,7 @@ export const handler: Schema["getManagerSeasonView"]["functionHandler"] = async 
   if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
     throw new Error("Unauthorized");
   }
-  const { managerProfileId, seasonMonth, leagueLevel } = event.arguments;
+  const { managerProfileId, seasonMonth, leagueLevel, archiveSeasonMonth } = event.arguments;
   const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
     id: String(managerProfileId),
   });
@@ -26,6 +26,11 @@ export const handler: Schema["getManagerSeasonView"]["functionHandler"] = async 
   ) {
     throw new Error("Not authorized to view this manager's season.");
   }
+  const archiveLeagueLevel = archiveSeasonMonth
+    ? profile.previousLeagueLevelSeasonMonth === seasonMonth
+      ? Number(profile.previousLeagueLevel ?? profile.leagueLevel ?? leagueLevel)
+      : Number(profile.leagueLevel ?? leagueLevel)
+    : leagueLevel;
 
   const [matchResult, standingResult, archiveResult] = await Promise.all([
     Promise.all([
@@ -40,11 +45,11 @@ export const handler: Schema["getManagerSeasonView"]["functionHandler"] = async 
     ]),
     client.models.LeagueStanding.listStandingsBySeasonAndLeague({
       seasonMonth,
-      leagueLevel,
+      leagueLevel: archiveLeagueLevel,
     }),
     client.models.SeasonArchive.listArchivesByLeagueAndSeason({
-      leagueLevel,
-      seasonMonth: { le: seasonMonth },
+      leagueLevel: archiveLeagueLevel,
+      seasonMonth: archiveSeasonMonth ? { eq: archiveSeasonMonth } : { le: seasonMonth },
     }),
   ]);
   const [homeMatchesResult, awayMatchesResult] = matchResult;
@@ -100,6 +105,11 @@ export const handler: Schema["getManagerSeasonView"]["functionHandler"] = async 
       awayTeamId: match.awayTeamId,
       awayTeamName: match.awayTeamName,
       awayIsBot: match.awayIsBot,
+      initiatedByHomeTeam: match.initiatedByHomeTeam,
+      initiatorTeamId: match.initiatorTeamId,
+      initiatorFriendlySlot: match.initiatorFriendlySlot,
+      initiatorFriendlyWeek: match.initiatorFriendlyWeek,
+      liveStartedAtIso: match.liveStartedAtIso,
       homeScore: match.homeScore,
       awayScore: match.awayScore,
       status: match.status,

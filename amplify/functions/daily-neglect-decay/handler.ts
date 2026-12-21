@@ -23,6 +23,21 @@ const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env)
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 
+async function isProfileDeleting(managerProfileId: string): Promise<boolean> {
+  const [deletion, profile] = await Promise.all([
+    client.models.ProfileDeletionRun.get({ id: managerProfileId }),
+    client.models.ManagerProfile.get({ id: managerProfileId }),
+  ]);
+  if (deletion.errors?.length || profile.errors?.length) {
+    throw new Error(
+      deletion.errors?.[0]?.message ??
+        profile.errors?.[0]?.message ??
+        "Could not verify profile deletion state.",
+    );
+  }
+  return Boolean(deletion.data) || !profile.data || Boolean(profile.data.deletionDate);
+}
+
 const PLAYER_ATTRS = [
   "constitution",
   "strength",
@@ -440,8 +455,16 @@ async function settleManager(
   now: Date,
   event: SettlementEvent,
 ): Promise<void> {
+  if (await isProfileDeleting(managerProfileId)) {
+    return;
+  }
   const { gmtDateStr } = getGmtDayInfo(now);
-  const { data: profile } = await client.models.ManagerProfile.get({ id: managerProfileId });
+  const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
+    id: managerProfileId,
+  });
+  if (profileErrors?.length) {
+    throw new Error(profileErrors[0]?.message ?? "Could not load the manager profile.");
+  }
   if (!profile?.isSquadInitialized) {
     return;
   }
@@ -528,6 +551,15 @@ async function settleManager(
   if (settlement.status === "completed") {
     return;
   }
+  if (await isProfileDeleting(managerProfileId)) {
+    const deleted = await client.models.DailySettlement.delete({ id: settlementId });
+    if (deleted.errors?.length) {
+      throw new Error(
+        deleted.errors[0]?.message ?? "Could not clean a settlement during deletion.",
+      );
+    }
+    return;
+  }
   await applySavedSettlement(managerProfileId, gmtDateStr, settlementId, settlement.plan);
 }
 
@@ -540,12 +572,18 @@ async function applySavedSettlement(
   const planValue = parseSettlementPlan(rawPlan);
 
   for (const update of planValue.playerUpdates) {
+    if (await isProfileDeleting(managerProfileId)) {
+      return;
+    }
     const result = await client.models.Player.update(update);
     if (result.errors?.length) {
       throw new Error(result.errors[0]?.message ?? "Daily player effects could not be saved.");
     }
   }
   for (const update of planValue.scheduleUpdates) {
+    if (await isProfileDeleting(managerProfileId)) {
+      return;
+    }
     const result = await client.models.TrainingSchedule.update({
       ...update,
       expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
@@ -553,6 +591,9 @@ async function applySavedSettlement(
     if (result.errors?.length) {
       throw new Error(result.errors[0]?.message ?? "Daily schedule progress could not be saved.");
     }
+  }
+  if (await isProfileDeleting(managerProfileId)) {
+    return;
   }
   const profileUpdate = await client.models.ManagerProfile.update({
     id: managerProfileId,
@@ -562,6 +603,9 @@ async function applySavedSettlement(
     throw new Error(
       profileUpdate.errors[0]?.message ?? "Daily profile effects could not be saved.",
     );
+  }
+  if (await isProfileDeleting(managerProfileId)) {
+    return;
   }
   const marked = await client.models.DailySettlement.update({
     id: settlementId,

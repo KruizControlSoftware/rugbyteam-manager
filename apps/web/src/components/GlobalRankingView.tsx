@@ -1,0 +1,258 @@
+import { useEffect, useMemo, useState } from "react";
+import { z } from "zod";
+import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+
+const rankingListSchema = z.array(
+  z.object({ teamName: z.string(), ranking: z.number().int(), delta: z.number().int() }),
+);
+type RankingRow = z.infer<typeof rankingListSchema>[number];
+type SortKey = "teamName" | "ranking" | "delta";
+const PAGE_SIZE = 25;
+
+function parseRankingPayload(value: unknown): Array<RankingRow> {
+  let payload = value;
+  if (typeof payload === "string") {
+    try {
+      payload = JSON.parse(payload);
+    } catch {
+      return [];
+    }
+  }
+  const parsed = rankingListSchema.safeParse(payload);
+  return parsed.success ? parsed.data : [];
+}
+
+export function GlobalRankingView() {
+  const [rows, setRows] = useState<Array<RankingRow>>([]);
+  const [search, setSearch] = useState("");
+  const [sortKey, setSortKey] = useState<SortKey>("ranking");
+  const [sortAscending, setSortAscending] = useState(true);
+  const [page, setPage] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const gmtDate = new Date().toISOString().slice(0, 10);
+    const cacheKey = `rugbyteam:global-ranking:${gmtDate}`;
+    for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+      const key = localStorage.key(index);
+      if (key?.startsWith("rugbyteam:global-ranking:") && key !== cacheKey) {
+        localStorage.removeItem(key);
+      }
+    }
+
+    async function load() {
+      setLoading(true);
+      setError(null);
+      try {
+        const cached = localStorage.getItem(cacheKey);
+        let nextRows: Array<RankingRow>;
+        if (cached) {
+          nextRows = parseRankingPayload(cached);
+          if (!nextRows.length && cached !== "[]") {
+            throw new Error("Cached ranking data was invalid.");
+          }
+        } else {
+          const client = await loadAmplifyDataClient();
+          const { data, errors } = await client.queries.getOrderedGlobalRanking();
+          if (errors?.length || !data) {
+            throw new Error(errors?.[0]?.message ?? "Could not load team rankings.");
+          }
+          nextRows = parseRankingPayload(data);
+          if (!Array.isArray(nextRows)) {
+            throw new Error("Ranking data was invalid.");
+          }
+          localStorage.setItem(cacheKey, JSON.stringify(nextRows));
+        }
+        if (active) {
+          setRows(nextRows);
+        }
+      } catch (error_) {
+        if (active) {
+          setError(error_ instanceof Error ? error_.message : "Could not load team rankings.");
+        }
+      } finally {
+        if (active) {
+          setLoading(false);
+        }
+      }
+    }
+    void load();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const filteredRows = useMemo(() => {
+    const query = search.trim().toLocaleLowerCase();
+    const filtered = rows.filter(
+      (row) =>
+        !query ||
+        row.teamName.toLocaleLowerCase().includes(query) ||
+        String(row.ranking).includes(query) ||
+        String(row.delta).includes(query),
+    );
+    const direction = sortAscending ? 1 : -1;
+    return filtered.sort((left, right) => {
+      const compared =
+        sortKey === "teamName"
+          ? left.teamName.localeCompare(right.teamName)
+          : left[sortKey] - right[sortKey];
+      return compared * direction || left.ranking - right.ranking;
+    });
+  }, [rows, search, sortAscending, sortKey]);
+
+  // Keep the global top three visible above the 25-row pageable section.
+  const podium = rows.filter((row) => row.ranking <= 3).sort((a, b) => a.ranking - b.ranking);
+  const pageRows = filteredRows.filter((row) => row.ranking > 3);
+  const pageCount = Math.max(1, Math.ceil(pageRows.length / (PAGE_SIZE - podium.length)));
+  const visibleRows = pageRows.slice(
+    page * (PAGE_SIZE - podium.length),
+    (page + 1) * (PAGE_SIZE - podium.length),
+  );
+
+  function chooseSort(key: SortKey) {
+    if (sortKey === key) {
+      setSortAscending((current) => !current);
+    } else {
+      setSortKey(key);
+      setSortAscending(key === "teamName");
+    }
+    setPage(0);
+  }
+
+  return (
+    <section className="space-y-4" aria-label="Global team ranking">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h2 className="text-xl font-semibold">Global ranking</h2>
+          <p className="text-sm text-muted-foreground">Search teams or sort by any column.</p>
+        </div>
+        <Input
+          aria-label="Search team rankings"
+          className="w-full sm:max-w-xs"
+          placeholder="Search team, ranking, or delta"
+          value={search}
+          onChange={(event) => {
+            setSearch(event.target.value);
+            setPage(0);
+          }}
+        />
+      </div>
+
+      {podium.length > 0 && (
+        <div className="grid gap-3 sm:grid-cols-3" aria-label="Top three teams">
+          {podium.map((row) => (
+            <Card
+              key={row.ranking}
+              className={
+                row.ranking === 1
+                  ? "border-amber-400 bg-amber-50/70 dark:bg-amber-950/20"
+                  : "border-border"
+              }
+            >
+              <CardContent className="flex min-h-24 items-center justify-between gap-3 p-4">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    #{row.ranking}
+                  </p>
+                  <p className="truncate text-lg font-bold">{row.teamName}</p>
+                </div>
+                <p
+                  className={`shrink-0 text-xl font-bold tabular-nums ${row.delta > 0 ? "text-green-600" : row.delta < 0 ? "text-red-600" : "text-muted-foreground"}`}
+                >
+                  {row.delta > 0 ? `+${row.delta}` : row.delta}
+                </p>
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {loading ? (
+        <p className="py-8 text-center text-sm text-muted-foreground">Loading rankings…</p>
+      ) : error ? (
+        <Card>
+          <CardContent className="p-5 text-sm text-destructive">{error}</CardContent>
+        </Card>
+      ) : (
+        <>
+          <div className="overflow-x-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  {(["teamName", "ranking", "delta"] as const).map((key) => (
+                    <TableHead key={key}>
+                      <button
+                        type="button"
+                        className="font-semibold hover:underline"
+                        onClick={() => chooseSort(key)}
+                      >
+                        {key === "teamName" ? "Team name" : key === "ranking" ? "Ranking" : "Delta"}
+                        {sortKey === key ? (sortAscending ? " ↑" : " ↓") : ""}
+                      </button>
+                    </TableHead>
+                  ))}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {visibleRows.length ? (
+                  visibleRows.map((row) => (
+                    <TableRow key={`${row.ranking}:${row.teamName}`}>
+                      <TableCell className="font-medium">{row.teamName}</TableCell>
+                      <TableCell className="tabular-nums">{row.ranking}</TableCell>
+                      <TableCell
+                        className={`font-semibold tabular-nums ${row.delta > 0 ? "text-green-600" : row.delta < 0 ? "text-red-600" : "text-muted-foreground"}`}
+                      >
+                        {row.delta > 0 ? `+${row.delta}` : row.delta}
+                      </TableCell>
+                    </TableRow>
+                  ))
+                ) : (
+                  <TableRow>
+                    <TableCell className="h-20 text-center text-muted-foreground" colSpan={3}>
+                      No teams match this search.
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-sm text-muted-foreground">
+              Page {page + 1} of {pageCount} · up to {PAGE_SIZE} teams per page
+            </p>
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                disabled={page === 0}
+                onClick={() => setPage((value) => Math.max(0, value - 1))}
+              >
+                Previous
+              </Button>
+              <Button
+                variant="outline"
+                disabled={page + 1 >= pageCount}
+                onClick={() => setPage((value) => Math.min(pageCount - 1, value + 1))}
+              >
+                Next
+              </Button>
+            </div>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}

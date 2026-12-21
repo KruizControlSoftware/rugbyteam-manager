@@ -27,6 +27,22 @@ import { weeklyCupDraw } from "./functions/weekly-cup-draw/resource";
 import { saveManagerLineup } from "./functions/save-manager-lineup/resource";
 import { getManagerSeasonView } from "./functions/get-manager-season-view/resource";
 import { getTodayMatchState } from "./functions/get-today-match-state/resource";
+import { deleteManagerProfile } from "./functions/delete-manager-profile/resource";
+import { deleteTrainingSchedule } from "./functions/delete-training-schedule/resource";
+import { createTrainingOption } from "./functions/create-training-option/resource";
+import { createTrainingSchedule } from "./functions/create-training-schedule/resource";
+import { updateTrainingParticipants } from "./functions/update-training-participants/resource";
+import { scheduleProfileDeletion } from "./functions/schedule-profile-deletion/resource";
+import { cancelProfileDeletion } from "./functions/cancel-profile-deletion/resource";
+import { updateUserProfile } from "./functions/update-user-profile/resource";
+import { getMatchMenuAvailability } from "./functions/get-match-menu-availability/resource";
+import { getOrderedGlobalRanking } from "./functions/get-ordered-global-ranking/resource";
+import { getManagerMatchHistory } from "./functions/get-manager-match-history/resource";
+import { getFriendlyMatchOptions } from "./functions/get-friendly-match-options/resource";
+import { claimDailyChallenge } from "./functions/claim-daily-challenge/resource";
+import { claimFriendlyMatch } from "./functions/claim-friendly-match/resource";
+import { getMatchSession } from "./functions/get-match-session/resource";
+import { submitMatchCommand } from "./functions/submit-match-command/resource";
 
 /**
  * @see https://docs.amplify.aws/react/build-a-backend/ to add storage, functions, and more
@@ -50,7 +66,83 @@ const backend = defineBackend({
   saveManagerLineup,
   getManagerSeasonView,
   getTodayMatchState,
+  deleteManagerProfile,
+  deleteTrainingSchedule,
+  createTrainingOption,
+  createTrainingSchedule,
+  updateTrainingParticipants,
+  scheduleProfileDeletion,
+  cancelProfileDeletion,
+  updateUserProfile,
+  getMatchMenuAvailability,
+  getOrderedGlobalRanking,
+  getManagerMatchHistory,
+  getFriendlyMatchOptions,
+  claimDailyChallenge,
+  claimFriendlyMatch,
+  getMatchSession,
+  submitMatchCommand,
 });
+
+backend.storage.resources.bucket.grantDelete(
+  backend.deleteManagerProfile.resources.lambda,
+  "avatars/*",
+);
+backend.storage.resources.bucket.grantDelete(
+  backend.updateUserProfile.resources.lambda,
+  "avatars/*",
+);
+backend.storage.resources.bucket.grantReadWrite(
+  backend.updateUserProfile.resources.lambda,
+  "avatars/*",
+);
+backend.storage.resources.bucket.grantReadWrite(
+  backend.updateUserProfile.resources.lambda,
+  "avatar-staging/*",
+);
+backend.storage.resources.bucket.grantDelete(
+  backend.updateUserProfile.resources.lambda,
+  "avatar-staging/*",
+);
+backend.storage.resources.cfnResources.cfnBucket.lifecycleConfiguration = {
+  rules: [
+    {
+      id: "ExpireUnclaimedAvatarUploads",
+      prefix: "avatar-staging/",
+      status: "Enabled",
+      expirationInDays: 1,
+    },
+  ],
+};
+backend.deleteManagerProfile.addEnvironment(
+  "AVATAR_BUCKET_NAME",
+  backend.storage.resources.bucket.bucketName,
+);
+backend.updateUserProfile.addEnvironment(
+  "AVATAR_BUCKET_NAME",
+  backend.storage.resources.bucket.bucketName,
+);
+
+const globalRankingTable = backend.data.resources.tables.GlobalRanking;
+const matchSessionTable = backend.data.resources.tables.MatchSession;
+backend.simulateSingleMatch.addEnvironment(
+  "GLOBAL_RANKING_TABLE_NAME",
+  globalRankingTable.tableName,
+);
+backend.simulateSingleMatch.addEnvironment("MATCH_SESSION_TABLE_NAME", matchSessionTable.tableName);
+backend.simulateSingleMatch.resources.lambda.addToRolePolicy(
+  new iam.PolicyStatement({
+    actions: ["dynamodb:TransactWriteItems"],
+    resources: [globalRankingTable.tableArn, matchSessionTable.tableArn],
+  }),
+);
+backend.monthlySeasonRollover.addEnvironment(
+  "DELETE_MANAGER_PROFILE_FUNCTION_NAME",
+  backend.deleteManagerProfile.resources.lambda.functionName,
+);
+backend.deleteManagerProfile.resources.lambda.grantInvoke(
+  backend.monthlySeasonRollover.resources.lambda,
+);
 
 // Transient records use one DynamoDB TTL attribute. Completed journals and
 // season-scoped rows are also explicitly pruned by the monthly rollover so
@@ -63,6 +155,9 @@ const ttlModels = [
   "LeagueStanding",
   "BotTeam",
   "MatchSimulation",
+  "MatchSession",
+  "MatchLiveEvent",
+  "MatchCommand",
   "Match",
 ] as const;
 for (const modelName of ttlModels) {
@@ -80,6 +175,21 @@ const matchEngineStack = Stack.of(backend.simulateSingleMatch.resources.lambda);
 const simulateMatchTask = new tasks.LambdaInvoke(matchEngineStack, "SimulateSingleMatchTask", {
   lambdaFunction: backend.simulateSingleMatch.resources.lambda,
   payloadResponseOnly: true,
+  retryOnServiceExceptions: false,
+});
+simulateMatchTask.addRetry({
+  errors: [
+    "Lambda.ServiceException",
+    "Lambda.AWSLambdaException",
+    "Lambda.SdkClientException",
+    "Lambda.TooManyRequestsException",
+    "Lambda.Unknown",
+    "States.Timeout",
+  ],
+  interval: Duration.seconds(5),
+  backoffRate: 2,
+  maxAttempts: 4,
+  maxDelay: Duration.seconds(30),
 });
 
 // Match side effects are serialized so dependent fixture work observes prior writes.
@@ -104,6 +214,13 @@ backend.dailyMatchDispatcher.addEnvironment(
   matchSimulatorStateMachine.stateMachineArn,
 );
 matchSimulatorStateMachine.grantStartExecution(backend.dailyMatchDispatcher.resources.lambda);
+for (const claimFunction of [backend.claimDailyChallenge, backend.claimFriendlyMatch]) {
+  claimFunction.addEnvironment(
+    "MATCH_SIMULATOR_STATE_MACHINE_ARN",
+    matchSimulatorStateMachine.stateMachineArn,
+  );
+  matchSimulatorStateMachine.grantStartExecution(claimFunction.resources.lambda);
+}
 backend.dailyNeglectDecay.resources.lambda.grantInvoke(
   backend.dailyMatchDispatcher.resources.lambda,
 );

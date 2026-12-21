@@ -23,6 +23,9 @@ export const handler: Schema["recordManagerHeartbeat"]["functionHandler"] = asyn
   ) {
     throw new Error("Not authorized to update this manager profile.");
   }
+  if (profile?.deletionDate) {
+    throw new Error("A profile scheduled for deletion is managed as a bot.");
+  }
 
   const nowIso = new Date().toISOString();
   const updated = await client.models.ManagerProfile.update({

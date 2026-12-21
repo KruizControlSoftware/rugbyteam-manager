@@ -1,4 +1,5 @@
 import { Amplify } from "aws-amplify";
+import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { z } from "zod";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -27,6 +28,64 @@ const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env)
 Amplify.configure(resourceConfig, libraryOptions);
 
 const client = generateClient<Schema>();
+const lambdaClient = new LambdaClient({});
+
+async function finishDueProfileDeletions(todayGmt: string): Promise<void> {
+  const functionName = env.DELETE_MANAGER_PROFILE_FUNCTION_NAME;
+  if (!functionName) {
+    throw new Error("The profile cleanup function is not configured.");
+  }
+  const pendingRuns = await listAllPages(
+    (nextToken) => client.models.ProfileDeletionRun.list({ nextToken }),
+    "Could not load unfinished profile deletions.",
+  );
+  const dueIds = new Set<string>();
+  for (const run of pendingRuns) {
+    dueIds.add(String(run.managerProfileId));
+  }
+  // Query only profiles whose deletion date is due. The shared partition key
+  // keeps this lookup indexed as profile volume grows instead of paging every
+  // user at each monthly rollover.
+  const dueProfiles = await listAllPages(
+    (nextToken) =>
+      client.models.ManagerProfile.listManagersByPartitionAndDeletionDate({
+        managerProfilePartition: "GLOBAL",
+        deletionDate: { le: todayGmt },
+        nextToken,
+      }),
+    "Could not load profiles scheduled for deletion.",
+  );
+  for (const profile of dueProfiles) {
+    dueIds.add(String(profile.id));
+  }
+  for (const managerProfileId of dueIds) {
+    const result = await lambdaClient.send(
+      new InvokeCommand({
+        FunctionName: functionName,
+        InvocationType: "RequestResponse",
+        Payload: new TextEncoder().encode(
+          JSON.stringify({ internalCleanup: true, managerProfileId }),
+        ),
+      }),
+    );
+    if (result.FunctionError || result.StatusCode !== 200) {
+      throw new Error(`Could not complete scheduled profile deletion ${managerProfileId}.`);
+    }
+    const responseText = new TextDecoder().decode(result.Payload ?? new Uint8Array());
+    let outcome: unknown;
+    try {
+      outcome = JSON.parse(responseText) as unknown;
+    } catch {
+      throw new Error(`Profile deletion ${managerProfileId} returned an invalid response.`);
+    }
+    if (outcome === "busy") {
+      throw new Error(`Profile deletion ${managerProfileId} is already being cleaned up.`);
+    }
+    if (outcome !== "completed" && outcome !== "not-due") {
+      throw new Error(`Profile deletion ${managerProfileId} did not confirm completion.`);
+    }
+  }
+}
 
 async function ensureMatch(input: Parameters<typeof client.models.Match.create>[0]): Promise<void> {
   if (!input.id) {
@@ -80,7 +139,8 @@ type RolloverProfileFields =
   | "preferredMatchTimeGmt"
   | "lastMonthlyRolloverMonth"
   | "isSquadInitialized"
-  | "squadState";
+  | "squadState"
+  | "deletionDate";
 type RolloverProfile = Pick<Schema["ManagerProfile"]["type"], RolloverProfileFields> & {
   owner: string | null;
 };
@@ -99,6 +159,7 @@ function projectRolloverProfile(profile: ManagerProfileForRollover): RolloverPro
     lastMonthlyRolloverMonth: profile.lastMonthlyRolloverMonth,
     isSquadInitialized: profile.isSquadInitialized,
     squadState: profile.squadState,
+    deletionDate: profile.deletionDate,
   };
 }
 
@@ -157,6 +218,58 @@ function summarizeHumanBounds(sources: ReadonlyArray<BoundsByPosition>): Array<H
 function monthExpiryEpoch(month: string, monthsAfter = 1): number {
   const [yearText, monthText] = month.split("-");
   return Math.floor(Date.UTC(Number(yearText), Number(monthText) - 1 + monthsAfter, 1) / 1000);
+}
+
+async function ensureArchivedMatchHistory(
+  managerProfileId: string,
+  teamName: string,
+  opponentTeamName: string,
+  isHome: boolean,
+  opponentIsBot: boolean,
+  match: Schema["Match"]["type"],
+): Promise<void> {
+  if (
+    match.status !== "completed" ||
+    typeof match.homeScore !== "number" ||
+    typeof match.awayScore !== "number"
+  ) {
+    return;
+  }
+  const id = `${managerProfileId}::${String(match.id)}`;
+  const existing = await client.models.MatchHistory.get({ id });
+  if (existing.errors?.length) {
+    throw new Error(existing.errors[0]?.message ?? "Could not check archived match history.");
+  }
+  if (existing.data) {
+    return;
+  }
+  const created = await client.models.MatchHistory.create({
+    id,
+    managerProfileId,
+    seasonMonth: String(match.seasonMonth),
+    competitionType: String(match.competitionType),
+    leagueLevel: typeof match.leagueLevel === "number" ? match.leagueLevel : null,
+    cupLevel: typeof match.cupLevel === "number" ? match.cupLevel : null,
+    cupRound: typeof match.cupRound === "number" ? match.cupRound : null,
+    matchDateGmt: String(match.matchDateGmt),
+    matchTimeGmt: String(match.matchTimeGmt ?? "19:00"),
+    teamName,
+    opponentTeamName,
+    isHome,
+    teamScore: isHome ? match.homeScore : match.awayScore,
+    opponentScore: isHome ? match.awayScore : match.homeScore,
+    opponentIsBot,
+  });
+  if (created.errors?.length) {
+    const recovered = await client.models.MatchHistory.get({ id });
+    if (recovered.errors?.length || !recovered.data) {
+      throw new Error(
+        recovered.errors?.[0]?.message ??
+          created.errors[0]?.message ??
+          "Could not archive a completed match result.",
+      );
+    }
+  }
 }
 
 function parsePersistedPlan<T>(value: unknown, schema: z.ZodType<T>): T | null {
@@ -405,15 +518,71 @@ async function deleteMatchesWithSimulations(
   matches: ReadonlyArray<Schema["Match"]["type"]>,
 ): Promise<void> {
   for (const match of matches) {
+    // A match crossing the GMT month boundary owns a live session. It finishes
+    // under the simulator and expires shortly afterwards; rollover must not
+    // delete its checkpoint while the four-minute engine is still running.
+    if (match.status === "live") {
+      continue;
+    }
+    const matchId = String(match.id);
+    const { data: session, errors: sessionErrors } = await client.models.MatchSession.get({
+      id: matchId,
+    });
+    if (sessionErrors?.length) {
+      throw new Error(sessionErrors[0]?.message ?? `Could not read match session ${matchId}.`);
+    }
+    if (session) {
+      const deletedSession = await client.models.MatchSession.delete({ id: matchId });
+      if (deletedSession.errors?.length) {
+        throw new Error(
+          deletedSession.errors[0]?.message ?? `Could not delete match session ${matchId}.`,
+        );
+      }
+    }
+    for (const [label, fetchPage] of [
+      [
+        "live event",
+        (nextToken?: string) =>
+          client.models.MatchLiveEvent.listMatchLiveEventsByMatchAndSequence({
+            matchId,
+            limit: 100,
+            nextToken,
+          }),
+      ],
+      [
+        "command",
+        (nextToken?: string) =>
+          client.models.MatchCommand.listMatchCommandsByMatchAndTime({
+            matchId,
+            limit: 100,
+            nextToken,
+          }),
+      ],
+    ] as const) {
+      let nextToken: string | undefined;
+      do {
+        const page = await fetchPage(nextToken);
+        if (page.errors?.length) {
+          throw new Error(page.errors[0]?.message ?? `Could not list match ${label}s ${matchId}.`);
+        }
+        for (const item of page.data) {
+          const deleted = await (label === "live event"
+            ? client.models.MatchLiveEvent.delete({ id: String(item.id) })
+            : client.models.MatchCommand.delete({ id: String(item.id) }));
+          if (deleted.errors?.length) {
+            throw new Error(deleted.errors[0]?.message ?? `Could not delete match ${label}.`);
+          }
+        }
+        nextToken = page.nextToken ?? undefined;
+      } while (nextToken);
+    }
     // Simulations use the match ID as their primary key, so Get avoids a
     // eventually-consistent GSI read and needs no collection in memory.
     const { data: simulation, errors } = await client.models.MatchSimulation.get({
-      id: String(match.id),
+      id: matchId,
     });
     if (errors?.length) {
-      throw new Error(
-        errors[0]?.message ?? `Could not read simulation for match ${String(match.id)}.`,
-      );
+      throw new Error(errors[0]?.message ?? `Could not read simulation for match ${matchId}.`);
     }
     if (simulation) {
       const deletedSimulation = await client.models.MatchSimulation.delete({
@@ -422,13 +591,13 @@ async function deleteMatchesWithSimulations(
       if (deletedSimulation.errors?.length) {
         throw new Error(
           deletedSimulation.errors[0]?.message ??
-            `Could not delete simulation for match ${String(match.id)}.`,
+            `Could not delete simulation for match ${matchId}.`,
         );
       }
     }
-    const deleted = await client.models.Match.delete({ id: String(match.id) });
+    const deleted = await client.models.Match.delete({ id: matchId });
     if (deleted.errors?.length) {
-      throw new Error(deleted.errors[0]?.message ?? `Could not delete match ${String(match.id)}.`);
+      throw new Error(deleted.errors[0]?.message ?? `Could not delete match ${matchId}.`);
     }
   }
 }
@@ -644,6 +813,9 @@ function buildFinalLeagueStandings(
 }
 export const handler = async (): Promise<void> => {
   const now = new Date();
+  // Remove profiles whose grace period ended before any new-month fixtures,
+  // schedules, or cup draw rows can include their teams.
+  await finishDueProfileDeletions(now.toISOString().slice(0, 10));
   const currentSeasonMonth = now.toISOString().slice(0, 7); // 'YYYY-MM'
   const previousSeasonMonth = getPreviousMonthKey(currentSeasonMonth);
   const [currentRunRead, previousRunRead] = await Promise.all([
@@ -837,7 +1009,7 @@ export const handler = async (): Promise<void> => {
       .map((p) => ({
         id: String(p.id),
         name: String(p.teamName ?? "Club"),
-        isBot: false,
+        isBot: Boolean(p.deletionDate),
       }));
 
     const [bots, rawLeagueMatches, archives] = await Promise.all([
@@ -929,6 +1101,56 @@ export const handler = async (): Promise<void> => {
     }
   }
 
+  // Persist one compact, per-manager result row before previous-season Match
+  // rows are pruned. Deterministic IDs make this safe when rollover retries.
+  const activeManagerIds = new Set(activeProfiles.map((profile) => String(profile.id)));
+  const previousSeasonMatches = (
+    await Promise.all(
+      (["league", "cup", "challenge"] as const).map((competitionType) =>
+        listAllPages(
+          (nextToken) =>
+            client.models.Match.listMatchesBySeasonAndCompetition({
+              seasonMonth: previousSeasonMonth,
+              competitionType,
+              nextToken,
+            }),
+          `Could not load previous-season ${competitionType} matches for history.`,
+        ),
+      ),
+    )
+  ).flat();
+  for (const match of previousSeasonMatches) {
+    if (
+      match.status !== "completed" ||
+      typeof match.homeScore !== "number" ||
+      typeof match.awayScore !== "number"
+    ) {
+      continue;
+    }
+    const homeTeamId = String(match.homeTeamId);
+    const awayTeamId = String(match.awayTeamId);
+    if (activeManagerIds.has(homeTeamId)) {
+      await ensureArchivedMatchHistory(
+        homeTeamId,
+        String(match.homeTeamName),
+        String(match.awayTeamName),
+        true,
+        Boolean(match.awayIsBot),
+        match,
+      );
+    }
+    if (activeManagerIds.has(awayTeamId)) {
+      await ensureArchivedMatchHistory(
+        awayTeamId,
+        String(match.awayTeamName),
+        String(match.homeTeamName),
+        false,
+        Boolean(match.homeIsBot),
+        match,
+      );
+    }
+  }
+
   const archivedCheckpoint = await client.models.MonthlyRolloverRun.update({
     id: currentSeasonMonth,
     phase: "archived",
@@ -959,6 +1181,8 @@ export const handler = async (): Promise<void> => {
     const newLvl = assignedLeagueByTeamId.get(club.teamId) ?? club.previousLeagueLevel;
     const saved = await client.models.ManagerProfile.update({
       id: club.teamId,
+      previousLeagueLevel: club.previousLeagueLevel,
+      previousLeagueLevelSeasonMonth: currentSeasonMonth,
       leagueLevel: newLvl,
     });
     if (saved.errors?.length) {
@@ -1234,7 +1458,11 @@ export const handler = async (): Promise<void> => {
   );
 
   const preferredTimeByProfileId = new Map<string, string>();
+  const deletionScheduledByProfileId = new Set<string>();
   for (const profile of activeProfiles) {
+    if (profile.deletionDate) {
+      deletionScheduledByProfileId.add(String(profile.id));
+    }
     preferredTimeByProfileId.set(
       String(profile.id),
       String(profile.preferredMatchTimeGmt ?? DEFAULT_MATCH_TIME_GMT),
@@ -1249,7 +1477,7 @@ export const handler = async (): Promise<void> => {
       .map((c) => ({
         id: c.teamId,
         name: c.teamName,
-        isBot: false,
+        isBot: deletionScheduledByProfileId.has(c.teamId),
         preferredTimeGmt: preferredTimeByProfileId.get(c.teamId) ?? DEFAULT_MATCH_TIME_GMT,
       }));
 
@@ -1329,7 +1557,7 @@ export const handler = async (): Promise<void> => {
     const cupEntries = orderedHumanClubs.map((c) => ({
       id: c.teamId,
       name: c.teamName,
-      isBot: false,
+      isBot: deletionScheduledByProfileId.has(c.teamId),
       preferredTimeGmt: preferredTimeByProfileId.get(c.teamId) ?? DEFAULT_MATCH_TIME_GMT,
     }));
 

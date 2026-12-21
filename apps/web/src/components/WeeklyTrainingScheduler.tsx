@@ -162,7 +162,7 @@ export function WeeklyTrainingScheduler({
     setErrorMsg(null);
     try {
       const client = await loadAmplifyDataClient();
-      const { errors } = await client.models.TrainingSchedule.create({
+      const { errors, data } = await client.mutations.createTrainingScheduleForManager({
         managerProfileId,
         trainingOptionId: option.id,
         exerciseName: option.name,
@@ -172,13 +172,10 @@ export function WeeklyTrainingScheduler({
         durationDays: option.durationDays,
         trainingLanes: option.trainingLanes,
         participantIds: JSON.stringify([]),
-        daysCompleted: 0,
-        status: "scheduled",
-        expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
       });
 
-      if (errors?.length) {
-        throw new Error(errors[0]?.message ?? "Could not place drill.");
+      if (errors?.length || data !== true) {
+        throw new Error(errors?.[0]?.message ?? "Could not place drill.");
       }
 
       setSelectedCell(null);
@@ -199,11 +196,12 @@ export function WeeklyTrainingScheduler({
     setErrorMsg(null);
     try {
       const client = await loadAmplifyDataClient();
-      const { errors } = await client.models.TrainingSchedule.delete({
-        id: entry.id,
+      const { data, errors } = await client.mutations.removeOwnedTrainingSchedule({
+        managerProfileId,
+        trainingScheduleId: entry.id,
       });
-      if (errors?.length) {
-        throw new Error(errors[0]?.message ?? "Could not delete drill.");
+      if (errors?.length || data !== true) {
+        throw new Error(errors?.[0]?.message ?? "Could not delete drill.");
       }
 
       setSelectedCell({ day: entry.startDay, lane: entry.laneIndex });
@@ -229,13 +227,13 @@ export function WeeklyTrainingScheduler({
     try {
       const client = await loadAmplifyDataClient();
       const nextIds = [...entry.participantIds, playerId];
-      const { errors } = await client.models.TrainingSchedule.update({
-        id: entry.id,
+      const { errors, data } = await client.mutations.updateTrainingParticipants({
+        managerProfileId,
+        trainingScheduleId: entry.id,
         participantIds: JSON.stringify(nextIds),
-        expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
       });
-      if (errors?.length) {
-        throw new Error(errors[0]?.message ?? "Could not add player.");
+      if (errors?.length || data !== true) {
+        throw new Error(errors?.[0]?.message ?? "Could not add player.");
       }
       onRefresh();
     } catch (error) {
@@ -255,13 +253,13 @@ export function WeeklyTrainingScheduler({
     try {
       const client = await loadAmplifyDataClient();
       const nextIds = entry.participantIds.filter((id) => id !== playerId);
-      const { errors } = await client.models.TrainingSchedule.update({
-        id: entry.id,
+      const { errors, data } = await client.mutations.updateTrainingParticipants({
+        managerProfileId,
+        trainingScheduleId: entry.id,
         participantIds: JSON.stringify(nextIds),
-        expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
       });
-      if (errors?.length) {
-        throw new Error(errors[0]?.message ?? "Could not remove player.");
+      if (errors?.length || data !== true) {
+        throw new Error(errors?.[0]?.message ?? "Could not remove player.");
       }
       onRefresh();
     } catch (error) {

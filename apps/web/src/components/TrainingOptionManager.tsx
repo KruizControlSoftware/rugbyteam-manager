@@ -140,7 +140,7 @@ export function TrainingOptionManager({
 
       const created = await Promise.all(
         missing.map((drill) =>
-          client.models.TrainingOption.create({
+          client.mutations.createTrainingOptionForManager({
             managerProfileId,
             name: drill.name,
             description: drill.description,
@@ -151,13 +151,15 @@ export function TrainingOptionManager({
             trainingLanes: drill.trainingLanes,
             teamBenefit: JSON.stringify(drill.teamBenefit),
             playerBenefit: JSON.stringify(drill.playerBenefit),
-            isActive: true,
           }),
         ),
       );
-      const failed = created.find((result) => result.errors?.length);
+      const failed = created.find((result) => result.errors?.length || result.data !== true);
       if (failed?.errors?.length) {
         throw new Error(failed.errors[0]?.message ?? "Failed to create every default drill.");
+      }
+      if (failed) {
+        throw new Error("Failed to create every default drill.");
       }
 
       setFeedback(`Seeded ${missing.length} default training drills to DynamoDB.`);
@@ -204,21 +206,21 @@ export function TrainingOptionManager({
         trainingLanes: parsed.data.trainingLanes,
         teamBenefit: JSON.stringify(parsed.data.teamBenefit),
         playerBenefit: JSON.stringify(parsed.data.playerBenefit),
-        isActive: true,
       };
 
       if (editingId) {
         const { errors } = await client.models.TrainingOption.update({
           id: editingId,
           ...payload,
+          isActive: true,
         });
         if (errors?.length) {
           throw new Error(errors[0]?.message ?? "Failed to update drill.");
         }
       } else {
-        const { errors } = await client.models.TrainingOption.create(payload);
-        if (errors?.length) {
-          throw new Error(errors[0]?.message ?? "Failed to create drill.");
+        const { errors, data } = await client.mutations.createTrainingOptionForManager(payload);
+        if (errors?.length || data !== true) {
+          throw new Error(errors?.[0]?.message ?? "Failed to create drill.");
         }
       }
 
@@ -575,7 +577,7 @@ export function TrainingOptionManager({
                 </div>
               </div>
 
-              <div className="grid gap-3 sm:grid-cols-3 md:grid-cols-5">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {NUMERIC_PLAYER_BENEFIT_KEYS.map(({ key, label, max }) => (
                   <div key={key} className="space-y-1">
                     <Label className="text-[11px] text-slate-300">{label}</Label>

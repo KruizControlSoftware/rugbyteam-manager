@@ -15,6 +15,22 @@ import { saveManagerLineup } from "../functions/save-manager-lineup/resource";
 import { getManagerSeasonView } from "../functions/get-manager-season-view/resource";
 import { getTodayMatchState } from "../functions/get-today-match-state/resource";
 import { weeklyTrainingCycle } from "../functions/weekly-training-cycle/resource";
+import { deleteManagerProfile } from "../functions/delete-manager-profile/resource";
+import { scheduleProfileDeletion } from "../functions/schedule-profile-deletion/resource";
+import { cancelProfileDeletion } from "../functions/cancel-profile-deletion/resource";
+import { updateUserProfile } from "../functions/update-user-profile/resource";
+import { deleteTrainingSchedule } from "../functions/delete-training-schedule/resource";
+import { createTrainingOption } from "../functions/create-training-option/resource";
+import { createTrainingSchedule } from "../functions/create-training-schedule/resource";
+import { updateTrainingParticipants } from "../functions/update-training-participants/resource";
+import { getMatchMenuAvailability } from "../functions/get-match-menu-availability/resource";
+import { getOrderedGlobalRanking } from "../functions/get-ordered-global-ranking/resource";
+import { getManagerMatchHistory } from "../functions/get-manager-match-history/resource";
+import { getFriendlyMatchOptions } from "../functions/get-friendly-match-options/resource";
+import { claimDailyChallenge } from "../functions/claim-daily-challenge/resource";
+import { claimFriendlyMatch } from "../functions/claim-friendly-match/resource";
+import { submitMatchCommand } from "../functions/submit-match-command/resource";
+import { getMatchSession } from "../functions/get-match-session/resource";
 
 // ToDo
 // I tested a minimal `.secondaryIndexes((index) => [index("managerProfileId")])` declaration
@@ -35,13 +51,22 @@ const schema = a
   .schema({
     ManagerProfile: a
       .model({
+        managerProfilePartition: a
+          .string()
+          .default("GLOBAL")
+          .authorization((allow) => [allow.owner().to(["read"])]),
         owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
         alias: a.string().required(),
         teamName: a.string().required(),
         nationality: a.string().required(),
         preferredLanguage: a.string().required(),
+        // Chosen once during onboarding so future invitations never interrupt kickoff.
         squadState: a.string().default("inactive"),
-        avatarKey: a.string(),
+        previousLeagueLevel: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
+        previousLeagueLevelSeasonMonth: a
+          .string()
+          .authorization((allow) => [allow.owner().to(["read"])]),
+        avatarKey: a.string().authorization((allow) => [allow.owner().to(["read", "create"])]),
         budget: a.integer().default(500_000),
         isPlayersLocked: a.boolean().default(false),
         isSquadInitialized: a.boolean().default(false),
@@ -61,16 +86,91 @@ const schema = a
         lastMonthlyRolloverMonth: a.string(), // e.g. '2026-12'
         preferredMatchTimeGmt: a.string().default("19:00"), // 'HH:mm' in 24h GMT
         lastActiveAtIso: a.string(), // ISO timestamp updated by dashboard heartbeat
+        avatarCleanupKey: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        avatarUpdateLeaseToken: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        avatarUpdateLeaseUntilEpochSeconds: a
+          .integer()
+          .authorization((allow) => [allow.owner().to(["read"])]),
+        deletionDate: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        deletionStartedAt: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        // This is a daily idempotency claim only. The fake match score and event log
+        // remain client-only until the real match engine owns match creation/results.
+        // Game-engine migration: move the unique profile/date key to the persisted Match
+        // record, keep its conditional create/retry contract, then remove these claim fields.
+        dailyChallengeGmtDate: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        dailyChallengeOpponentTeamId: a.id().authorization((allow) => [allow.owner().to(["read"])]),
+        dailyChallengeOpponentName: a
+          .string()
+          .authorization((allow) => [allow.owner().to(["read"])]),
+        dailyChallengeOpponentDivision: a
+          .integer()
+          .authorization((allow) => [allow.owner().to(["read"])]),
+        dailyChallengeOpponentBotControlled: a
+          .boolean()
+          .authorization((allow) => [allow.owner().to(["read"])]),
+        dailyChallengeOpponentRanking: a
+          .integer()
+          .authorization((allow) => [allow.owner().to(["read"])]),
+        dailyChallengeSeed: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
+        dailyChallengeStatus: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        // Server-owned weekly friendly-match slots; retain at most five opponent/seed
+        // snapshots and status values, never a fake score or simulation event log.
+        // Game-engine migration: key persisted Match records by profile + GMT week +
+        // slot, keep the same atomic claim/retry contract, and remove these profile fields.
+        friendlyMatchGmtWeek: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        friendlyMatchClaimsJson: a.string().authorization((allow) => [allow.owner().to(["read"])]),
       })
       .secondaryIndexes((index) => [
         index(amplifyIndexField("squadState")).queryField("listManagersBySquadState"),
+        index(amplifyIndexField("managerProfilePartition"))
+          .sortKeys([amplifyIndexField("deletionDate")])
+          .queryField("listManagersByPartitionAndDeletionDate"),
       ])
-      .authorization((allow) => [allow.ownerDefinedIn("owner")]),
+      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read", "update"])]),
+
+    GlobalRanking: a
+      .model({
+        teamId: a.id().required(),
+        ranking: a.integer().required(),
+        delta: a.integer().default(0),
+        globalRankingPartition: a.string().default("GLOBAL"),
+      })
+      .secondaryIndexes((index) => [
+        index(amplifyIndexField("globalRankingPartition"))
+          .sortKeys([amplifyIndexField("ranking")])
+          .queryField("listGlobalRankingsByGlobalRankingPartition"),
+      ])
+      .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
+
+    ProfileDeletionRun: a
+      .model({
+        profileDeletionRunPartition: a.string().default("GLOBAL"),
+        owner: a.string().required(),
+        ownerSub: a.string().required(),
+        managerProfileId: a.id().required(),
+        avatarKey: a.string(),
+        avatarCleanupKey: a.string(),
+        status: a.string().required(),
+        deletionDate: a.string(),
+        cleanupLeaseToken: a.string(),
+        cleanupLeaseUntilEpochSeconds: a.integer(),
+      })
+      .secondaryIndexes((index) => [
+        index(amplifyIndexField("ownerSub")).queryField("listProfileDeletionRunsByOwnerSub"),
+      ])
+      .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
 
     Player: a
       .model({
+        playerPartition: a
+          .string()
+          .default("GLOBAL")
+          .authorization((allow) => [allow.owner().to(["read"])]),
         owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
-        managerProfileId: a.id().required(),
+        managerProfileId: a
+          .id()
+          .required()
+          .authorization((allow) => [allow.owner().to(["read", "create"])]),
         managerProfile: a.belongsTo("ManagerProfile", "managerProfileId"),
         name: a.string().required(),
         status: a.string().required(),
@@ -106,7 +206,7 @@ const schema = a
       .secondaryIndexes((index) => [
         index(amplifyIndexField("managerProfileId")).queryField("listPlayersByManagerProfileId"),
       ])
-      .authorization((allow) => [allow.ownerDefinedIn("owner")]),
+      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read", "update"])]),
 
     registerTeam: a
       .mutation()
@@ -115,9 +215,10 @@ const schema = a
         teamName: a.string().required(),
         nationality: a.string().required(),
         preferredLanguage: a.string().required(),
+        preferredMatchTimeGmt: a.string().required(),
         avatarKey: a.string(),
       })
-      .returns(a.ref("ManagerProfile"))
+      .returns(a.boolean())
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(createInitialSquad)),
 
@@ -160,8 +261,15 @@ const schema = a
 
     TrainingOption: a
       .model({
+        trainingOptionPartition: a
+          .string()
+          .default("GLOBAL")
+          .authorization((allow) => [allow.owner().to(["read"])]),
         owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
-        managerProfileId: a.id().required(),
+        managerProfileId: a
+          .id()
+          .required()
+          .authorization((allow) => [allow.owner().to(["read", "create"])]),
         name: a.string().required(),
         description: a.string().required(),
         level: a.string().required(), // 'Team' | 'Group' | 'Individual'
@@ -178,13 +286,23 @@ const schema = a
           "listTrainingOptionsByManagerProfileId",
         ),
       ])
-      .authorization((allow) => [allow.ownerDefinedIn("owner")]),
+      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read", "update"])]),
 
     TrainingSchedule: a
       .model({
+        trainingSchedulePartition: a
+          .string()
+          .default("GLOBAL")
+          .authorization((allow) => [allow.owner().to(["read"])]),
         owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
-        managerProfileId: a.id().required(),
-        trainingOptionId: a.id().required(),
+        managerProfileId: a
+          .id()
+          .required()
+          .authorization((allow) => [allow.owner().to(["read", "create"])]),
+        trainingOptionId: a
+          .id()
+          .required()
+          .authorization((allow) => [allow.owner().to(["read", "create"])]),
         exerciseName: a.string().required(),
         weekNumber: a.integer().required(),
         startDay: a.integer().required(), // 1..7
@@ -201,12 +319,19 @@ const schema = a
           .sortKeys([amplifyIndexField("weekNumber")])
           .queryField("listTrainingSchedulesByManagerAndWeek"),
       ])
-      .authorization((allow) => [allow.ownerDefinedIn("owner")]),
+      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read"])]),
 
     DailySettlement: a
       .model({
+        dailySettlementPartition: a
+          .string()
+          .default("GLOBAL")
+          .authorization((allow) => [allow.owner().to(["read"])]),
         owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
-        managerProfileId: a.id().required(),
+        managerProfileId: a
+          .id()
+          .required()
+          .authorization((allow) => [allow.owner().to(["read", "create"])]),
         gmtDate: a.string().required(),
         status: a.string().required(),
         plan: a.json().required(),
@@ -220,12 +345,19 @@ const schema = a
           .sortKeys([amplifyIndexField("status")])
           .queryField("listDailySettlementsByManagerAndStatus"),
       ])
-      .authorization((allow) => [allow.ownerDefinedIn("owner")]),
+      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read"])]),
 
     WeeklyCycleRun: a
       .model({
+        weeklyCycleRunPartition: a
+          .string()
+          .default("GLOBAL")
+          .authorization((allow) => [allow.owner().to(["read"])]),
         owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
-        managerProfileId: a.id().required(),
+        managerProfileId: a
+          .id()
+          .required()
+          .authorization((allow) => [allow.owner().to(["read", "create"])]),
         weekStartGmt: a.string().required(),
         status: a.string().required(),
         plan: a.json().required(),
@@ -239,10 +371,14 @@ const schema = a
           .sortKeys([amplifyIndexField("status")])
           .queryField("listWeeklyCycleRunsByManagerAndStatus"),
       ])
-      .authorization((allow) => [allow.ownerDefinedIn("owner")]),
+      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read"])]),
 
     MonthlyRolloverRun: a
       .model({
+        monthlyRolloverRunPartition: a
+          .string()
+          .default("GLOBAL")
+          .authorization((allow) => [allow.owner().to(["read"])]),
         owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
         month: a.string().required(),
         phase: a.string().required(),
@@ -253,6 +389,7 @@ const schema = a
 
     LeagueStanding: a
       .model({
+        leagueStandingPartition: a.string().default("GLOBAL"),
         seasonMonth: a.string().required(),
         leagueLevel: a.integer().required(),
         teamId: a.string().required(),
@@ -273,11 +410,13 @@ const schema = a
         index(amplifyIndexField("seasonMonth"))
           .sortKeys([amplifyIndexField("leagueLevel")])
           .queryField("listStandingsBySeasonAndLeague"),
+        index(amplifyIndexField("teamId")).queryField("listStandingsByTeamId"),
       ])
       .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
 
     BotTeam: a
       .model({
+        botTeamPartition: a.string().default("GLOBAL"),
         seasonMonth: a.string().required(), // e.g. '2026-12'
         leagueLevel: a.integer().required(),
         name: a.string().required(),
@@ -293,16 +432,83 @@ const schema = a
 
     MatchSimulation: a
       .model({
+        matchSimulationPartition: a.string().default("GLOBAL"),
         matchId: a.id().required(),
         result: a.json().required(),
         expiresAt: a.integer(),
       })
       .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
 
+    // Server-owned durable state lets a retried worker resume the same match.
+    MatchSession: a
+      .model({
+        matchSessionPartition: a.string().default("GLOBAL"),
+        matchId: a.id().required(),
+        status: a.enum(["starting", "live", "completed", "failed"]),
+        startedAtIso: a.string().required(),
+        completedAtIso: a.string(),
+        seed: a.integer().required(),
+        initialStateJson: a.json().required(),
+        currentStateJson: a.json(),
+        homeTries: a.integer().default(0),
+        awayTries: a.integer().default(0),
+        eventSequence: a.integer().default(0),
+        tryWinnersJson: a.string().default("[]"),
+        engineLeaseToken: a.string(),
+        engineLeaseUntilEpochSeconds: a.integer(),
+        challengeRankingSettledAtIso: a.string(),
+        expiresAt: a.integer(),
+      })
+      .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
+
+    // Amplify Data delivers these owner-scoped creates over its managed WebSocket.
+    // A row is copied once per participant and visible only to those two accounts.
+    MatchLiveEvent: a
+      .model({
+        matchLiveEventPartition: a.string().default("GLOBAL"),
+        matchId: a.id().required(),
+        sequence: a.integer().required(),
+        eventType: a.string().required(),
+        payload: a.json().required(),
+        owners: a.string().array().required(),
+        expiresAt: a.integer(),
+      })
+      .secondaryIndexes((index) => [
+        index(amplifyIndexField("matchId"))
+          .sortKeys([amplifyIndexField("sequence")])
+          .queryField("listMatchLiveEventsByMatchAndSequence"),
+      ])
+      .authorization((allow) => [
+        allow.ownersDefinedIn("owners").to(["read"]),
+        allow.groups([BACKEND_ONLY_AUTH_GROUP]),
+      ]),
+
+    // Client commands are accepted only through submitMatchCommand. The worker
+    // consumes them at the next engine cycle; trigger evaluation is a no-op hook
+    // until the full simulation engine is implemented.
+    MatchCommand: a
+      .model({
+        matchCommandPartition: a.string().default("GLOBAL"),
+        matchId: a.id().required(),
+        managerProfileId: a.id().required(),
+        commandId: a.string().required(),
+        commandType: a.enum(["strategy", "replacement", "trigger"]),
+        payload: a.json().required(),
+        submittedAtIso: a.string().required(),
+        expiresAt: a.integer(),
+      })
+      .secondaryIndexes((index) => [
+        index(amplifyIndexField("matchId"))
+          .sortKeys([amplifyIndexField("submittedAtIso")])
+          .queryField("listMatchCommandsByMatchAndTime"),
+      ])
+      .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
+
     Match: a
       .model({
+        matchPartition: a.string().default("GLOBAL"),
         seasonMonth: a.string().required(),
-        competitionType: a.string().required(), // 'league' | 'cup' | 'challenge'
+        competitionType: a.string().required(), // 'league' | 'cup' | 'challenge' 'friendly'
         leagueLevel: a.integer(), // for league matches
         cupLevel: a.integer(), // 1 = Top 16 cup, 2 = Next 16, etc.
         cupRound: a.integer(), // 1 = R16 (Sat 1), 2 = QF (Sat 2), 3 = SF (Sat 3), 4 = Final (Sat 4)
@@ -314,6 +520,12 @@ const schema = a
         awayTeamId: a.string().required(),
         awayTeamName: a.string().required(),
         awayIsBot: a.boolean().default(false),
+        initiatorTeamId: a.id(),
+        initiatorFriendlySlot: a.integer(),
+        initiatorFriendlyWeek: a.string(),
+        // Set by the server for friendly/challenge matches to preserve incoming vs
+        // outgoing notification semantics; null for scheduled competitions.
+        initiatedByHomeTeam: a.boolean(),
         homeScore: a.integer(),
         awayScore: a.integer(),
         status: a.enum(["scheduled", "live", "completed"]),
@@ -341,6 +553,7 @@ const schema = a
 
     SeasonArchive: a
       .model({
+        seasonArchivePartition: a.string().default("GLOBAL"),
         seasonMonth: a.string().required(), // e.g. '2026-11'
         leagueLevel: a.integer().required(),
         standings: a.json().required(), // Compact sorted array of final league table rows
@@ -349,6 +562,32 @@ const schema = a
         index(amplifyIndexField("leagueLevel"))
           .sortKeys([amplifyIndexField("seasonMonth")])
           .queryField("listArchivesByLeagueAndSeason"),
+      ])
+      .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
+
+    MatchHistory: a
+      .model({
+        matchHistoryPartition: a.string().default("GLOBAL"),
+        managerProfileId: a.id().required(),
+        seasonMonth: a.string().required(),
+        competitionType: a.string().required(),
+        leagueLevel: a.integer(),
+        cupLevel: a.integer(),
+        cupRound: a.integer(),
+        matchDateGmt: a.string().required(),
+        matchTimeGmt: a.string().required(),
+        teamName: a.string().required(),
+        opponentTeamName: a.string().required(),
+        isHome: a.boolean().required(),
+        teamScore: a.integer().required(),
+        opponentScore: a.integer().required(),
+        opponentIsBot: a.boolean().required(),
+        expiresAt: a.integer(),
+      })
+      .secondaryIndexes((index) => [
+        index(amplifyIndexField("managerProfileId"))
+          .sortKeys([amplifyIndexField("matchDateGmt")])
+          .queryField("listMatchHistoryByManagerAndDate"),
       ])
       .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
 
@@ -380,21 +619,13 @@ const schema = a
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(recordManagerHeartbeat)),
 
-    completeFakeMatch: a
-      .mutation()
-      .arguments({
-        matchId: a.id().required(),
-      })
-      .returns(a.json())
-      .authorization((allow) => [allow.authenticated()])
-      .handler(a.handler.function(simulateSingleMatch)),
-
     getManagerSeasonView: a
       .query()
       .arguments({
         managerProfileId: a.id().required(),
         seasonMonth: a.string().required(),
         leagueLevel: a.integer().required(),
+        archiveSeasonMonth: a.string(),
       })
       .returns(a.json())
       .authorization((allow) => [allow.authenticated()])
@@ -406,6 +637,165 @@ const schema = a
       .returns(a.json())
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(getTodayMatchState)),
+
+    getMatchMenuAvailability: a
+      .query()
+      .arguments({ managerProfileId: a.id().required() })
+      .returns(a.json())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(getMatchMenuAvailability)),
+
+    getOrderedGlobalRanking: a
+      .query()
+      .returns(a.json())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(getOrderedGlobalRanking)),
+
+    getManagerMatchHistory: a
+      .query()
+      .arguments({ managerProfileId: a.id().required() })
+      .returns(a.json())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(getManagerMatchHistory)),
+
+    getFriendlyMatchOptions: a
+      .query()
+      .arguments({
+        managerProfileId: a.id().required(),
+        mode: a.string().required(),
+        ranking: a.integer(),
+        expectedTeamName: a.string(),
+      })
+      .returns(a.json())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(getFriendlyMatchOptions)),
+
+    claimDailyChallenge: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+        action: a.string().required(),
+        challengeDateGmt: a.string(),
+        ranking: a.integer(),
+        expectedTeamName: a.string(),
+      })
+      .returns(a.json())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(claimDailyChallenge)),
+
+    claimFriendlyMatch: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+        action: a.string().required(),
+        slot: a.integer().required(),
+        ranking: a.integer(),
+        expectedTeamName: a.string(),
+      })
+      .returns(a.json())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(claimFriendlyMatch)),
+
+    submitMatchCommand: a
+      .mutation()
+      .arguments({
+        matchId: a.id().required(),
+        managerProfileId: a.id().required(),
+        commandId: a.string().required(),
+        commandType: a.string().required(),
+        payload: a.json().required(),
+      })
+      .returns(a.json())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(submitMatchCommand)),
+
+    getActiveMatchSession: a
+      .query()
+      .arguments({ matchId: a.id().required(), managerProfileId: a.id().required() })
+      .returns(a.json())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(getMatchSession)),
+
+    scheduleProfileDeletion: a
+      .mutation()
+      .arguments({ managerProfileId: a.id().required(), confirmationAlias: a.string().required() })
+      .returns(a.string())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(scheduleProfileDeletion)),
+
+    cancelProfileDeletion: a
+      .mutation()
+      .arguments({ managerProfileId: a.id().required() })
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(cancelProfileDeletion)),
+
+    updateUserProfile: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+        alias: a.string(),
+        teamName: a.string(),
+        nationality: a.string(),
+        preferredLanguage: a.string(),
+        avatarKey: a.string(),
+      })
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(updateUserProfile)),
+
+    removeOwnedTrainingSchedule: a
+      .mutation()
+      .arguments({ managerProfileId: a.id().required(), trainingScheduleId: a.id().required() })
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(deleteTrainingSchedule)),
+
+    createTrainingOptionForManager: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+        name: a.string().required(),
+        description: a.string().required(),
+        level: a.string().required(),
+        eligible: a.string().required(),
+        maxParticipants: a.integer().required(),
+        durationDays: a.integer().required(),
+        trainingLanes: a.integer().required(),
+        teamBenefit: a.json().required(),
+        playerBenefit: a.json().required(),
+      })
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(createTrainingOption)),
+
+    createTrainingScheduleForManager: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+        trainingOptionId: a.id().required(),
+        exerciseName: a.string().required(),
+        weekNumber: a.integer().required(),
+        startDay: a.integer().required(),
+        laneIndex: a.integer().required(),
+        durationDays: a.integer().required(),
+        trainingLanes: a.integer().required(),
+        participantIds: a.json().required(),
+      })
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(createTrainingSchedule)),
+
+    updateTrainingParticipants: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+        trainingScheduleId: a.id().required(),
+        participantIds: a.json().required(),
+      })
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(updateTrainingParticipants)),
   })
   .authorization((allow) => [
     allow.resource(createPlayer),
@@ -413,6 +803,14 @@ const schema = a
     allow.resource(saveManagerLineup),
     allow.resource(getManagerSeasonView),
     allow.resource(getTodayMatchState),
+    allow.resource(getMatchMenuAvailability),
+    allow.resource(getOrderedGlobalRanking),
+    allow.resource(getManagerMatchHistory),
+    allow.resource(getFriendlyMatchOptions),
+    allow.resource(claimDailyChallenge),
+    allow.resource(claimFriendlyMatch),
+    allow.resource(submitMatchCommand),
+    allow.resource(getMatchSession),
     allow.resource(dailyNeglectDecay),
     allow.resource(weeklyTrainingCycle),
     allow.resource(monthlySeasonRollover),
@@ -423,6 +821,14 @@ const schema = a
     allow.resource(dailyMatchDispatcher),
     allow.resource(recomputeLeagueStandings),
     allow.resource(weeklyCupDraw),
+    allow.resource(deleteManagerProfile),
+    allow.resource(scheduleProfileDeletion),
+    allow.resource(cancelProfileDeletion),
+    allow.resource(updateUserProfile),
+    allow.resource(deleteTrainingSchedule),
+    allow.resource(createTrainingOption),
+    allow.resource(createTrainingSchedule),
+    allow.resource(updateTrainingParticipants),
   ]);
 
 export type Schema = ClientSchema<typeof schema>;

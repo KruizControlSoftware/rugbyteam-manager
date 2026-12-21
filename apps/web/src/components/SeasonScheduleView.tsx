@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import {
@@ -27,6 +27,11 @@ const seasonViewCacheSchema = z.object({
       awayTeamId: z.unknown(),
       awayTeamName: z.unknown(),
       awayIsBot: z.unknown(),
+      initiatedByHomeTeam: z.unknown().optional(),
+      initiatorTeamId: z.unknown().optional(),
+      initiatorFriendlySlot: z.unknown().optional(),
+      initiatorFriendlyWeek: z.unknown().optional(),
+      liveStartedAtIso: z.unknown().optional(),
       homeScore: z.unknown(),
       awayScore: z.unknown(),
       status: z.unknown(),
@@ -71,6 +76,10 @@ const KICKOFF_TIME_OPTIONS_GMT: ReadonlyArray<string> = [
 
 export interface SeasonMatchItem extends ScheduledMatchFixture {
   id: string;
+  initiatedByHomeTeam?: boolean;
+  initiatorTeamId?: string;
+  initiatorFriendlySlot?: number;
+  initiatorFriendlyWeek?: string;
 }
 
 export interface ArchivedSeasonItem {
@@ -81,6 +90,7 @@ export interface ArchivedSeasonItem {
 }
 
 export interface SeasonScheduleViewProps {
+  displayMode: "schedule" | "leaderboard";
   myTeamId: string;
   currentLeagueLevel: number;
   seasonMonth: string;
@@ -114,10 +124,14 @@ function getCompetitionLabel(match: SeasonMatchItem): string {
     const roundLabel = getCupRoundLabel(match.cupRound);
     return `Cup #${match.cupLevel ?? 1} · ${roundLabel}`;
   }
+  if (match.competitionType === "friendly") {
+    return "Friendly Match";
+  }
   return "Challenge";
 }
 
 export function SeasonScheduleView({
+  displayMode,
   myTeamId,
   currentLeagueLevel,
   seasonMonth,
@@ -140,6 +154,12 @@ export function SeasonScheduleView({
   const [viewLoading, setViewLoading] = useState(false);
   const [viewError, setViewError] = useState<string | null>(null);
   const [viewLoaded, setViewLoaded] = useState(false);
+
+  useEffect(() => {
+    void loadSeasonView();
+    // The full-size view loads its current-month data when opened.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [displayMode]);
 
   async function loadSeasonView() {
     if (viewLoaded || viewLoading) {
@@ -200,6 +220,16 @@ export function SeasonScheduleView({
           awayTeamId: item.awayTeamId,
           awayTeamName: item.awayTeamName,
           awayIsBot: item.awayIsBot,
+          initiatedByHomeTeam:
+            typeof item.initiatedByHomeTeam === "boolean" ? item.initiatedByHomeTeam : undefined,
+          initiatorTeamId:
+            typeof item.initiatorTeamId === "string" ? item.initiatorTeamId : undefined,
+          initiatorFriendlySlot:
+            typeof item.initiatorFriendlySlot === "number" ? item.initiatorFriendlySlot : undefined,
+          initiatorFriendlyWeek:
+            typeof item.initiatorFriendlyWeek === "string" ? item.initiatorFriendlyWeek : undefined,
+          liveStartedAtIso:
+            typeof item.liveStartedAtIso === "string" ? item.liveStartedAtIso : undefined,
           homeScore: item.homeScore ?? null,
           awayScore: item.awayScore ?? null,
           status: item.status,
@@ -408,77 +438,83 @@ export function SeasonScheduleView({
     <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-6">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-white">League &amp; Cup Schedule</h2>
+          <h2 className="text-lg font-semibold text-white">
+            {displayMode === "schedule" ? "Monthly Schedule" : "Leaderboard"}
+          </h2>
           <p className="text-xs text-slate-400">
             Division {currentLeagueLevel} · Season {seasonMonth}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-4">
-          <div className="flex flex-col items-end">
-            <div className="flex items-center gap-2">
-              <label
-                htmlFor="dashboardKickoffTimeGmt"
-                className="text-xs font-medium text-slate-300"
+          {displayMode === "schedule" && (
+            <div className="flex flex-col items-end">
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="dashboardKickoffTimeGmt"
+                  className="text-xs font-medium text-slate-300"
+                >
+                  Home Kick-Off (GMT):
+                </label>
+                <select
+                  id="dashboardKickoffTimeGmt"
+                  value={selectedTimeGmt}
+                  disabled={isSavingTime}
+                  onChange={(e) => {
+                    void handleKickoffTimeChange(e.target.value);
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none disabled:opacity-50"
+                >
+                  {KICKOFF_TIME_OPTIONS_GMT.map((slot) => (
+                    <option key={slot} value={slot}>
+                      {slot} GMT
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <span
+                className={`mt-0.5 text-[11px] ${kickoffError ? "text-rose-300" : "text-slate-400"}`}
               >
-                Home Kick-Off (GMT):
-              </label>
-              <select
-                id="dashboardKickoffTimeGmt"
-                value={selectedTimeGmt}
-                disabled={isSavingTime}
-                onChange={(e) => {
-                  void handleKickoffTimeChange(e.target.value);
-                }}
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none disabled:opacity-50"
-              >
-                {KICKOFF_TIME_OPTIONS_GMT.map((slot) => (
-                  <option key={slot} value={slot}>
-                    {slot} GMT
-                  </option>
-                ))}
-              </select>
+                {kickoffError ??
+                  (isSavingTime
+                    ? "Saving kick-off preference..."
+                    : "Changes apply starting tomorrow at 0:00 GMT")}
+              </span>
             </div>
-            <span
-              className={`mt-0.5 text-[11px] ${kickoffError ? "text-rose-300" : "text-slate-400"}`}
-            >
-              {kickoffError ??
-                (isSavingTime
-                  ? "Saving kick-off preference..."
-                  : "Changes apply starting tomorrow at 0:00 GMT")}
-            </span>
-          </div>
+          )}
 
-          <div className="flex gap-1.5 rounded-lg border border-slate-800 bg-slate-950 p-1">
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab("current");
-                void loadSeasonView();
-              }}
-              className={`rounded-md px-3 py-1 text-xs font-medium transition ${
-                activeTab === "current"
-                  ? "bg-emerald-500 text-slate-950"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              Current Season
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab("archives");
-                void loadSeasonView();
-              }}
-              className={`rounded-md px-3 py-1 text-xs font-medium transition ${
-                activeTab === "archives"
-                  ? "bg-emerald-500 text-slate-950"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              Past Seasons ({viewArchives.length})
-            </button>
-          </div>
+          {displayMode === "leaderboard" && (
+            <div className="flex gap-1.5 rounded-lg border border-slate-800 bg-slate-950 p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("current");
+                  void loadSeasonView();
+                }}
+                className={`rounded-md px-3 py-1 text-xs font-medium transition ${
+                  activeTab === "current"
+                    ? "bg-emerald-500 text-slate-950"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Current Season
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("archives");
+                  void loadSeasonView();
+                }}
+                className={`rounded-md px-3 py-1 text-xs font-medium transition ${
+                  activeTab === "archives"
+                    ? "bg-emerald-500 text-slate-950"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Past Seasons ({viewArchives.length})
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -491,228 +527,232 @@ export function SeasonScheduleView({
         <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">
           {viewLoading
             ? "Loading your fixtures and division results…"
-            : "Open Current Season or Past Seasons to load this data. It will be cached for today."}
+            : "Loading current month results…"}
         </p>
       ) : activeTab === "current" ? (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-          <div>
-            <h3 className="mb-2 text-sm font-semibold text-slate-200">
-              Club Fixtures ({myFixtures.length})
-            </h3>
-            {myFixtures.length === 0 ? (
-              <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">
-                No competitive matches remaining this month. You can play friendly matches until the
-                next season starts on the 1st of the month.
-              </p>
-            ) : (
-              <>
-                <div className="hidden max-h-96 overflow-y-auto rounded-lg border border-slate-800 lg:block">
-                  <table className="w-full text-left text-xs">
-                    <thead className="sticky top-0 bg-slate-950 text-slate-400">
-                      <tr>
-                        <th className="px-3 py-2 font-medium">Date / Time</th>
-                        <th className="px-3 py-2 font-medium">Competition</th>
-                        <th className="px-3 py-2 font-medium">Fixture</th>
-                        <th className="px-3 py-2 text-right font-medium">Result</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/80 bg-slate-950/40">
-                      {myFixtures.map((m) => {
-                        const isHome = m.homeTeamId === myTeamId;
-                        return (
-                          <tr key={m.id} className="hover:bg-slate-900/60">
-                            <td className="px-3 py-2 font-mono text-xs text-slate-300">
-                              {m.matchDateGmt} {m.matchTimeGmt} GMT
-                            </td>
-                            <td className="px-3 py-2 text-slate-300">{getCompetitionLabel(m)}</td>
-                            <td className="px-3 py-2 text-slate-200">
-                              <span className={isHome ? "font-semibold text-emerald-400" : ""}>
-                                {m.homeTeamName}
-                              </span>{" "}
-                              <span className="text-slate-500">vs</span>{" "}
-                              <span className={!isHome ? "font-semibold text-emerald-400" : ""}>
-                                {m.awayTeamName}
-                              </span>
-                            </td>
-                            <td className="px-3 py-2 text-right font-mono text-slate-200">
-                              {m.status === "completed" &&
-                              m.homeScore !== null &&
-                              m.awayScore !== null
-                                ? `${m.homeScore} - ${m.awayScore}`
-                                : "Scheduled"}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-                <div className="space-y-2 lg:hidden">
-                  {myFixtures.map((match) => {
-                    const isHome = match.homeTeamId === myTeamId;
-                    return (
-                      <article
-                        key={match.id}
-                        className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs"
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <span className="font-mono text-slate-300">
-                            {match.matchDateGmt} {match.matchTimeGmt} GMT
-                          </span>
-                          <span className="rounded bg-slate-900 px-2 py-0.5 text-slate-300">
-                            {getCompetitionLabel(match)}
-                          </span>
-                        </div>
-                        <div className="mt-2 text-sm text-slate-100">
-                          <span className={isHome ? "font-semibold text-emerald-400" : ""}>
-                            {match.homeTeamName}
-                          </span>
-                          <span className="px-2 text-slate-500">vs</span>
-                          <span className={!isHome ? "font-semibold text-emerald-400" : ""}>
-                            {match.awayTeamName}
-                          </span>
-                        </div>
-                        <div className="mt-2 font-mono text-slate-300">
-                          {match.status === "completed" &&
-                          match.homeScore !== null &&
-                          match.awayScore !== null
-                            ? `${match.homeScore} - ${match.awayScore}`
-                            : "Scheduled"}
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              </>
-            )}
-          </div>
+        <div className="grid grid-cols-1 gap-6">
+          {displayMode === "schedule" && (
+            <div>
+              <h3 className="mb-2 text-sm font-semibold text-slate-200">
+                Club Fixtures ({myFixtures.length})
+              </h3>
+              {myFixtures.length === 0 ? (
+                <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">
+                  No competitive matches remaining this month. You can play friendly matches until
+                  the next season starts on the 1st of the month.
+                </p>
+              ) : (
+                <>
+                  <div className="hidden max-h-96 overflow-y-auto rounded-lg border border-slate-800 lg:block">
+                    <table className="w-full text-left text-xs">
+                      <thead className="sticky top-0 bg-slate-950 text-slate-400">
+                        <tr>
+                          <th className="px-3 py-2 font-medium">Date / Time</th>
+                          <th className="px-3 py-2 font-medium">Competition</th>
+                          <th className="px-3 py-2 font-medium">Fixture</th>
+                          <th className="px-3 py-2 text-right font-medium">Result</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/80 bg-slate-950/40">
+                        {myFixtures.map((m) => {
+                          const isHome = m.homeTeamId === myTeamId;
+                          return (
+                            <tr key={m.id} className="hover:bg-slate-900/60">
+                              <td className="px-3 py-2 font-mono text-xs text-slate-300">
+                                {m.matchDateGmt} {m.matchTimeGmt} GMT
+                              </td>
+                              <td className="px-3 py-2 text-slate-300">{getCompetitionLabel(m)}</td>
+                              <td className="px-3 py-2 text-slate-200">
+                                <span className={isHome ? "font-semibold text-emerald-400" : ""}>
+                                  {m.homeTeamName}
+                                </span>{" "}
+                                <span className="text-slate-500">vs</span>{" "}
+                                <span className={!isHome ? "font-semibold text-emerald-400" : ""}>
+                                  {m.awayTeamName}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-slate-200">
+                                {m.status === "completed" &&
+                                m.homeScore !== null &&
+                                m.awayScore !== null
+                                  ? `${m.homeScore} - ${m.awayScore}`
+                                  : "Scheduled"}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="space-y-2 lg:hidden">
+                    {myFixtures.map((match) => {
+                      const isHome = match.homeTeamId === myTeamId;
+                      return (
+                        <article
+                          key={match.id}
+                          className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <span className="font-mono text-slate-300">
+                              {match.matchDateGmt} {match.matchTimeGmt} GMT
+                            </span>
+                            <span className="rounded bg-slate-900 px-2 py-0.5 text-slate-300">
+                              {getCompetitionLabel(match)}
+                            </span>
+                          </div>
+                          <div className="mt-2 text-sm text-slate-100">
+                            <span className={isHome ? "font-semibold text-emerald-400" : ""}>
+                              {match.homeTeamName}
+                            </span>
+                            <span className="px-2 text-slate-500">vs</span>
+                            <span className={!isHome ? "font-semibold text-emerald-400" : ""}>
+                              {match.awayTeamName}
+                            </span>
+                          </div>
+                          <div className="mt-2 font-mono text-slate-300">
+                            {match.status === "completed" &&
+                            match.homeScore !== null &&
+                            match.awayScore !== null
+                              ? `${match.homeScore} - ${match.awayScore}`
+                              : "Scheduled"}
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
 
-          <div>
-            <h3 className="mb-2 text-sm font-semibold text-slate-200">
-              Division {currentLeagueLevel} Standings ({TEAMS_PER_LEAGUE} Clubs)
-            </h3>
-            {liveStandings.length === 0 ? (
-              <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">
-                Standings are recomputed by the server at 00:00 GMT on workdays.
-              </p>
-            ) : (
-              <>
-                <div className="hidden overflow-x-auto rounded-lg border border-slate-800 lg:block">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-950 text-slate-400">
-                      <tr>
-                        <th className="px-3 py-2 font-medium">#</th>
-                        <th className="px-3 py-2 font-medium">Club</th>
-                        <th className="px-2 py-2 text-right font-medium">P</th>
-                        <th className="px-2 py-2 text-right font-medium">W</th>
-                        <th className="px-2 py-2 text-right font-medium">D</th>
-                        <th className="px-2 py-2 text-right font-medium">L</th>
-                        <th className="px-2 py-2 text-right font-medium">PD</th>
-                        <th className="px-3 py-2 text-right font-medium">Pts</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/80 bg-slate-950/40">
-                      {liveStandings.map((row, idx) => {
-                        const rank = idx + 1;
-                        const isMe = row.teamId === myTeamId;
-                        const isPromoZone = rank <= 3 && currentLeagueLevel > 1;
-                        const isRelegationZone = rank >= 9;
-                        const pointsDiff = row.pointsFor - row.pointsAgainst;
+          {displayMode === "leaderboard" && (
+            <div>
+              <h3 className="mb-2 text-sm font-semibold text-slate-200">
+                Division {currentLeagueLevel} Standings ({TEAMS_PER_LEAGUE} Clubs)
+              </h3>
+              {liveStandings.length === 0 ? (
+                <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">
+                  Standings are recomputed by the server at 00:00 GMT on workdays.
+                </p>
+              ) : (
+                <>
+                  <div className="hidden overflow-x-auto rounded-lg border border-slate-800 lg:block">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-950 text-slate-400">
+                        <tr>
+                          <th className="px-3 py-2 font-medium">#</th>
+                          <th className="px-3 py-2 font-medium">Club</th>
+                          <th className="px-2 py-2 text-right font-medium">P</th>
+                          <th className="px-2 py-2 text-right font-medium">W</th>
+                          <th className="px-2 py-2 text-right font-medium">D</th>
+                          <th className="px-2 py-2 text-right font-medium">L</th>
+                          <th className="px-2 py-2 text-right font-medium">PD</th>
+                          <th className="px-3 py-2 text-right font-medium">Pts</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/80 bg-slate-950/40">
+                        {liveStandings.map((row, idx) => {
+                          const rank = idx + 1;
+                          const isMe = row.teamId === myTeamId;
+                          const isPromoZone = rank <= 3 && currentLeagueLevel > 1;
+                          const isRelegationZone = rank >= 9;
+                          const pointsDiff = row.pointsFor - row.pointsAgainst;
 
-                        return (
-                          <tr
-                            key={row.teamId}
-                            className={
-                              isMe
-                                ? "bg-emerald-500/10 font-semibold text-emerald-300"
-                                : "text-slate-200"
-                            }
-                          >
-                            <td className="px-3 py-2 font-mono">
-                              <span
-                                className={
-                                  isPromoZone
-                                    ? "text-emerald-400"
-                                    : isRelegationZone
-                                      ? "text-rose-400"
-                                      : "text-slate-400"
-                                }
-                              >
-                                {rank}
-                              </span>
-                            </td>
-                            <td className="px-3 py-2">
-                              {row.teamName}
+                          return (
+                            <tr
+                              key={row.teamId}
+                              className={
+                                isMe
+                                  ? "bg-emerald-500/10 font-semibold text-emerald-300"
+                                  : "text-slate-200"
+                              }
+                            >
+                              <td className="px-3 py-2 font-mono">
+                                <span
+                                  className={
+                                    isPromoZone
+                                      ? "text-emerald-400"
+                                      : isRelegationZone
+                                        ? "text-rose-400"
+                                        : "text-slate-400"
+                                  }
+                                >
+                                  {rank}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2">
+                                {row.teamName}
+                                {row.isBot && (
+                                  <span className="ml-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-normal text-slate-400">
+                                    BOT
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-2 py-2 text-right font-mono">{row.played}</td>
+                              <td className="px-2 py-2 text-right font-mono">{row.won}</td>
+                              <td className="px-2 py-2 text-right font-mono">{row.drawn}</td>
+                              <td className="px-2 py-2 text-right font-mono">{row.lost}</td>
+                              <td className="px-2 py-2 text-right font-mono">
+                                {pointsDiff > 0 ? `+${pointsDiff}` : pointsDiff}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono font-semibold">
+                                {row.tablePoints}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="space-y-2 lg:hidden">
+                    {liveStandings.map((row, index) => {
+                      const rank = index + 1;
+                      const pointsDiff = row.pointsFor - row.pointsAgainst;
+                      const isMe = row.teamId === myTeamId;
+                      return (
+                        <article
+                          key={row.teamId}
+                          className={`rounded-lg border border-slate-800 p-3 text-xs ${isMe ? "bg-emerald-500/10 text-emerald-200" : "bg-slate-950/60 text-slate-200"}`}
+                        >
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <span className="mr-2 font-mono text-slate-400">#{rank}</span>
+                              <span className="font-semibold">{row.teamName}</span>
                               {row.isBot && (
-                                <span className="ml-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-normal text-slate-400">
+                                <span className="ml-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
                                   BOT
                                 </span>
                               )}
-                            </td>
-                            <td className="px-2 py-2 text-right font-mono">{row.played}</td>
-                            <td className="px-2 py-2 text-right font-mono">{row.won}</td>
-                            <td className="px-2 py-2 text-right font-mono">{row.drawn}</td>
-                            <td className="px-2 py-2 text-right font-mono">{row.lost}</td>
-                            <td className="px-2 py-2 text-right font-mono">
-                              {pointsDiff > 0 ? `+${pointsDiff}` : pointsDiff}
-                            </td>
-                            <td className="px-3 py-2 text-right font-mono font-semibold">
-                              {row.tablePoints}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-                <div className="space-y-2 lg:hidden">
-                  {liveStandings.map((row, index) => {
-                    const rank = index + 1;
-                    const pointsDiff = row.pointsFor - row.pointsAgainst;
-                    const isMe = row.teamId === myTeamId;
-                    return (
-                      <article
-                        key={row.teamId}
-                        className={`rounded-lg border border-slate-800 p-3 text-xs ${isMe ? "bg-emerald-500/10 text-emerald-200" : "bg-slate-950/60 text-slate-200"}`}
-                      >
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="min-w-0">
-                            <span className="mr-2 font-mono text-slate-400">#{rank}</span>
-                            <span className="font-semibold">{row.teamName}</span>
-                            {row.isBot && (
-                              <span className="ml-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
-                                BOT
-                              </span>
-                            )}
+                            </div>
+                            <span className="shrink-0 font-mono font-semibold">
+                              {row.tablePoints} pts
+                            </span>
                           </div>
-                          <span className="shrink-0 font-mono font-semibold">
-                            {row.tablePoints} pts
-                          </span>
-                        </div>
-                        <div className="mt-2 flex items-center justify-between text-slate-400">
-                          <span>Played: {row.played}</span>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <button
-                                type="button"
-                                className="text-sky-300 underline decoration-dotted underline-offset-2"
-                              >
-                                More stats
-                              </button>
-                            </TooltipTrigger>
-                            <TooltipContent className="border-slate-700 bg-slate-950 text-xs text-slate-200">
-                              Won {row.won} · Drawn {row.drawn} · Lost {row.lost} · Point difference{" "}
-                              {pointsDiff > 0 ? `+${pointsDiff}` : pointsDiff}
-                            </TooltipContent>
-                          </Tooltip>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              </>
-            )}
-          </div>
+                          <div className="mt-2 flex items-center justify-between text-slate-400">
+                            <span>Played: {row.played}</span>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type="button"
+                                  className="text-sky-300 underline decoration-dotted underline-offset-2"
+                                >
+                                  More stats
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent className="border-slate-700 bg-slate-950 text-xs text-slate-200">
+                                Won {row.won} · Drawn {row.drawn} · Lost {row.lost} · Point
+                                difference {pointsDiff > 0 ? `+${pointsDiff}` : pointsDiff}
+                              </TooltipContent>
+                            </Tooltip>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
         </div>
       ) : viewArchives.length === 0 ? (
         <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">

@@ -80,6 +80,51 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
   ) {
     throw new Error("Not authorized to initialize this manager profile.");
   }
+  if (profile.deletionDate) {
+    throw new Error("A profile scheduled for deletion is managed as a bot.");
+  }
+
+  // Idempotently assign the registration-order global ranking after onboarding.
+  const { data: existingGlobalRanking, errors: rankingLookupErrors } =
+    await client.models.GlobalRanking.get({ id: managerProfileId });
+  if (rankingLookupErrors?.length) {
+    throw new Error(rankingLookupErrors[0]?.message ?? "Could not check the global ranking.");
+  }
+  if (!existingGlobalRanking) {
+    const rankings: Array<number> = [];
+    let rankingNextToken: string | null | undefined;
+    do {
+      const page = await client.models.GlobalRanking.list({ nextToken: rankingNextToken });
+      if (page.errors?.length) {
+        throw new Error(page.errors[0]?.message ?? "Could not read the global ranking table.");
+      }
+      rankings.push(
+        ...page.data.flatMap((entry) => (typeof entry.ranking === "number" ? [entry.ranking] : [])),
+      );
+      rankingNextToken = page.nextToken;
+    } while (rankingNextToken);
+
+    const nextRanking = rankings.length === 0 ? 1 : Math.max(...rankings) + 1;
+    const createdRanking = await client.models.GlobalRanking.create({
+      id: managerProfileId,
+      teamId: managerProfileId,
+      ranking: nextRanking,
+      delta: 0,
+      globalRankingPartition: "GLOBAL",
+    });
+    if (createdRanking.errors?.length) {
+      // Another retry may have completed the same team's insert while this call was running.
+      const { data: racedRanking, errors: racedLookupErrors } =
+        await client.models.GlobalRanking.get({ id: managerProfileId });
+      if (racedLookupErrors?.length || !racedRanking) {
+        throw new Error(
+          racedLookupErrors?.[0]?.message ??
+            createdRanking.errors[0]?.message ??
+            "Could not assign a global ranking.",
+        );
+      }
+    }
+  }
 
   const now = new Date();
   const todayGmtDate = now.toISOString().slice(0, 10); // 'YYYY-MM-DD'

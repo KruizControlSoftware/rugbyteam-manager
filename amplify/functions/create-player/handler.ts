@@ -39,6 +39,15 @@ export const handler: Schema["createCustomPlayer"]["functionHandler"] = async (e
   ) {
     throw new Error("Not authorized to create a player for this manager profile.");
   }
+  const { data: deletionRun, errors: deletionErrors } = await client.models.ProfileDeletionRun.get({
+    id: String(profile.id),
+  });
+  if (deletionErrors?.length) {
+    throw new Error(deletionErrors[0]?.message ?? "Could not verify profile deletion state.");
+  }
+  if (deletionRun || profile.deletionDate) {
+    throw new Error("This manager profile is being deleted.");
+  }
 
   const validatedInput = CreatePlayerInputSchema.parse(event.arguments);
   const pool = getInitialTrainingPointsPool(validatedInput.status, validatedInput.age);
@@ -73,6 +82,14 @@ export const handler: Schema["createCustomPlayer"]["functionHandler"] = async (e
     ) {
       throw new Error("Not authorized to edit this player.");
     }
+    const { data: editDeletionRun, errors: editDeletionErrors } =
+      await client.models.ProfileDeletionRun.get({ id: String(profile.id) });
+    if (editDeletionErrors?.length) {
+      throw new Error(editDeletionErrors[0]?.message ?? "Could not verify profile deletion state.");
+    }
+    if (editDeletionRun || profile.deletionDate) {
+      throw new Error("This manager profile is being deleted.");
+    }
     const updated = await client.models.Player.update({
       id: playerId,
       name: player.name,
@@ -96,6 +113,24 @@ export const handler: Schema["createCustomPlayer"]["functionHandler"] = async (e
     });
     if (updated.errors?.length || !updated.data) {
       throw new Error(updated.errors?.[0]?.message ?? "Could not update player.");
+    }
+    const [profileAfterUpdate, deletionAfterUpdate] = await Promise.all([
+      client.models.ManagerProfile.get({ id: String(profile.id) }),
+      client.models.ProfileDeletionRun.get({ id: String(profile.id) }),
+    ]);
+    if (profileAfterUpdate.errors?.length || deletionAfterUpdate.errors?.length) {
+      throw new Error(
+        profileAfterUpdate.errors?.[0]?.message ??
+          deletionAfterUpdate.errors?.[0]?.message ??
+          "Could not verify profile deletion state.",
+      );
+    }
+    if (!profileAfterUpdate.data || deletionAfterUpdate.data) {
+      const cleanup = await client.models.Player.delete({ id: playerId });
+      if (cleanup.errors?.length) {
+        throw new Error(cleanup.errors[0]?.message ?? "Could not clean a player during deletion.");
+      }
+      throw new Error("This manager profile is being deleted.");
     }
     return { ...updated.data, owner: requireOwner(updated.data.owner) };
   }
@@ -130,6 +165,24 @@ export const handler: Schema["createCustomPlayer"]["functionHandler"] = async (e
   });
   if (created.errors?.length || !created.data) {
     throw new Error(created.errors?.[0]?.message ?? "Could not create player.");
+  }
+  const [profileAfterCreate, deletionAfterCreate] = await Promise.all([
+    client.models.ManagerProfile.get({ id: String(profile.id) }),
+    client.models.ProfileDeletionRun.get({ id: String(profile.id) }),
+  ]);
+  if (profileAfterCreate.errors?.length || deletionAfterCreate.errors?.length) {
+    const cleanup = await client.models.Player.delete({ id: player.id });
+    if (cleanup.errors?.length) {
+      throw new Error(cleanup.errors[0]?.message ?? "Could not roll back player creation.");
+    }
+    throw new Error("Could not confirm the manager profile is still active.");
+  }
+  if (!profileAfterCreate.data || deletionAfterCreate.data) {
+    const cleanup = await client.models.Player.delete({ id: player.id });
+    if (cleanup.errors?.length) {
+      throw new Error(cleanup.errors[0]?.message ?? "Could not roll back player creation.");
+    }
+    throw new Error("This manager profile is being deleted.");
   }
   return { ...created.data, owner: requireOwner(created.data.owner) };
 };

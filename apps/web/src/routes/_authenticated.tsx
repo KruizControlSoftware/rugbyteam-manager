@@ -1,6 +1,7 @@
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 import { getCurrentUser } from "aws-amplify/auth";
 import { requireAuthenticatedUser } from "@/lib/auth-guard";
+import { MarkedForDeletionOverlay } from "@/components/MarkedForDeletionOverlay";
 
 export async function loadAuthenticatedUserContext() {
   const user = await requireAuthenticatedUser(getCurrentUser, () => {
@@ -19,5 +20,10 @@ export const Route = createFileRoute("/_authenticated")({
 });
 
 function AuthenticatedLayout() {
-  return <Outlet />;
+  return (
+    <>
+      <Outlet />
+      <MarkedForDeletionOverlay />
+    </>
+  );
 }

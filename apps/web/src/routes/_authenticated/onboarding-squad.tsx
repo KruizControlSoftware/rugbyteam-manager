@@ -276,7 +276,7 @@ function OnboardingSquadWizard() {
   const sortedPositions = [...STARTING_POSITIONS].sort((a, b) => a.number - b.number);
 
   return (
-    <div className="min-h-screen bg-slate-950 px-4 py-8 text-slate-100">
+    <div className="min-h-screen min-h-dvh bg-slate-950 px-3 py-4 text-slate-100 sm:px-4 sm:py-8">
       <div className="mx-auto max-w-6xl space-y-6">
         <Card className="border-slate-800 bg-slate-900 text-slate-100">
           <CardHeader className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
@@ -451,7 +451,10 @@ function OnboardingSquadWizard() {
                             current + 5 <= rule.max && remainingPoints >= cost * 5;
 
                           return (
-                            <div key={key} className="flex items-center justify-between gap-2">
+                            <div
+                              key={key}
+                              className="flex flex-col gap-2 min-[380px]:flex-row min-[380px]:items-center min-[380px]:justify-between"
+                            >
                               <div>
                                 <Tooltip>
                                   <TooltipTrigger asChild>
@@ -526,11 +529,12 @@ function OnboardingSquadWizard() {
                   ))}
                 </div>
                 {/* Form Action Buttons */}
-                <div className="flex items-center justify-end gap-3 border-t border-slate-800 pt-4">
+                <div className="flex flex-col gap-2 border-t border-slate-800 pt-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-end sm:gap-3">
                   {editingPlayer && (
                     <Button
                       type="button"
                       variant="ghost"
+                      className="w-full sm:w-auto"
                       onClick={() => {
                         setEditingPlayer(null);
                         setPlayerName("");
@@ -542,11 +546,16 @@ function OnboardingSquadWizard() {
                     </Button>
                   )}
 
-                  <Button type="button" variant="outline" onClick={() => setStats(getBaseStats())}>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="w-full sm:w-auto"
+                    onClick={() => setStats(getBaseStats())}
+                  >
                     Reset Attributes
                   </Button>
 
-                  <Button type="submit" disabled={isSaving}>
+                  <Button type="submit" className="w-full sm:w-auto" disabled={isSaving}>
                     {isSaving
                       ? "Saving..."
                       : editingPlayer
@@ -579,7 +588,7 @@ function OnboardingSquadWizard() {
                 onClick={() => {
                   void handleFinalizeSquad();
                 }}
-                className="bg-emerald-600 text-white hover:bg-emerald-500"
+                className="w-full whitespace-normal text-center leading-tight bg-emerald-600 text-white hover:bg-emerald-500 md:w-auto"
               >
                 {isFinalizing ? "Locking Squad..." : "Lock 35 Players & Proceed to Team Chemistry"}
               </Button>
@@ -598,8 +607,8 @@ function OnboardingSquadWizard() {
                     key={p.id}
                     className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs"
                   >
-                    <div>
-                      <div className="font-semibold text-slate-100">
+                    <div className="min-w-0 flex-1">
+                      <div className="break-words font-semibold text-slate-100">
                         #{idx + 1} {p.name}
                       </div>
                       <div className="mt-0.5 text-slate-400">
@@ -616,7 +625,7 @@ function OnboardingSquadWizard() {
                       type="button"
                       size="sm"
                       variant="outline"
-                      className="h-7 px-2.5 text-xs"
+                      className="h-7 shrink-0 px-2.5 text-xs"
                       onClick={() => startEditingPlayer(p)}
                     >
                       Edit

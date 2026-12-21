@@ -1,33 +1,19 @@
-import { SFNClient, StartExecutionCommand } from "@aws-sdk/client-sfn";
+import { SFNClient } from "@aws-sdk/client-sfn";
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import { env } from "$amplify/env/daily-match-dispatcher";
 import type { Schema } from "../../data/resource";
+import { startMatchWorkflow } from "../shared/start-ad-hoc-match";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
-
 Amplify.configure(resourceConfig, libraryOptions);
-
 const client = generateClient<Schema>();
 const sfnClient = new SFNClient({});
 const lambdaClient = new LambdaClient({});
 
-const ONLINE_THRESHOLD_MS = 2 * 60 * 1000; // Active heartbeat within last 2 minutes
-const LIVE_WINDOW_MAX_MS = 5 * 60 * 1000; // Failsafe sweep for stale live matches
 type StatusDateQuery = { status: "live" | "scheduled"; matchDateGmt?: { le: string } };
-
-function isManagerOnline(lastActiveAtIso: string | null | undefined, nowMs: number): boolean {
-  if (!lastActiveAtIso) {
-    return false;
-  }
-  const lastMs = Date.parse(lastActiveAtIso);
-  if (Number.isNaN(lastMs)) {
-    return false;
-  }
-  return nowMs - lastMs <= ONLINE_THRESHOLD_MS;
-}
 
 async function listAllMatchesByStatus(status: "live" | "scheduled", matchDateGmt?: { le: string }) {
   const query: StatusDateQuery = { status };
@@ -36,7 +22,7 @@ async function listAllMatchesByStatus(status: "live" | "scheduled", matchDateGmt
   }
   let page = await client.models.Match.listMatchesByStatusAndDate(query);
   if (page.errors?.length) {
-    throw new Error(page.errors[0]?.message ?? "Could not load due match fixtures.");
+    throw new Error(page.errors[0]?.message ?? "Could not load matches.");
   }
   const matches = [...page.data];
   while (page.nextToken) {
@@ -45,7 +31,7 @@ async function listAllMatchesByStatus(status: "live" | "scheduled", matchDateGmt
       nextToken: page.nextToken,
     });
     if (page.errors?.length) {
-      throw new Error(page.errors[0]?.message ?? "Could not load all due match fixtures.");
+      throw new Error(page.errors[0]?.message ?? "Could not load all matches.");
     }
     matches.push(...page.data);
   }
@@ -54,121 +40,86 @@ async function listAllMatchesByStatus(status: "live" | "scheduled", matchDateGmt
 
 export const handler = async () => {
   const now = new Date();
-  const nowMs = now.getTime();
-  const todayGmtDate = now.toISOString().slice(0, 10); // 'YYYY-MM-DD'
+  const todayGmtDate = now.toISOString().slice(0, 10);
   const currentHourGmt = `${String(now.getUTCHours()).padStart(2, "0")}:00`;
-
   const [liveMatches, scheduledMatches] = await Promise.all([
     listAllMatchesByStatus("live"),
     listAllMatchesByStatus("scheduled", { le: todayGmtDate }),
   ]);
-  const candidateMatches = [...liveMatches, ...scheduledMatches];
-  const humanIds = [
+  const candidates = [...liveMatches, ...scheduledMatches];
+  const profileIds = [
     ...new Set(
-      candidateMatches.flatMap((match) =>
+      candidates.flatMap((m) =>
         [
-          match.homeIsBot ? "" : String(match.homeTeamId ?? ""),
-          match.awayIsBot ? "" : String(match.awayTeamId ?? ""),
+          m.homeIsBot ? "" : String(m.homeTeamId ?? ""),
+          m.awayIsBot ? "" : String(m.awayTeamId ?? ""),
         ].filter(Boolean),
       ),
     ),
   ];
   const profiles = await Promise.all(
-    humanIds.map((id) => client.models.ManagerProfile.get({ id })),
+    profileIds.map((id) => client.models.ManagerProfile.get({ id })),
+  );
+  const profileError = profiles.find((result) => result.errors?.length)?.errors?.[0];
+  if (profileError) {
+    throw new Error(profileError.message ?? "Could not inspect match participants.");
+  }
+  const profileById = new Map(
+    profiles.flatMap((result) =>
+      result.data ? [[String(result.data.id), result.data] as const] : [],
+    ),
   );
 
-  const onlineByProfileId = new Map<string, boolean>();
-  for (const { data: profile } of profiles) {
-    if (!profile) {
+  const toStart: Array<string> = [];
+  for (const match of candidates) {
+    const matchId = String(match.id);
+    if (match.status === "live") {
+      // Reinvoke unfinished sessions so Step Functions retries can resume them.
+      toStart.push(matchId);
       continue;
     }
-    const rawLastActive = profile.lastActiveAtIso;
-    const lastActiveStr = typeof rawLastActive === "string" ? rawLastActive : null;
-    onlineByProfileId.set(String(profile.id), isManagerOnline(lastActiveStr, nowMs));
-  }
-
-  const batchMatchIds: Array<string> = [];
-
-  for (const m of candidateMatches) {
-    const matchId = String(m.id);
-
-    // 1. Failsafe: finalize any 'live' match whose 4-minute live window has expired
-    if (m.status === "live") {
-      const startedMs = m.liveStartedAtIso ? Date.parse(String(m.liveStartedAtIso)) : 0;
-      if (nowMs - startedMs >= LIVE_WINDOW_MAX_MS) {
-        batchMatchIds.push(matchId);
-      }
+    if (match.status !== "scheduled") {
       continue;
     }
-
-    if (m.status !== "scheduled") {
+    // A due profile deletion has already fenced new challenge claims. Do not
+    // turn its scheduled fixtures live while the cleanup transaction is
+    // removing them. Existing live matches still resume above and can finish.
+    if (
+      profileById.get(String(match.homeTeamId))?.deletionStartedAt ||
+      profileById.get(String(match.awayTeamId))?.deletionStartedAt
+    ) {
       continue;
     }
-
-    const matchDate = String(m.matchDateGmt ?? "");
-    const matchTime = String(m.matchTimeGmt ?? "19:00");
-
-    // Only process matches whose scheduled date/hour has arrived
+    const matchDate = String(match.matchDateGmt ?? "");
+    const matchTime = String(match.matchTimeGmt ?? "19:00");
     if (matchDate > todayGmtDate || (matchDate === todayGmtDate && matchTime > currentHourGmt)) {
       continue;
     }
 
-    const homeIsBot = Boolean(m.homeIsBot);
-    const awayIsBot = Boolean(m.awayIsBot);
-
-    // At/after the 16:00 training cutoff, persist this team's daily effects before kickoff.
+    const humanIds = [
+      !match.homeIsBot && !profileById.get(String(match.homeTeamId))?.deletionDate
+        ? String(match.homeTeamId)
+        : "",
+      !match.awayIsBot && !profileById.get(String(match.awayTeamId))?.deletionDate
+        ? String(match.awayTeamId)
+        : "",
+    ].filter(Boolean);
     if (matchTime >= "16:00") {
-      for (const teamId of [
-        !homeIsBot ? String(m.homeTeamId ?? "") : "",
-        !awayIsBot ? String(m.awayTeamId ?? "") : "",
-      ].filter(Boolean)) {
+      for (const managerProfileId of humanIds) {
         const settlement = await lambdaClient.send(
           new InvokeCommand({
             FunctionName: env.DAILY_NEGLECT_DECAY_FUNCTION_NAME,
             InvocationType: "RequestResponse",
             Payload: new TextEncoder().encode(
-              JSON.stringify({ managerProfileId: teamId, trigger: "pre-match", matchId }),
+              JSON.stringify({ managerProfileId, trigger: "pre-match", matchId }),
             ),
           }),
         );
         if (settlement.FunctionError) {
-          throw new Error(`Pre-match settlement failed for manager ${teamId}.`);
+          throw new Error(`Pre-match settlement failed for ${managerProfileId}.`);
         }
       }
     }
-
-    // Case 1: Bot vs Bot -> always dispatch to Step Functions parallel batch
-    if (homeIsBot && awayIsBot) {
-      const updated = await client.models.Match.update({
-        id: matchId,
-        status: "live",
-        liveStartedAtIso: now.toISOString(),
-      });
-      if (updated.errors?.length) {
-        throw new Error(updated.errors[0]?.message ?? "Could not start match.");
-      }
-      batchMatchIds.push(matchId);
-      continue;
-    }
-
-    const homeOnline = !homeIsBot && Boolean(onlineByProfileId.get(String(m.homeTeamId ?? "")));
-    const awayOnline = !awayIsBot && Boolean(onlineByProfileId.get(String(m.awayTeamId ?? "")));
-
-    // Case 2: Neither human user is online -> process immediately in background via Step Functions
-    if (!homeOnline && !awayOnline) {
-      const updated = await client.models.Match.update({
-        id: matchId,
-        status: "live",
-        liveStartedAtIso: now.toISOString(),
-      });
-      if (updated.errors?.length) {
-        throw new Error(updated.errors[0]?.message ?? "Could not start match.");
-      }
-      batchMatchIds.push(matchId);
-      continue;
-    }
-
-    // Case 3: At least one human user is online -> mark 'live' for LiveMatchWindow
     const updated = await client.models.Match.update({
       id: matchId,
       status: "live",
@@ -177,20 +128,17 @@ export const handler = async () => {
     if (updated.errors?.length) {
       throw new Error(updated.errors[0]?.message ?? "Could not start match.");
     }
+    toStart.push(matchId);
   }
 
-  // Trigger AWS Step Functions Map state for parallel processing of all background matches
-  if (batchMatchIds.length > 0 && env.MATCH_SIMULATOR_STATE_MACHINE_ARN) {
-    const items = batchMatchIds.map((id) => ({ matchId: id }));
-    await sfnClient.send(
-      new StartExecutionCommand({
-        stateMachineArn: env.MATCH_SIMULATOR_STATE_MACHINE_ARN,
-        input: JSON.stringify({ matches: items }),
-      }),
+  // Presence only controls event delivery; every due match runs on the server.
+  // The worker/session are idempotent, so an hourly retry safely resumes live matches.
+  if (toStart.length > 0 && env.MATCH_SIMULATOR_STATE_MACHINE_ARN) {
+    await Promise.all(
+      [...new Set(toStart)].map((matchId) =>
+        startMatchWorkflow(sfnClient, env.MATCH_SIMULATOR_STATE_MACHINE_ARN, matchId, now),
+      ),
     );
   }
-
-  return {
-    dispatchedCount: batchMatchIds.length,
-  };
+  return { dispatchedCount: toStart.length };
 };

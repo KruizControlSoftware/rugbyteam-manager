@@ -31,6 +31,9 @@ export const handler: Schema["saveManagerLineup"]["functionHandler"] = async (ev
   ) {
     throw new Error("Not authorized to save this lineup.");
   }
+  if (profile.deletionDate) {
+    throw new Error("A profile scheduled for deletion is managed as a bot.");
+  }
 
   let raw: unknown = event.arguments.assignments;
   if (typeof raw === "string") {
