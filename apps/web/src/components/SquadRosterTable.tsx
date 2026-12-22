@@ -15,6 +15,7 @@ import {
   MAX_ACTIVE_PLAYERS,
   MAX_YOUTH_PLAYERS,
   PLAYER_ATTRIBUTE_RULES,
+  PLAYER_STATUS_LABELS,
   PositionGroupSchema,
 } from "@rugbyteam-manager/schemas";
 import type {
@@ -244,7 +245,7 @@ export function SquadRosterTable({
           const status = info.getValue();
           return status === "active" ? (
             <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-950/60 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-              Active
+              {PLAYER_STATUS_LABELS.active}
             </span>
           ) : (
             <span className="inline-flex items-center rounded-full border border-amber-500/30 bg-amber-950/60 px-2 py-0.5 text-[11px] font-medium text-amber-300">
@@ -409,8 +410,8 @@ export function SquadRosterTable({
             <CardDescription className="text-slate-400">
               {asOfDescription}
               <br />
-              Active Squad: {activeCount}/{MAX_ACTIVE_PLAYERS} • Youth Academy: {youthCount}/
-              {MAX_YOUTH_PLAYERS}
+              {PLAYER_STATUS_LABELS.active}: {activeCount}/{MAX_ACTIVE_PLAYERS} • Youth Academy:{" "}
+              {youthCount}/{MAX_YOUTH_PLAYERS}
             </CardDescription>
           </div>
 
@@ -431,7 +432,7 @@ export function SquadRosterTable({
               className="h-8 px-3 text-xs"
               onClick={() => setStatusFilter("active")}
             >
-              Active ({activeCount})
+              {PLAYER_STATUS_LABELS.active} ({activeCount})
             </Button>
             <Button
               type="button"
@@ -589,8 +590,10 @@ export function SquadRosterTable({
                           )}
                         </div>
                         <p className="mt-1 text-xs text-slate-400">
-                          {player.status === "active" ? "Active" : "Youth Academy"} ·{" "}
-                          {player.positionGroup} · Age {player.age}
+                          {player.status === "active"
+                            ? PLAYER_STATUS_LABELS.active
+                            : "Youth Academy"}{" "}
+                          · {player.positionGroup} · Age {player.age}
                         </p>
                       </div>
                       <Button
@@ -668,7 +671,7 @@ export function SquadRosterTable({
                     <div className="min-w-0 pr-2">
                       <div className="truncate font-semibold text-slate-100">{mate.name}</div>
                       <div className="text-[11px] text-slate-400">
-                        {mate.positionGroup} • {mate.status === "active" ? "Active" : "Youth"}
+                        {mate.positionGroup} • {PLAYER_STATUS_LABELS[mate.status]}
                       </div>
                     </div>
 

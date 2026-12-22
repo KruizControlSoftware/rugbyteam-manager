@@ -1,7 +1,7 @@
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 import { getCurrentUser } from "aws-amplify/auth";
 import { requireAuthenticatedUser } from "@/lib/auth-guard";
-import { MarkedForDeletionOverlay } from "@/components/MarkedForDeletionOverlay";
+import { checkManagerStep } from "@/routes/-onboarding";
 
 export async function loadAuthenticatedUserContext() {
   const user = await requireAuthenticatedUser(getCurrentUser, () => {
@@ -15,15 +15,13 @@ export const Route = createFileRoute("/_authenticated")({
   // process has no request-scoped Amplify auth context, so protect this route
   // and its children after hydration in the browser.
   ssr: false,
-  beforeLoad: loadAuthenticatedUserContext,
-  component: AuthenticatedLayout,
+  beforeLoad: async ({ location }) => {
+    const { user } = await loadAuthenticatedUserContext();
+    const step = await checkManagerStep(user.userId, location.pathname.replace(/\/+$/, "") || "/");
+    if (!step) {
+      throw redirect({ to: "/onboarding", replace: true });
+    }
+    return { user, ...step };
+  },
+  component: Outlet,
 });
-
-function AuthenticatedLayout() {
-  return (
-    <>
-      <Outlet />
-      <MarkedForDeletionOverlay />
-    </>
-  );
-}

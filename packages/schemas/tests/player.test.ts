@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vite-plus/test";
+import { describe, expect, test, vi } from "vite-plus/test";
 import {
   CreatePlayerInputSchema,
   HEIGHT_LABELS,
@@ -7,6 +7,8 @@ import {
   PLAYER_ATTRIBUTE_RULES,
   VirtualPlayerSchema,
   calculateInitialPointsSpent,
+  generateRandomPlayerAge,
+  getInitialTrainingPointsPool,
 } from "../src/index.ts";
 
 const BASE_CREATE_INPUT = {
@@ -28,6 +30,16 @@ const BASE_CREATE_INPUT = {
   composure: 20,
   discipline: 20,
 };
+
+function spendFullAllowance(pool: number) {
+  // Maxing vision costs 1,600. Spend the rest in 20- and 5-point increments.
+  const remainder = pool - 1600;
+  return {
+    vision: 100,
+    composure: 20 + Math.floor(remainder / 20),
+    speed: 40 + (remainder % 20) / 5,
+  };
+}
 
 describe("Virtual Rugby Player Schema", () => {
   test("applies exact initial defaults across player fields", () => {
@@ -69,7 +81,7 @@ describe("Virtual Rugby Player Schema", () => {
       managerAttunement: 50,
       playerSynergies: {},
       // Skill Improve (19)
-      availableTrainingPoints: 5000,
+      availableTrainingPoints: 2475,
     });
   });
 
@@ -137,41 +149,97 @@ describe("Virtual Rugby Player Schema", () => {
     expect(calculateInitialPointsSpent(customStats)).toBe(1025);
   });
 
-  test("accepts player creation spending exact 5,000 training points and rejects 5,005", () => {
-    // 3 * 50 (Height -> 3 = 150)
-    // 5 * 10 (Constitution -> 65 = 50)
-    // 80 * 20 (Vision -> 100 = 1600)
-    // 80 * 20 (Composure -> 100 = 1600)
-    // 80 * 20 (Discipline -> 100 = 1600)
-    // Exact total: 150 + 50 + 1600 + 1600 + 1600 = 5000 pts
-    const exactBudget = CreatePlayerInputSchema.safeParse({
-      ...BASE_CREATE_INPUT,
-      name: "Mastermind 10",
-      height: 3,
-      constitution: 65,
-      vision: 100,
-      composure: 100,
-      discipline: 100,
-    });
-    expect(exactBudget.success).toBe(true);
-    if (exactBudget.success) {
-      expect(calculateInitialPointsSpent(exactBudget.data)).toBe(INITIAL_TRAINING_POINTS_POOL);
+  test("enforces each active age budget at creation and preserves stored balances", () => {
+    const pools = [2475, 2500, 2525, 2550, 2575, 2600, 2625, 2650, 2675, 2700, 2725];
+    for (const [index, pool] of pools.entries()) {
+      const age = index + 17;
+      expect(getInitialTrainingPointsPool("active", age)).toBe(pool);
+      const player = { ...BASE_CREATE_INPUT, age, ...spendFullAllowance(pool) };
+      expect(calculateInitialPointsSpent(CreatePlayerInputSchema.parse(player))).toBe(pool);
+      expect(
+        CreatePlayerInputSchema.safeParse({ ...player, speed: player.speed + 1 }).success,
+      ).toBe(false);
+      expect(
+        VirtualPlayerSchema.parse({ ...player, id: "test", availableTrainingPoints: 0 })
+          .availableTrainingPoints,
+      ).toBe(0);
     }
+    for (const age of [16, 28, 34, 35, 36, 37]) {
+      expect(CreatePlayerInputSchema.safeParse({ ...BASE_CREATE_INPUT, age }).success).toBe(false);
+    }
+  });
 
-    // Adding +1 Speed (+5 pts -> 5005 total) must fail
-    const overBudget = CreatePlayerInputSchema.safeParse({
+  test("A-side ages 21–24 have double weight and youth ages stay uniform", () => {
+    const random = vi.spyOn(Math, "random");
+    try {
+      // Sample the midpoint of every equally likely interval, avoiding random test failures.
+      const rolls = (status: "active" | "youth", count: number) =>
+        Array.from({ length: count }, (_, index) => {
+          random.mockReturnValueOnce((index + 0.5) / count);
+          return generateRandomPlayerAge(status);
+        });
+      expect(rolls("active", 15)).toEqual([
+        17, 18, 19, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 26, 27,
+      ]);
+      expect(rolls("youth", 4)).toEqual([15, 16, 17, 18]);
+    } finally {
+      random.mockRestore();
+    }
+  });
+
+  test("rolls active ages from 17 through 27 while allowing older saved players", () => {
+    const random = vi.spyOn(Math, "random");
+    try {
+      random.mockReturnValueOnce(0).mockReturnValueOnce(1 - Number.EPSILON);
+      expect(generateRandomPlayerAge("active")).toBe(17);
+      expect(generateRandomPlayerAge("active")).toBe(27);
+    } finally {
+      random.mockRestore();
+    }
+    const veteran = VirtualPlayerSchema.parse({
       ...BASE_CREATE_INPUT,
-      name: "Over Budget 10",
+      id: "veteran",
+      age: 35,
+      availableTrainingPoints: 125,
+    });
+    expect(veteran.availableTrainingPoints).toBe(125);
+    expect(getInitialTrainingPointsPool("active", 35)).toBe(INITIAL_TRAINING_POINTS_POOL);
+  });
+
+  test.each([
+    [15, 2390],
+    [16, 2420],
+    [17, 2450],
+    [18, 2480],
+  ])("enforces the youth allowance at age %i of %i points", (age, pool) => {
+    const player = { ...BASE_CREATE_INPUT, status: "youth" as const, age };
+    expect(getInitialTrainingPointsPool("youth", age)).toBe(pool);
+    expect(VirtualPlayerSchema.parse({ ...player, id: "youth" }).availableTrainingPoints).toBe(
+      pool,
+    );
+    const exact = { ...player, ...spendFullAllowance(pool) };
+    expect(calculateInitialPointsSpent(CreatePlayerInputSchema.parse(exact))).toBe(pool);
+    expect(CreatePlayerInputSchema.safeParse({ ...exact, speed: exact.speed + 1 }).success).toBe(
+      false,
+    );
+  });
+
+  test("accepts 2,500 initial points and rejects 2,505", () => {
+    const exact = {
+      ...BASE_CREATE_INPUT,
+      age: 18,
       height: 3,
       constitution: 65,
-      speed: 41,
       vision: 100,
-      composure: 100,
-      discipline: 100,
-    });
+      composure: 55,
+    };
+    expect(calculateInitialPointsSpent(CreatePlayerInputSchema.parse(exact))).toBe(
+      INITIAL_TRAINING_POINTS_POOL,
+    );
+    const overBudget = CreatePlayerInputSchema.safeParse({ ...exact, speed: 41 });
     expect(overBudget.success).toBe(false);
     if (!overBudget.success) {
-      expect(overBudget.error.issues[0]?.message).toContain("5005");
+      expect(overBudget.error.issues[0]?.message).toContain("2505");
     }
   });
 
@@ -190,4 +258,20 @@ describe("Virtual Rugby Player Schema", () => {
       }).success,
     ).toBe(false);
   });
+});
+
+test("player saves require 3 to 30 characters after trimming, while old records remain readable", () => {
+  for (const name of ["", "   ", "A", " Al  ", "a".repeat(31)]) {
+    expect(CreatePlayerInputSchema.safeParse({ ...BASE_CREATE_INPUT, name }).success).toBe(false);
+  }
+  expect(CreatePlayerInputSchema.parse({ ...BASE_CREATE_INPUT, name: "  Sam " }).name).toBe("Sam");
+  expect(VirtualPlayerSchema.parse({ id: "legacy", name: "Al" }).name).toBe("Al");
+});
+
+test("a saved template must be a valid position in the player's group", () => {
+  const input = { ...BASE_CREATE_INPUT, templatePosition: 3 };
+  expect(CreatePlayerInputSchema.parse(input).templatePosition).toBe(3);
+  for (const templatePosition of [0, 4, 16, 2.5]) {
+    expect(CreatePlayerInputSchema.safeParse({ ...input, templatePosition }).success).toBe(false);
+  }
 });

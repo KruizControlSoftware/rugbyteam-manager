@@ -3,6 +3,7 @@ import {
   DAYS_PER_TRAINING_WEEK,
   MAX_TRAINING_LANES_PER_DAY,
   PLAYER_ATTRIBUTE_RULES,
+  TRAINING_ELIGIBILITY_LABELS,
   canFitInCell,
   findEntryOccupyingCell,
   getGmtDayInfo,
@@ -363,7 +364,7 @@ export function WeeklyTrainingScheduler({
                           </div>
                           <div className="text-[11px] text-slate-400">
                             {opt.durationDays}d • {opt.trainingLanes} lane(s) • Max{" "}
-                            {opt.maxParticipants} ({opt.eligible})
+                            {opt.maxParticipants} ({TRAINING_ELIGIBILITY_LABELS[opt.eligible]})
                           </div>
                         </div>
                       </button>
@@ -375,7 +376,7 @@ export function WeeklyTrainingScheduler({
                       <p className="text-slate-300">{opt.description}</p>
                       <div className="text-[11px] text-slate-400">
                         Duration: {opt.durationDays} day(s) • Lanes: {opt.trainingLanes} • Eligible:{" "}
-                        {opt.eligible} (max {opt.maxParticipants})
+                        {TRAINING_ELIGIBILITY_LABELS[opt.eligible]} (max {opt.maxParticipants})
                       </div>
                       <div className="flex flex-wrap gap-1 pt-1">
                         {Object.entries(opt.teamBenefit).map(([k, v]) =>

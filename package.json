@@ -1,6 +1,6 @@
 {
   "name": "rugbyteam-manager",
-  "version": "0.0.15",
+  "version": "0.0.16",
   "private": true,
   "type": "module",
   "scripts": {
@@ -22,6 +22,7 @@
     "@aws-amplify/backend": "catalog:",
     "@aws-amplify/backend-cli": "catalog:",
     "@cloudflare/oxlint-config": "^0.2.0",
+    "@types/node": "catalog:",
     "aws-cdk-lib": "2.268.0",
     "constructs": "catalog:",
     "esbuild": "catalog:",

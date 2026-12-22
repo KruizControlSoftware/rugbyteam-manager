@@ -1,10 +1,15 @@
 import { z } from "zod";
+import { PLAYER_STATUS_LABELS } from "./player.ts";
 
 export const TrainingLevelSchema = z.enum(["Team", "Group", "Individual"]);
 export type TrainingLevel = z.infer<typeof TrainingLevelSchema>;
 
 export const TrainingEligibilitySchema = z.enum(["active", "all"]);
 export type TrainingEligibility = z.infer<typeof TrainingEligibilitySchema>;
+export const TRAINING_ELIGIBILITY_LABELS = {
+  active: PLAYER_STATUS_LABELS.active,
+  all: "all",
+} as const satisfies Record<TrainingEligibility, string>;
 
 const BenefitPointsSchema = z.number().int().min(1).max(10).optional();
 const AggressionBenefitSchema = z
@@ -66,7 +71,7 @@ export const TrainingOptionInputSchema = z
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["maxParticipants"],
-        message: `Max participants cannot exceed ${cap} when eligibility is "${data.eligible}".`,
+        message: `Max participants cannot exceed ${cap} when eligibility is "${TRAINING_ELIGIBILITY_LABELS[data.eligible]}".`,
       });
     }
   });

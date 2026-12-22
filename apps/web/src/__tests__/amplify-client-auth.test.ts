@@ -10,6 +10,7 @@ vi.mock("@/lib/load-amplify-data-client", () => ({
   loadAmplifyDataClient: mocks.loadAmplifyDataClient,
 }));
 
+import { checkManagerStep, loadOnboardingPlayers } from "../routes/-onboarding";
 import { Route as AuthRoute } from "../routes/auth";
 import {
   loadAuthenticatedUserContext,
@@ -35,6 +36,66 @@ describe("client-side Amplify auth route flow", () => {
     await expect(loadAuthenticatedUserContext()).rejects.toMatchObject({
       options: { to: "/auth" },
     });
+  });
+
+  test.each([
+    [undefined, "/onboarding"],
+    [{ isPlayersLocked: false }, "/onboarding-squad"],
+    [{ isPlayersLocked: true }, "/onboarding-chemistry"],
+    [{ isSquadInitialized: true, isPlayersLocked: true }, "/"],
+  ] as const)("resumes the saved step for %j", async (flags, destination) => {
+    const data = [
+      { owner: "other", isSquadInitialized: true },
+      ...(flags ? [{ owner: "me::name", ...flags }] : []),
+    ];
+    mocks.loadAmplifyDataClient.mockResolvedValue({
+      models: { ManagerProfile: { list: vi.fn().mockResolvedValue({ data }) } },
+    });
+    for (const path of [
+      "/",
+      "/onboarding",
+      "/onboarding-squad",
+      "/onboarding-chemistry",
+      "/about",
+    ]) {
+      const result = checkManagerStep("me", path);
+      if (path === destination || (path === "/about" && destination === "/")) {
+        await expect(result).resolves.toEqual(flags ? { profile: data[1] } : undefined);
+      } else {
+        await expect(result).rejects.toMatchObject({ options: { to: destination, replace: true } });
+      }
+    }
+  });
+
+  test("fails closed on a profile read error", async () => {
+    mocks.loadAmplifyDataClient.mockResolvedValue({
+      models: {
+        ManagerProfile: {
+          list: vi.fn().mockResolvedValue({ data: [], errors: [{ message: "offline" }] }),
+        },
+      },
+    });
+    await expect(checkManagerStep("me", "/")).rejects.toThrow("onboarding progress");
+  });
+
+  test("counts every saved squad member across pages", async () => {
+    const listPlayersByManagerProfileId = vi
+      .fn()
+      .mockResolvedValueOnce({ data: [{ id: "first", managerProfileId: "me" }], nextToken: "next" })
+      .mockResolvedValueOnce({
+        data: [
+          { id: "other", managerProfileId: "other" },
+          { id: "last", managerProfileId: "me" },
+        ],
+      });
+    mocks.loadAmplifyDataClient.mockResolvedValue({
+      models: { Player: { listPlayersByManagerProfileId } },
+    });
+    expect((await loadOnboardingPlayers("me")).map((p) => p.id)).toEqual(["first", "last"]);
+    expect(listPlayersByManagerProfileId).toHaveBeenLastCalledWith(
+      { managerProfileId: "me" },
+      { nextToken: "next" },
+    );
   });
 
   test("allows a signed-in visitor and loads only their profile and squad", async () => {
@@ -99,7 +160,8 @@ describe("client-side Amplify auth route flow", () => {
     });
 
     const guardResult = await loadAuthenticatedUserContext();
-    const dashboard = await loadDashboardData();
+    const step = await checkManagerStep(user.userId, "/");
+    const dashboard = await loadDashboardData(step!.profile);
 
     expect(guardResult).toEqual({ user });
     expect(listPlayersByManagerProfileId).toHaveBeenCalledWith({ managerProfileId: "profile-own" });

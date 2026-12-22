@@ -41,16 +41,18 @@ const AuthenticatedIndexRoute = AuthenticatedIndexRouteImport.update({
   path: "/",
   getParentRoute: () => AuthenticatedRoute,
 } as any);
-const AuthenticatedOnboardingChemistryRoute = AuthenticatedOnboardingChemistryRouteImport.update({
-  id: "/onboarding-chemistry",
-  path: "/onboarding-chemistry",
-  getParentRoute: () => AuthenticatedRoute,
-} as any);
-const AuthenticatedOnboardingSquadRoute = AuthenticatedOnboardingSquadRouteImport.update({
-  id: "/onboarding-squad",
-  path: "/onboarding-squad",
-  getParentRoute: () => AuthenticatedRoute,
-} as any);
+const AuthenticatedOnboardingChemistryRoute =
+  AuthenticatedOnboardingChemistryRouteImport.update({
+    id: "/onboarding-chemistry",
+    path: "/onboarding-chemistry",
+    getParentRoute: () => AuthenticatedRoute,
+  } as any);
+const AuthenticatedOnboardingSquadRoute =
+  AuthenticatedOnboardingSquadRouteImport.update({
+    id: "/onboarding-squad",
+    path: "/onboarding-squad",
+    getParentRoute: () => AuthenticatedRoute,
+  } as any);
 
 export interface FileRoutesByFullPath {
   "/": typeof AuthenticatedIndexRoute;
@@ -88,7 +90,13 @@ export interface FileRouteTypes {
     | "/onboarding-chemistry"
     | "/onboarding-squad";
   fileRoutesByTo: FileRoutesByTo;
-  to: "/about" | "/auth" | "/onboarding" | "/onboarding-chemistry" | "/onboarding-squad" | "/";
+  to:
+    | "/about"
+    | "/auth"
+    | "/onboarding"
+    | "/onboarding-chemistry"
+    | "/onboarding-squad"
+    | "/";
   id:
     | "__root__"
     | "/_authenticated"

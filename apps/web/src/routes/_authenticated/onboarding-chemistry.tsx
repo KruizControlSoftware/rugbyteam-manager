@@ -1,6 +1,8 @@
-import { useState } from "react";
-import { getCurrentUser } from "aws-amplify/auth";
-import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
+import { OnboardingLogout } from "@/components/OnboardingLogout";
+import { readDraft, saveDraft } from "@/lib/onboarding-draft";
+import { useEffect, useState } from "react";
+import { loadOnboardingPlayers } from "@/routes/-onboarding";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import {
   TEAM_SKILL_RULES,
   TeamChemistryInputSchema,
@@ -36,42 +38,24 @@ const INITIAL_TEAM_SKILLS: TeamChemistryInput = {
 };
 
 export const Route = createFileRoute("/_authenticated/onboarding-chemistry")({
-  loader: async () => {
-    const user = await getCurrentUser();
-    const client = await loadAmplifyDataClient();
-    const { data: profiles } = await client.models.ManagerProfile.list();
-    const rawProfile = profiles.find(
-      (p) => p.owner === user.userId || String(p.owner ?? "").startsWith(`${user.userId}::`),
-    );
+  loader: {
+    staleReloadMode: "blocking",
+    handler: async ({ context: { profile: rawProfile } }) => {
+      const clubPlayers = await loadOnboardingPlayers(rawProfile.id);
+      const pooledPoints = clubPlayers.reduce(
+        (sum, p) => sum + Number(p.availableTrainingPoints ?? 0),
+        0,
+      );
 
-    if (!rawProfile) {
-      throw redirect({ to: "/onboarding" });
-    }
-    if (rawProfile.isSquadInitialized) {
-      throw redirect({ to: "/" });
-    }
-    if (!rawProfile.isPlayersLocked) {
-      throw redirect({ to: "/onboarding-squad" });
-    }
-
-    const { data: rawPlayers } = await client.models.Player.list();
-    const clubPlayers = rawPlayers.filter(
-      (p) => String(p.managerProfileId) === String(rawProfile.id),
-    );
-
-    const pooledPoints = clubPlayers.reduce(
-      (sum, p) => sum + Number(p.availableTrainingPoints ?? 0),
-      0,
-    );
-
-    return {
-      profile: {
-        id: String(rawProfile.id),
-        teamName: String(rawProfile.teamName),
-      },
-      playerIds: clubPlayers.map((p) => String(p.id)),
-      pooledPoints,
-    };
+      return {
+        profile: {
+          id: String(rawProfile.id),
+          teamName: String(rawProfile.teamName),
+        },
+        playerIds: clubPlayers.map((p) => String(p.id)),
+        pooledPoints,
+      };
+    },
   },
   component: OnboardingChemistryPage,
 });
@@ -80,7 +64,14 @@ function OnboardingChemistryPage() {
   const { profile, playerIds, pooledPoints } = Route.useLoaderData();
   const navigate = useNavigate();
 
-  const [skills, setSkills] = useState<TeamChemistryInput>(INITIAL_TEAM_SKILLS);
+  const draftKey = "rugby:chemistry:" + profile.id;
+  const [skills, setSkills] = useState<TeamChemistryInput>(() => {
+    const draft = readDraft(draftKey, TeamChemistryInputSchema);
+    return draft && calculateTeamSkillsPointsSpent(draft) <= pooledPoints
+      ? draft
+      : INITIAL_TEAM_SKILLS;
+  });
+  useEffect(() => saveDraft(draftKey, skills), [draftKey, skills]);
   const [isConfirming, setIsConfirming] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -174,7 +165,8 @@ function OnboardingChemistryPage() {
       }
 
       // 3. Navigate to the Manager Dashboard
-      await navigate({ to: "/" });
+      saveDraft(draftKey, null);
+      await navigate({ replace: true, to: "/" });
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : "Could not finalize setup.");
     } finally {
@@ -197,13 +189,16 @@ function OnboardingChemistryPage() {
               </CardDescription>
             </div>
 
-            <div className="rounded-lg border border-slate-700 bg-slate-950 px-4 py-2 text-right">
-              <div className="text-xs uppercase tracking-wider text-slate-400">
-                Pooled Training Points
+            <div className="flex items-center gap-3">
+              <div className="rounded-lg border border-slate-700 bg-slate-950 px-4 py-2 text-right">
+                <div className="text-xs uppercase tracking-wider text-slate-400">
+                  Pooled Training Points
+                </div>
+                <div className="text-xl font-bold tabular-nums text-sky-400">
+                  {remaining.toLocaleString()} / {pooledPoints.toLocaleString()}
+                </div>
               </div>
-              <div className="text-xl font-bold tabular-nums text-sky-400">
-                {remaining.toLocaleString()} / {pooledPoints.toLocaleString()}
-              </div>
+              <OnboardingLogout />
             </div>
           </CardHeader>
 

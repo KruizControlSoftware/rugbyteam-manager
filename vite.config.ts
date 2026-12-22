@@ -11,7 +11,10 @@ export default defineConfig({
   staged: {
     "*": "vp check --fix",
   },
-  fmt: {},
+  fmt: {
+    // Match the line width used by TanStack Router's built-in formatter.
+    overrides: [{ files: ["apps/web/src/routeTree.gen.ts"], options: { printWidth: 80 } }],
+  },
   lint: {
     extends: [cloudflare],
     env: cloudflare.env,

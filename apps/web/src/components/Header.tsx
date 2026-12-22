@@ -96,9 +96,25 @@ export default function Header() {
               search={{ view: "messages" }}
               title="Mail and Messages"
               aria-label="Mail and Messages"
-              className="relative rounded-md border border-slate-600 bg-slate-900 px-2.5 py-1.5 text-sm font-bold tracking-wide text-slate-100 no-underline transition hover:border-slate-400 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+              className="relative grid size-11 place-items-center rounded-md border border-slate-600 bg-slate-900 text-slate-100 no-underline transition hover:border-sky-300 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
             >
-              M&amp;M
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 32 32"
+                className="size-6 sm:size-7"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M14 21v8h4v-8" fill="#334155" />
+                <path d="M3 21v-7a6 6 0 0 1 6-6h14a6 6 0 0 1 6 6v7Z" fill="#0369a1" />
+                <path d="M3 21v-7a6 6 0 0 1 12 0v7Z" fill="#0f172a" />
+                <path d="M6.5 14h5" />
+                <path d="M20 15V3h7v4h-7" stroke="#fda4af" fill="#fb7185" />
+                <circle cx="20" cy="15" r="1.5" fill="currentColor" />
+              </svg>
               {unreadMailAndMessageCount > 0 && (
                 <span className="absolute -right-2 -top-2 min-w-5 rounded-full bg-rose-500 px-1 text-center text-[10px] font-bold leading-5 text-white shadow">
                   {unreadMailAndMessageCount > 99 ? "99+" : unreadMailAndMessageCount}

@@ -1,8 +1,6 @@
-import { lazy, Suspense } from "react";
 import "@/lib/amplify-config";
-import { HeadContent, Scripts, createRootRouteWithContext } from "@tanstack/react-router";
-import Footer from "../components/Footer";
-import Header from "../components/Header";
+import { HeadContent, Navigate, Scripts, createRootRouteWithContext } from "@tanstack/react-router";
+import { TooltipProvider } from "../components/ui/tooltip";
 
 import appCss from "../styles.css?url";
 
@@ -13,8 +11,6 @@ interface MyRouterContext {
 }
 
 const THEME_INIT_SCRIPT = `(function(){try{var stored=window.localStorage.getItem('theme');var mode=(stored==='light'||stored==='dark'||stored==='auto')?stored:'auto';var prefersDark=window.matchMedia('(prefers-color-scheme: dark)').matches;var resolved=mode==='auto'?(prefersDark?'dark':'light'):mode;var root=document.documentElement;root.classList.remove('light','dark');root.classList.add(resolved);if(mode==='auto'){root.removeAttribute('data-theme')}else{root.setAttribute('data-theme',mode)}root.style.colorScheme=resolved;}catch(e){}})();`;
-
-const DevelopmentDevtools = lazy(() => import("../components/DevelopmentDevtools"));
 
 export const Route = createRootRouteWithContext<MyRouterContext>()({
   head: () => ({
@@ -31,31 +27,26 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
       },
     ],
     links: [
+      { rel: "icon", type: "image/svg+xml", href: "/nav/home.svg" },
       {
         rel: "stylesheet",
         href: appCss,
       },
     ],
   }),
+  notFoundComponent: () => <Navigate to="/" replace />,
   shellComponent: RootDocument,
 });
 
-function RootDocument({ children }: { children: React.ReactNode }) {
+export function RootDocument({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
         <HeadContent />
       </head>
-      <body className="pb-[calc(4.5rem+env(safe-area-inset-bottom))] font-sans antialiased [overflow-wrap:anywhere] selection:bg-[rgba(79,184,178,0.24)] sm:pb-0">
-        <Header />
-        {children}
-        <Footer />
-        {import.meta.env.DEV && (
-          <Suspense fallback={null}>
-            <DevelopmentDevtools />
-          </Suspense>
-        )}
+      <body className="pb-[calc(4.5rem+env(safe-area-inset-bottom))] font-sans antialiased [overflow-wrap:anywhere] selection:bg-sky-400 selection:text-slate-950 sm:pb-0">
+        <TooltipProvider>{children}</TooltipProvider>
         <Scripts />
       </body>
     </html>

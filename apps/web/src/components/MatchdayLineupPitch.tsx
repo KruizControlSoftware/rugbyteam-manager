@@ -594,7 +594,7 @@ export function MatchdayLineupPitch({
 
               {replacementIds.length === 0 && (
                 <div className="rounded-lg border border-dashed border-slate-800 p-6 text-center text-xs text-slate-400">
-                  All active players are assigned to the Starting XV.
+                  All A-side players are assigned to the Starting XV.
                 </div>
               )}
             </div>

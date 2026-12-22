@@ -64,7 +64,9 @@ const config = defineConfig({
       },
     }),
     tailwindcss(),
-    tanstackStart(),
+    tanstackStart({
+      router: { quoteStyle: "double", semicolons: true },
+    }),
     viteReact(),
     babel({ presets: [reactCompilerPreset()] }),
   ]),

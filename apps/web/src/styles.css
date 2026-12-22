@@ -328,6 +328,16 @@ a {
   transform: scaleX(1);
 }
 
+.draft-status-message {
+  animation: restore-status-color 0s 5s forwards;
+}
+
+@keyframes restore-status-color {
+  to {
+    color: inherit;
+  }
+}
+
 .rise-in {
   animation: rise-in 700ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }

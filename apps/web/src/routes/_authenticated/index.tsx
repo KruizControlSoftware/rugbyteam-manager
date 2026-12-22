@@ -1,7 +1,10 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { z } from "zod";
-import { createFileRoute, Link, redirect, useNavigate, useRouter } from "@tanstack/react-router";
-import { getCurrentUser } from "aws-amplify/auth";
+import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
+import Header from "@/components/Header";
+import Footer from "@/components/Footer";
+import { MarkedForDeletionOverlay } from "@/components/MarkedForDeletionOverlay";
+import type { checkManagerStep } from "@/routes/-onboarding";
 import { getUrl } from "aws-amplify/storage";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,6 +19,7 @@ import {
   SupportedLanguageSchema,
   TeamChemistryInputSchema,
   VirtualPlayerSchema,
+  getInitialTrainingPointsPool,
   normalizeKitColor,
   normalizeAttunementScore,
   normalizePlayerSynergyMap,
@@ -146,22 +150,10 @@ function parsePlayerBenefit(raw: unknown): PlayerTrainingBenefit {
   return parsed.success ? parsed.data : {};
 }
 
-export async function loadDashboardData() {
-  const user = await getCurrentUser();
+export async function loadDashboardData(
+  rawProfile: NonNullable<Awaited<ReturnType<typeof checkManagerStep>>>["profile"],
+) {
   const client = await loadAmplifyDataClient();
-  const { data: profiles } = await client.models.ManagerProfile.list();
-  const rawProfile = profiles.find(
-    (p) => p.owner === user.userId || String(p.owner ?? "").startsWith(`${user.userId}::`),
-  );
-
-  if (!rawProfile) {
-    throw redirect({ to: "/onboarding" });
-  }
-  if (!rawProfile.isSquadInitialized) {
-    throw redirect({
-      to: rawProfile.isPlayersLocked ? "/onboarding-chemistry" : "/onboarding-squad",
-    });
-  }
 
   const parsedLang = SupportedLanguageSchema.safeParse(rawProfile.preferredLanguage);
   const language: SupportedLanguage = parsedLang.success ? parsedLang.data : "en";
@@ -195,6 +187,8 @@ export async function loadDashboardData() {
     managerProfileId: String(rawProfile.id),
   });
   const players: Array<VirtualPlayer> = rawPlayers.map((p) => {
+    const age = Number(p.age ?? 15);
+    const status = p.status === "youth" ? "youth" : "active";
     const parsedGroup = PositionGroupSchema.safeParse(p.positionGroup);
     const parsedAttunement = normalizeAttunementScore(p.managerAttunement);
     const parsedSynergies = normalizePlayerSynergyMap(p.playerSynergies);
@@ -202,8 +196,8 @@ export async function loadDashboardData() {
     return VirtualPlayerSchema.parse({
       id: String(p.id),
       name: String(p.name),
-      age: Number(p.age ?? 15),
-      status: p.status === "youth" ? "youth" : "active",
+      age,
+      status,
       positionGroup: parsedGroup.success ? parsedGroup.data : "Front Row",
       lineupSlot: typeof p.lineupSlot === "number" ? p.lineupSlot : null,
       constitution: Number(p.constitution ?? 60),
@@ -224,7 +218,9 @@ export async function loadDashboardData() {
       morale: Number(p.morale ?? 0),
       managerAttunement: parsedAttunement,
       playerSynergies: parsedSynergies,
-      availableTrainingPoints: Number(p.availableTrainingPoints ?? 5000),
+      availableTrainingPoints: Number(
+        p.availableTrainingPoints ?? getInitialTrainingPointsPool(status, age),
+      ),
     });
   });
 
@@ -356,9 +352,27 @@ export const Route = createFileRoute("/_authenticated/")({
       ])
       .optional(),
   }),
-  loader: loadDashboardData,
-  component: ManagerDashboard,
+  loader: ({ context }) => loadDashboardData(context.profile),
+  component: DashboardLayout,
 });
+
+const DevelopmentDevtools = lazy(() => import("@/components/DevelopmentDevtools"));
+
+function DashboardLayout() {
+  return (
+    <>
+      <Header />
+      <ManagerDashboard />
+      <Footer />
+      <MarkedForDeletionOverlay />
+      {import.meta.env.DEV && (
+        <Suspense fallback={null}>
+          <DevelopmentDevtools />
+        </Suspense>
+      )}
+    </>
+  );
+}
 
 function ManagerDashboard() {
   const {

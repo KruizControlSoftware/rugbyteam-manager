@@ -1,0 +1,95 @@
+import { Button } from "./ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "./ui/dialog";
+import { useState } from "react";
+import { signOut } from "aws-amplify/auth";
+import { LogOut } from "lucide-react";
+
+export function OnboardingLogout({ beforeLogout }: { beforeLogout?: () => Promise<void> }) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function logout() {
+    setBusy(true);
+    setFailed(false);
+    try {
+      if (beforeLogout) {
+        // A slow or offline draft save must never trap the user in the app.
+        await Promise.race([
+          beforeLogout().catch(() => undefined),
+          new Promise((resolve) => {
+            setTimeout(resolve, 3000);
+          }),
+        ]);
+      }
+      await signOut();
+      window.location.replace("/auth");
+    } catch {
+      setBusy(false);
+      setFailed(true);
+    }
+  }
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!busy) {
+          setOpen(next);
+          setFailed(false);
+        }
+      }}
+    >
+      <DialogTrigger asChild>
+        <button
+          type="button"
+          aria-label="Log out"
+          title="Log out"
+          disabled={busy}
+          className="grid size-10 shrink-0 cursor-pointer place-items-center rounded-lg border border-red-400/40 bg-red-950/40 text-red-400 hover:ring-2 hover:ring-sky-300 focus-visible:ring-2 focus-visible:ring-sky-300 disabled:opacity-50"
+        >
+          <LogOut aria-hidden="true" className="size-5 sm:size-6" />
+        </button>
+      </DialogTrigger>
+      <DialogContent
+        showCloseButton={false}
+        className="max-h-[90dvh] select-none overflow-y-auto border-slate-700 bg-slate-900 p-5 text-slate-100 sm:max-w-md"
+      >
+        <DialogHeader>
+          <DialogTitle>Please Confirm</DialogTitle>
+          <DialogDescription className="leading-relaxed text-slate-300">
+            This will log you out and abort the onboarding process, but you can finish it later. Do
+            you want to proceed?
+          </DialogDescription>
+        </DialogHeader>
+        {failed && (
+          <p role="alert" className="text-sm text-red-300">
+            Logout failed. Please retry.
+          </p>
+        )}
+        <DialogFooter>
+          <DialogClose asChild>
+            <Button type="button" variant="outline" disabled={busy}>
+              Cancel
+            </Button>
+          </DialogClose>
+          <Button
+            type="button"
+            className="bg-red-700 text-white hover:bg-red-700"
+            disabled={busy}
+            onClick={() => void logout()}
+          >
+            {busy ? "Logging out…" : "Log out"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

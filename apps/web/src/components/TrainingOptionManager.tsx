@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   DEFAULT_TRAINING_OPTIONS,
   TEAM_SKILL_RULES,
+  TRAINING_ELIGIBILITY_LABELS,
   TrainingEligibilitySchema,
   TrainingLevelSchema,
   TrainingOptionInputSchema,
@@ -312,7 +313,7 @@ export function TrainingOptionManager({
                         {opt.trainingLanes} lane{opt.trainingLanes > 1 ? "s" : ""}
                       </span>
                       <span className="rounded border border-slate-800 bg-slate-900 px-2 py-0.5">
-                        Max {opt.maxParticipants} ({opt.eligible})
+                        Max {opt.maxParticipants} ({TRAINING_ELIGIBILITY_LABELS[opt.eligible]})
                       </span>
                     </div>
 
@@ -477,8 +478,12 @@ export function TrainingOptionManager({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="active">Active Only (max 25)</SelectItem>
-                    <SelectItem value="all">Active + Youth (max 35)</SelectItem>
+                    <SelectItem value="active">
+                      {TRAINING_ELIGIBILITY_LABELS.active} Only (max 25)
+                    </SelectItem>
+                    <SelectItem value="all">
+                      {TRAINING_ELIGIBILITY_LABELS.active} + Youth (max 35)
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>

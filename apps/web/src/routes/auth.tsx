@@ -20,16 +20,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 export const Route = createFileRoute("/auth")({
   // Auth state is browser-backed; do not evaluate getCurrentUser during SSR.
   ssr: false,
-  // Redirect already-authenticated managers straight to the dashboard
   beforeLoad: async () => {
-    try {
-      await getCurrentUser();
-      throw redirect({ to: "/" });
-    } catch (error) {
-      // If redirect was thrown, rethrow it; otherwise user is unauthenticated
-      if (error && typeof error === "object" && "to" in error) {
-        throw error;
-      }
+    const user = await getCurrentUser().catch(() => null);
+    if (user) {
+      throw redirect({ to: "/", replace: true });
     }
   },
   component: AuthPage,
@@ -72,7 +66,7 @@ function AuthPage() {
         }
 
         if (result.isSignedIn) {
-          await navigate({ to: "/" });
+          await navigate({ to: "/", replace: true });
         }
       } catch (error) {
         setServerError(error instanceof Error ? error.message : "Failed to sign in.");

@@ -3,41 +3,44 @@ import { z } from "zod";
 // --- 1. Squad Status, Limits & Age-Based Point Pools ---
 export const PlayerStatusSchema = z.enum(["active", "youth"]);
 export type PlayerStatus = z.infer<typeof PlayerStatusSchema>;
+export const PLAYER_STATUS_LABELS = {
+  active: "A-side",
+  youth: "Youth",
+} as const satisfies Record<PlayerStatus, string>;
 
 export const MAX_ACTIVE_PLAYERS = 25;
 export const MAX_YOUTH_PLAYERS = 10;
 export const TOTAL_INITIAL_SQUAD_SIZE = MAX_ACTIVE_PLAYERS + MAX_YOUTH_PLAYERS; // 35
 
-export const INITIAL_TRAINING_POINTS_POOL = 5000;
+export const INITIAL_TRAINING_POINTS_POOL = 2500;
+const MIN_ACTIVE_AGE = 17;
+const MAX_ACTIVE_CREATION_AGE = 27;
+const MAX_PLAYER_AGE = 36;
 
-export const YOUTH_TRAINING_POINT_MULTIPLIERS: Record<15 | 16 | 17 | 18, number> = {
-  15: 0.3,
-  16: 0.5,
-  17: 0.7,
-  18: 0.9,
-};
+// Two equally likely entries for each age from 21 to 24, one for every other A-side age.
+const A_SIDE_AGE_ROLLS = Array.from(
+  { length: MAX_ACTIVE_CREATION_AGE - MIN_ACTIVE_AGE + 1 },
+  (_, index) => MIN_ACTIVE_AGE + index,
+).flatMap((age) => (age >= 21 && age <= 24 ? [age, age] : [age]));
+
+// Fixed allowances for ages 15 through 18, independent of the A-side base.
+const YOUTH_INITIAL_TRAINING_POINTS = [2390, 2420, 2450, 2480] as const;
 
 export function getInitialTrainingPointsPool(status: PlayerStatus, age: number): number {
   if (status === "active") {
-    return INITIAL_TRAINING_POINTS_POOL;
+    if (age > MAX_ACTIVE_CREATION_AGE) {
+      return INITIAL_TRAINING_POINTS_POOL;
+    }
+    const percent = age < 18 ? 99 : 100 + age - 18;
+    return Math.round((INITIAL_TRAINING_POINTS_POOL * percent) / 100);
   }
-  const rounded = Math.round(age);
-  const multiplier =
-    rounded <= 15
-      ? YOUTH_TRAINING_POINT_MULTIPLIERS[15]
-      : rounded === 16
-        ? YOUTH_TRAINING_POINT_MULTIPLIERS[16]
-        : rounded === 17
-          ? YOUTH_TRAINING_POINT_MULTIPLIERS[17]
-          : YOUTH_TRAINING_POINT_MULTIPLIERS[18];
-
-  return Math.round(INITIAL_TRAINING_POINTS_POOL * multiplier);
+  const youthAge = Math.min(18, Math.max(15, Math.round(age)));
+  return YOUTH_INITIAL_TRAINING_POINTS[youthAge - 15];
 }
 
 export function generateRandomPlayerAge(status: PlayerStatus): number {
   if (status === "active") {
-    // 17 to 27 inclusive
-    return Math.floor(Math.random() * (27 - 17 + 1)) + 17;
+    return A_SIDE_AGE_ROLLS[Math.floor(Math.random() * A_SIDE_AGE_ROLLS.length)];
   }
   // 15 to 18 inclusive
   return Math.floor(Math.random() * (18 - 15 + 1)) + 15;
@@ -110,7 +113,7 @@ export const PLAYER_ATTRIBUTE_RULES = {
   status: {
     label: "Status",
     category: "Static",
-    description: "Active or youth player",
+    description: "A-side or youth player",
     min: 0,
     max: 1,
     initialValue: 0,
@@ -120,7 +123,7 @@ export const PLAYER_ATTRIBUTE_RULES = {
     label: "Age",
     category: "Core Physical",
     description:
-      "Ranges from 15 to 36. A 36 yr old player retires at the end of the season. A player younger than 18 can only be a youth player. A youth player is discarded at the end of the season if he turns 20.",
+      "Ranges from 15 to 36. A 36 yr old player retires at the end of the season. A-side players can join at ages 17 to 27. A youth player is discarded at the end of the season if he turns 20.",
     min: 15,
     max: 36,
     initialValue: 15,
@@ -878,37 +881,45 @@ export function applyPositionPriorityTemplate<T extends Pick<VirtualPlayer, Trai
 // --- 4. Full Virtual Player Schema (20 Fields) ---
 const stat0To100 = z.number().int().min(0).max(100);
 
-export const VirtualPlayerSchema = z.object({
-  id: z.string().min(1),
-  name: z
-    .string()
-    .trim()
-    .min(1, "Player name is required")
-    .max(30, "Player name cannot exceed 30 characters"),
-  status: PlayerStatusSchema.default("active"),
-  positionGroup: PositionGroupSchema.default("Front Row"),
-  lineupSlot: z.number().int().min(1).max(25).nullable().default(null),
-  age: z.number().int().min(15).max(36).default(15),
-  constitution: stat0To100.default(60),
-  height: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]).default(0),
-  strength: stat0To100.default(40),
-  speed: stat0To100.default(40),
-  agility: stat0To100.default(40),
-  stamina: stat0To100.default(50),
-  handling: stat0To100.default(30),
-  tackling: stat0To100.default(30),
-  rucking: stat0To100.default(30),
-  kicking: stat0To100.default(20),
-  vision: stat0To100.default(20),
-  composure: stat0To100.default(20),
-  discipline: stat0To100.default(20),
-  aggression: stat0To100.default(75),
-  energy: stat0To100.default(100),
-  morale: stat0To100.default(0),
-  managerAttunement: AttunementLevelSchema.default(50),
-  playerSynergies: PlayerSynergyMapSchema.default({}),
-  availableTrainingPoints: z.number().int().min(0).default(INITIAL_TRAINING_POINTS_POOL),
-});
+export const VirtualPlayerSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z
+      .string()
+      .trim()
+      .min(1, "Player name is required")
+      .max(30, "Player name cannot exceed 30 characters"),
+    status: PlayerStatusSchema.default("active"),
+    positionGroup: PositionGroupSchema.default("Front Row"),
+    templatePosition: z.number().int().min(1).max(15).nullish(),
+    templateApplied: z.boolean().nullish(),
+    lineupSlot: z.number().int().min(1).max(25).nullable().default(null),
+    age: z.number().int().min(15).max(MAX_PLAYER_AGE).default(15),
+    constitution: stat0To100.default(60),
+    height: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]).default(0),
+    strength: stat0To100.default(40),
+    speed: stat0To100.default(40),
+    agility: stat0To100.default(40),
+    stamina: stat0To100.default(50),
+    handling: stat0To100.default(30),
+    tackling: stat0To100.default(30),
+    rucking: stat0To100.default(30),
+    kicking: stat0To100.default(20),
+    vision: stat0To100.default(20),
+    composure: stat0To100.default(20),
+    discipline: stat0To100.default(20),
+    aggression: stat0To100.default(75),
+    energy: stat0To100.default(100),
+    morale: stat0To100.default(0),
+    managerAttunement: AttunementLevelSchema.default(50),
+    playerSynergies: PlayerSynergyMapSchema.default({}),
+    availableTrainingPoints: z.number().int().min(0).optional(),
+  })
+  .transform((player) => ({
+    ...player,
+    availableTrainingPoints:
+      player.availableTrainingPoints ?? getInitialTrainingPointsPool(player.status, player.age),
+  }));
 
 export type VirtualPlayer = z.infer<typeof VirtualPlayerSchema>;
 
@@ -918,11 +929,16 @@ export const CreatePlayerInputSchema = z
     name: z
       .string()
       .trim()
-      .min(1, "Player name is required")
+      .min(3, {
+        error: (issue) =>
+          issue.input === "" ? "Player name is required" : "Use at least 3 characters",
+      })
       .max(30, "Player name cannot exceed 30 characters"),
     status: PlayerStatusSchema,
     positionGroup: PositionGroupSchema,
-    age: z.number().int().min(15).max(27),
+    templatePosition: z.number().int().min(1).max(15).nullish(),
+    templateApplied: z.boolean().nullish(),
+    age: z.number().int().min(15).max(MAX_ACTIVE_CREATION_AGE),
     constitution: z.number().int().min(60).max(100),
     height: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]),
     strength: z.number().int().min(40).max(100),
@@ -938,10 +954,24 @@ export const CreatePlayerInputSchema = z
     discipline: z.number().int().min(20).max(100),
   })
   .superRefine((data, ctx) => {
-    if (data.status === "active" && (data.age < 17 || data.age > 27)) {
+    if (
+      data.templatePosition !== undefined &&
+      data.templatePosition !== null &&
+      !STARTING_POSITIONS.some(
+        (position) =>
+          position.number === data.templatePosition && position.unit === data.positionGroup,
+      )
+    ) {
       ctx.addIssue({
         code: "custom",
-        message: "Active players must be between 17 and 27 years old at creation.",
+        message: "The template must match the player's position group.",
+        path: ["templatePosition"],
+      });
+    }
+    if (data.status === "active" && data.age < MIN_ACTIVE_AGE) {
+      ctx.addIssue({
+        code: "custom",
+        message: "A-side players must be between 17 and 27 years old at creation.",
         path: ["age"],
       });
     }

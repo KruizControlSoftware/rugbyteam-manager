@@ -1,9 +1,13 @@
+import { OnboardingLogout } from "@/components/OnboardingLogout";
+import { z } from "zod";
+import { readDraft, saveDraft } from "@/lib/onboarding-draft";
 import { useEffect, useState } from "react";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { useForm } from "@tanstack/react-form";
-import { getCurrentUser, signOut } from "aws-amplify/auth";
+import { checkManagerStep } from "@/routes/-onboarding";
+import { getCurrentUser } from "aws-amplify/auth";
 import { remove, uploadData } from "aws-amplify/storage";
-import { TeamOnboardingSchema } from "@rugbyteam-manager/schemas";
+import { TeamOnboardingSchema, SupportedLanguageSchema } from "@rugbyteam-manager/schemas";
 import type { SupportedLanguage } from "@rugbyteam-manager/schemas";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { DEFAULT_AVATAR_128, resizeImageTo128Jpeg } from "@/lib/avatar";
@@ -82,24 +86,27 @@ export const Route = createFileRoute("/onboarding")({
       throw redirect({ to: "/auth" });
     }
 
-    const client = await loadAmplifyDataClient();
-    const { data: profiles } = await client.models.ManagerProfile.list();
-    const profile = profiles.find(
-      (p) => p.owner === userId || String(p.owner ?? "").startsWith(`${userId}::`),
-    );
-    if (profile) {
-      throw redirect({ to: profile.isSquadInitialized ? "/" : "/onboarding-squad" });
-    }
+    await checkManagerStep(userId, "/onboarding");
+    return { userId };
   },
   component: OnboardingPage,
 });
 
+const clubDraft = z.object({
+  alias: z.string(),
+  teamName: z.string(),
+  nationality: z.string(),
+  preferredLanguage: SupportedLanguageSchema,
+  kickoff: z.string().regex(/^(?:[01]\d|2[0-3]):00$/),
+});
 function OnboardingPage() {
+  const draftKey = "rugby:club:" + Route.useRouteContext().userId;
+  const [draft] = useState(() => readDraft(draftKey, clubDraft));
   const navigate = useNavigate();
   const [serverError, setServerError] = useState<string | null>(null);
   const [avatarBlob, setAvatarBlob] = useState<Blob | null>(null);
   const [avatarPreviewUrl, setAvatarPreviewUrl] = useState<string>(DEFAULT_AVATAR_128);
-  const [preferredMatchTimeGmt, setPreferredMatchTimeGmt] = useState("19:00");
+  const [preferredMatchTimeGmt, setPreferredMatchTimeGmt] = useState(draft?.kickoff ?? "19:00");
 
   useEffect(() => {
     if (!avatarPreviewUrl.startsWith("blob:")) {
@@ -110,10 +117,10 @@ function OnboardingPage() {
 
   const form = useForm({
     defaultValues: {
-      alias: "",
-      teamName: "",
-      nationality: "NL",
-      preferredLanguage: "en" as SupportedLanguage,
+      alias: draft?.alias ?? "",
+      teamName: draft?.teamName ?? "",
+      nationality: draft?.nationality ?? "NL",
+      preferredLanguage: draft?.preferredLanguage ?? "en",
     },
     validators: {
       onSubmit: TeamOnboardingSchema,
@@ -163,8 +170,9 @@ function OnboardingPage() {
         }
 
         profileCreated = true;
+        saveDraft(draftKey, null);
 
-        await navigate({ to: "/onboarding-squad" });
+        await navigate({ replace: true, to: "/onboarding-squad" });
       } catch (error) {
         if (uploadedAvatarKey && !profileCreated) {
           let confirmedNotPersisted = false;
@@ -222,6 +230,21 @@ function OnboardingPage() {
     },
   });
 
+  useEffect(() => {
+    function persist() {
+      saveDraft(draftKey, { ...form.state.values, kickoff: preferredMatchTimeGmt });
+    }
+    persist();
+    let previous = form.state.values;
+    const subscription = form.store.subscribe(({ values }) => {
+      if (values !== previous) {
+        previous = values;
+        persist();
+      }
+    });
+    return () => subscription.unsubscribe();
+  }, [form, draftKey, preferredMatchTimeGmt]);
+
   async function handleAvatarFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) {
@@ -243,16 +266,14 @@ function OnboardingPage() {
     }
   }
 
-  async function handleSignOut() {
-    await signOut();
-    await navigate({ to: "/auth" });
-  }
-
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-950 px-4 py-8">
       <Card className="w-full max-w-md border-slate-800 bg-slate-900 text-slate-100">
         <CardHeader>
-          <CardTitle className="text-2xl font-bold">Found Your Rugby Club</CardTitle>
+          <div className="flex items-center justify-between gap-3">
+            <CardTitle className="text-2xl font-bold">Found Your Rugby Club</CardTitle>
+            <OnboardingLogout />
+          </div>
           <CardDescription className="text-slate-400">
             Set up your public manager identity, club details, and UI language.
           </CardDescription>
@@ -432,21 +453,10 @@ function OnboardingPage() {
             <form.Subscribe selector={(s) => s.isSubmitting}>
               {(isSubmitting) => (
                 <Button type="submit" className="w-full" disabled={isSubmitting}>
-                  {isSubmitting ? "Creating Club..." : "Establish Club & Enter Dashboard"}
+                  {isSubmitting ? "Creating Club..." : "Establish Club & Build Squad"}
                 </Button>
               )}
             </form.Subscribe>
-
-            <Button
-              type="button"
-              variant="ghost"
-              className="w-full text-xs text-slate-400"
-              onClick={() => {
-                void handleSignOut();
-              }}
-            >
-              Sign out
-            </Button>
           </form>
         </CardContent>
       </Card>
