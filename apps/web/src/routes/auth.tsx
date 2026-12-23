@@ -176,7 +176,7 @@ function AuthPage() {
   });
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-slate-950 px-4">
+    <div className="flex min-h-screen items-center justify-center px-4">
       <Card className="w-full max-w-md border-slate-800 bg-slate-900 text-slate-100">
         <CardHeader className="text-center">
           <CardTitle className="text-2xl font-bold tracking-tight">

@@ -145,6 +145,10 @@ describe("client-side Amplify auth route flow", () => {
       availableTrainingPoints: 0,
     };
     const listPlayersByManagerProfileId = vi.fn().mockResolvedValue({ data: [ownPlayer] });
+    const listTrainingSchedulesByManagerAndWeek = vi
+      .fn()
+      .mockResolvedValueOnce({ data: [], nextToken: "another-page" })
+      .mockResolvedValue({ data: [] });
     mocks.getCurrentUser.mockResolvedValue(user);
     mocks.loadAmplifyDataClient.mockResolvedValue({
       models: {
@@ -154,7 +158,7 @@ describe("client-side Amplify auth route flow", () => {
           listTrainingOptionsByManagerProfileId: vi.fn().mockResolvedValue({ data: [] }),
         },
         TrainingSchedule: {
-          listTrainingSchedulesByManagerAndWeek: vi.fn().mockResolvedValue({ data: [] }),
+          listTrainingSchedulesByManagerAndWeek,
         },
       },
     });
@@ -163,6 +167,28 @@ describe("client-side Amplify auth route flow", () => {
     const step = await checkManagerStep(user.userId, "/");
     const dashboard = await loadDashboardData(step!.profile);
 
+    expect(listTrainingSchedulesByManagerAndWeek).toHaveBeenNthCalledWith(1, {
+      managerProfileId: "profile-own",
+      weekNumber: { eq: 1 },
+      nextToken: undefined,
+    });
+    expect(listTrainingSchedulesByManagerAndWeek).toHaveBeenNthCalledWith(2, {
+      managerProfileId: "profile-own",
+      weekNumber: { eq: 1 },
+      nextToken: "another-page",
+    });
+    listTrainingSchedulesByManagerAndWeek.mockResolvedValueOnce({
+      data: [],
+      errors: [{ message: "private details" }],
+    });
+    await expect(loadDashboardData({ ...step!.profile, currentWeek: 7 })).rejects.toThrow(
+      "load your weekly training schedule",
+    );
+    expect(listTrainingSchedulesByManagerAndWeek).toHaveBeenLastCalledWith({
+      managerProfileId: "profile-own",
+      weekNumber: { eq: 7 },
+      nextToken: undefined,
+    });
     expect(guardResult).toEqual({ user });
     expect(listPlayersByManagerProfileId).toHaveBeenCalledWith({ managerProfileId: "profile-own" });
     expect(dashboard).toMatchObject({

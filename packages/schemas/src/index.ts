@@ -54,13 +54,16 @@ export const TeamSkillKeySchema = z.enum([
 
 export type TeamSkillKey = z.infer<typeof TeamSkillKeySchema>;
 
+// Onboarding grants these levels for free. Later training and decay still use the full range.
+export const INITIAL_TEAM_SKILL_VALUE = 40;
+
 export interface TeamSkillRule {
   label: string;
   category: "Connection & Chemistry" | "Tactical Routine Mastery";
   description: string;
   min: 0;
   max: 100;
-  initialValue: 0;
+  initialValue: typeof INITIAL_TEAM_SKILL_VALUE;
   pointCost: number;
 }
 
@@ -71,7 +74,7 @@ export const TEAM_SKILL_RULES: Record<TeamSkillKey, TeamSkillRule> = {
     description: "Shared synergy of the Tight Five. Dictates the baseline force push.",
     min: 0,
     max: 100,
-    initialValue: 0,
+    initialValue: INITIAL_TEAM_SKILL_VALUE,
     pointCost: 60,
   },
   lineoutSynchronisation: {
@@ -80,7 +83,7 @@ export const TEAM_SKILL_RULES: Record<TeamSkillKey, TeamSkillRule> = {
     description: "Hookers throwing synergy + Locks jumping/lifting timing.",
     min: 0,
     max: 100,
-    initialValue: 0,
+    initialValue: INITIAL_TEAM_SKILL_VALUE,
     pointCost: 40,
   },
   halfbackLink: {
@@ -90,7 +93,7 @@ export const TEAM_SKILL_RULES: Record<TeamSkillKey, TeamSkillRule> = {
       "Chemistry between Scrum-half (9) and Fly-half (10). Dictates ball distribution speed.",
     min: 0,
     max: 100,
-    initialValue: 0,
+    initialValue: INITIAL_TEAM_SKILL_VALUE,
     pointCost: 60,
   },
   defensiveLineChemistry: {
@@ -99,7 +102,7 @@ export const TEAM_SKILL_RULES: Record<TeamSkillKey, TeamSkillRule> = {
     description: "How well the team moves as a cohesive, connected wall to prevent gaps.",
     min: 0,
     max: 100,
-    initialValue: 0,
+    initialValue: INITIAL_TEAM_SKILL_VALUE,
     pointCost: 80,
   },
   setPieceRoutines: {
@@ -108,7 +111,7 @@ export const TEAM_SKILL_RULES: Record<TeamSkillKey, TeamSkillRule> = {
     description: "Mastery of pre-planned plays (e.g., 5m Maul Drive, Inside-Switch Move).",
     min: 0,
     max: 100,
-    initialValue: 0,
+    initialValue: INITIAL_TEAM_SKILL_VALUE,
     pointCost: 80,
   },
   phasePlayStructure: {
@@ -118,7 +121,7 @@ export const TEAM_SKILL_RULES: Record<TeamSkillKey, TeamSkillRule> = {
       "Familiarity with structural systems (e.g., 1-3-3-1 pod system or 15-man wide play).",
     min: 0,
     max: 100,
-    initialValue: 0,
+    initialValue: INITIAL_TEAM_SKILL_VALUE,
     pointCost: 80,
   },
 };
@@ -137,7 +140,8 @@ export type TeamChemistryInput = z.infer<typeof TeamChemistryInputSchema>;
 export function calculateTeamSkillsPointsSpent(skills: TeamChemistryInput): number {
   let total = 0;
   for (const key of TeamSkillKeySchema.options) {
-    total += skills[key] * TEAM_SKILL_RULES[key].pointCost;
+    const { initialValue, pointCost } = TEAM_SKILL_RULES[key];
+    total += Math.max(0, skills[key] - initialValue) * pointCost;
   }
   return total;
 }

@@ -108,7 +108,10 @@ export const handler: Schema["getManagerMatchHistory"]["functionHandler"] = asyn
     id: String(match.id),
     seasonMonth: String(match.seasonMonth),
     competitionType: String(match.competitionType),
-    leagueLevel: typeof match.leagueLevel === "number" ? match.leagueLevel : undefined,
+    leagueLevel:
+      match.competitionType === "league" && typeof match.leagueLevel === "number"
+        ? match.leagueLevel
+        : undefined,
     cupLevel: typeof match.cupLevel === "number" ? match.cupLevel : undefined,
     cupRound: typeof match.cupRound === "number" ? match.cupRound : undefined,
     matchDateGmt: String(match.matchDateGmt),
@@ -133,7 +136,10 @@ export const handler: Schema["getManagerMatchHistory"]["functionHandler"] = asyn
       id: String(match.id),
       seasonMonth: String(match.seasonMonth),
       competitionType: String(match.competitionType),
-      leagueLevel: typeof match.leagueLevel === "number" ? match.leagueLevel : undefined,
+      leagueLevel:
+        match.competitionType === "league" && typeof match.leagueLevel === "number"
+          ? match.leagueLevel
+          : undefined,
       cupLevel: typeof match.cupLevel === "number" ? match.cupLevel : undefined,
       cupRound: typeof match.cupRound === "number" ? match.cupRound : undefined,
       matchDateGmt: String(match.matchDateGmt),

@@ -1,0 +1,308 @@
+import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
+import { z } from "zod";
+import {
+  buildInitialPlayerSynergies,
+  calculateTeamSkillsPointsSpent,
+  initialPlayerBalance,
+  MAX_ACTIVE_PLAYERS,
+  MAX_YOUTH_PLAYERS,
+  TeamChemistryInputSchema,
+  TeamSkillKeySchema,
+  TrainableAttributeKeySchema,
+} from "@rugbyteam-manager/schemas";
+
+import {
+  commit,
+  fieldsForUpdate,
+  guardDeletion,
+  key,
+  notDeleting,
+  read,
+  scan,
+  table,
+  valueOf,
+} from "../shared/onboarding-store";
+import type { Row } from "../shared/onboarding-store";
+
+const submission = z.object({
+  kind: z.literal("chemistry"),
+  submitted: z.literal(true),
+  revision: z.string().min(1),
+  skills: TeamChemistryInputSchema,
+});
+type Player = {
+  id: string;
+  updatedAt: string;
+  managerProfileId?: unknown;
+  owner?: unknown;
+  status?: unknown;
+  lastTrainedAttributes?: unknown;
+  lastTrainedSynergies?: unknown;
+  playerSynergies?: unknown;
+  availableTrainingPoints?: unknown;
+};
+const retry = "Setup changed while this window was working. Reload and retry setup.";
+function frozenProfile(profile: Row) {
+  return {
+    TableName: table("ManagerProfile"),
+    Key: key(profile.id.S!),
+    ConditionExpression:
+      "#owner = :owner AND " +
+      notDeleting +
+      " AND isPlayersLocked = :yes AND isSquadInitialized = :no AND onboardingPlayerDraft = :draft",
+    ExpressionAttributeNames: { "#owner": "owner" },
+    ExpressionAttributeValues: {
+      ":yes": { BOOL: true },
+      ":no": { BOOL: false },
+      ":draft": profile.onboardingPlayerDraft,
+      ":owner": profile.owner,
+      ":nullType": { S: "NULL" },
+    },
+  };
+}
+
+export function prepareSquad(profile: Row, revision: unknown, players: Array<Player>, now: string) {
+  const raw = profile.onboardingPlayerDraft?.S;
+  const draft = submission.safeParse(raw && JSON.parse(raw));
+  if (
+    !profile.isPlayersLocked?.BOOL ||
+    !draft.success ||
+    draft.data.revision !== revision ||
+    TeamSkillKeySchema.options.some((k) => Number(profile[k]?.N) !== draft.data.skills[k])
+  ) {
+    throw new Error("Reload to verify the submitted Team Skills.");
+  }
+  const ids = players.map((p) => p.id);
+  if (
+    players.filter((p) => p.status === "active").length !== MAX_ACTIVE_PLAYERS ||
+    players.filter((p) => p.status === "youth").length !== MAX_YOUTH_PLAYERS ||
+    players.length !== MAX_ACTIVE_PLAYERS + MAX_YOUTH_PLAYERS ||
+    new Set(ids).size !== players.length ||
+    (profile.rosterCount && Number(profile.rosterCount.N) !== players.length) ||
+    players.some(
+      (p) => p.managerProfileId !== profile.id.S || p.owner !== profile.owner.S || !p.updatedAt,
+    )
+  ) {
+    throw new Error("Could not verify the locked squad. Reload before retrying setup.");
+  }
+  const pool = players.reduce((total, p) => total + initialPlayerBalance(p), 0);
+  if (calculateTeamSkillsPointsSpent(draft.data.skills) > pool) {
+    throw new Error("The submitted skills exceed the original pool.");
+  }
+  const timestamps = Object.fromEntries(
+    TrainableAttributeKeySchema.options.filter((k) => k !== "height").map((k) => [k, { S: now }]),
+  );
+  return players.map((p): TransactWriteItem => {
+    const check = {
+      TableName: table("Player"),
+      Key: key(p.id),
+      ConditionExpression: "managerProfileId = :club AND #owner = :owner AND updatedAt = :version",
+      ExpressionAttributeNames: { "#owner": "owner" },
+      ExpressionAttributeValues: {
+        ":club": profile.id,
+        ":owner": profile.owner,
+        ":version": { S: p.updatedAt },
+      },
+    };
+    // The legacy browser wrote each player's balance, timestamps and synergies together.
+    // Never reset those values on a partially or fully completed legacy attempt.
+    if (p.lastTrainedAttributes !== null && p.lastTrainedAttributes !== undefined) {
+      if (
+        p.availableTrainingPoints !== 0 ||
+        p.lastTrainedSynergies === null ||
+        p.lastTrainedSynergies === undefined ||
+        p.playerSynergies === null ||
+        p.playerSynergies === undefined
+      ) {
+        throw new Error("Could not verify previously initialized training data.");
+      }
+      return { ConditionCheck: check };
+    }
+    if (p.availableTrainingPoints !== initialPlayerBalance(p)) {
+      throw new Error("Could not verify this player's original training balance.");
+    }
+    const links = buildInitialPlayerSynergies(p.id, ids);
+    const update = fieldsForUpdate({
+      availableTrainingPoints: { N: "0" },
+      managerAttunement: { N: "50" },
+      playerSynergies: {
+        M: Object.fromEntries(Object.entries(links).map(([id, n]) => [id, valueOf(n)])),
+      },
+      lastTrainedAttributes: { M: timestamps },
+      lastTrainedSynergies: { M: {} },
+      updatedAt: { S: now },
+    });
+    return {
+      Update: {
+        ...check,
+        ...update,
+        ExpressionAttributeNames: {
+          ...check.ExpressionAttributeNames,
+          ...update.ExpressionAttributeNames,
+        },
+        ExpressionAttributeValues: {
+          ...check.ExpressionAttributeValues,
+          ...update.ExpressionAttributeValues,
+        },
+      },
+    };
+  });
+}
+
+// The counter and its consumer always change together, even on a lost response.
+function advance(id: string, previous: Row | undefined, next: number): TransactWriteItem {
+  return {
+    Put: {
+      TableName: table("Allocation"),
+      Item: { ...key(id), allocated: valueOf(next) },
+      ...(previous
+        ? {
+            ConditionExpression: "allocated = :previous",
+            ExpressionAttributeValues: { ":previous": previous.allocated },
+          }
+        : { ConditionExpression: "attribute_not_exists(id)" }),
+    },
+  };
+}
+export async function reserveDivision(profile: Row, month: string, highest: number) {
+  const id = profile.id.S!;
+  const counterKey = "division";
+  const previous = await read("Allocation", counterKey);
+  if (previous?.seasonMonth?.S && previous.seasonMonth.S > month) {
+    throw new Error(retry);
+  }
+  const level =
+    Math.max(highest, previous?.seasonMonth?.S === month ? Number(previous.allocated.N) : 0) + 1;
+  const reservation = advance(counterKey, previous, level);
+  reservation.Put!.Item!.seasonMonth = { S: month };
+  if (previous) {
+    reservation.Put!.ConditionExpression += " AND seasonMonth = :priorMonth";
+    reservation.Put!.ExpressionAttributeValues![":priorMonth"] = previous.seasonMonth;
+  }
+  const check = frozenProfile(profile);
+  try {
+    await commit([
+      guardDeletion(id),
+      reservation,
+      {
+        Update: {
+          ...check,
+          ConditionExpression:
+            check.ConditionExpression +
+            " AND (attribute_not_exists(setupMonth) OR setupMonth < :month)",
+          UpdateExpression: "SET setupMonth = :month, setupLevel = :level",
+          ExpressionAttributeValues: {
+            ...check.ExpressionAttributeValues,
+            ":month": { S: month },
+            ":level": valueOf(level),
+          },
+        },
+      },
+    ]);
+  } catch (error) {
+    const latest = await read("ManagerProfile", id);
+    if (
+      latest?.setupMonth?.S === month &&
+      latest.onboardingPlayerDraft?.S === profile.onboardingPlayerDraft.S
+    ) {
+      return Number(latest.setupLevel.N);
+    }
+    throw new Error(retry, { cause: error });
+  }
+  return level;
+}
+
+async function rankingWrites(id: string, now: string): Promise<Array<TransactWriteItem>> {
+  const existing = await read("GlobalRanking", id);
+  if (existing) {
+    if (existing.teamId?.S !== id || !(Number(existing.ranking?.N) > 0)) {
+      throw new Error("Could not verify the existing ranking.");
+    }
+    return [
+      {
+        ConditionCheck: {
+          TableName: table("GlobalRanking"),
+          Key: key(id),
+          ConditionExpression: "teamId = :club",
+          ExpressionAttributeValues: { ":club": { S: id } },
+        },
+      },
+    ];
+  }
+  const previous = await read("Allocation", "rank");
+  let highest = Number(previous?.allocated.N ?? 0);
+  if (!previous) {
+    for await (const row of scan("GlobalRanking", ["ranking"])) {
+      highest = Math.max(highest, Number(row.ranking.N));
+    }
+  }
+  const rank = highest + 1;
+  return [
+    advance("rank", previous, rank),
+    {
+      Put: {
+        TableName: table("GlobalRanking"),
+        ConditionExpression: "attribute_not_exists(id)",
+        Item: {
+          ...key(id),
+          teamId: { S: id },
+          ranking: valueOf(rank),
+          delta: { N: "0" },
+          globalRankingPartition: { S: "GLOBAL" },
+          createdAt: { S: now },
+          updatedAt: { S: now },
+          __typename: { S: "GlobalRanking" },
+        },
+      },
+    },
+  ];
+}
+
+export async function activate(
+  profile: Row,
+  month: string,
+  level: number,
+  players: Array<TransactWriteItem>,
+  transfer: Array<TransactWriteItem> = [],
+) {
+  const id = profile.id.S!;
+  const now = new Date().toISOString();
+  const check = frozenProfile(profile);
+  const ranking = await rankingWrites(id, now);
+  if (new Date().toISOString().slice(0, 7) !== month) {
+    throw new Error(retry);
+  }
+  try {
+    await commit([
+      guardDeletion(id),
+      ...ranking,
+      ...players,
+      ...transfer,
+      {
+        Update: {
+          ...check,
+          ConditionExpression:
+            check.ConditionExpression +
+            " AND (attribute_not_exists(setupMonth) OR setupMonth < :month OR (setupMonth = :month AND setupLevel = :level))",
+          UpdateExpression:
+            "SET leagueLevel = :level, lastMonthlyRolloverMonth = :month, isSquadInitialized = :yes, squadState = :active, onboardingPlayerDraft = :clear, updatedAt = :now REMOVE setupMonth, setupLevel, rosterCount",
+          ExpressionAttributeValues: {
+            ...check.ExpressionAttributeValues,
+            ":level": valueOf(level),
+            ":month": { S: month },
+            ":active": { S: "active" },
+            ":clear": { S: "null" },
+            ":now": { S: now },
+          },
+        },
+      },
+    ]);
+  } catch (error) {
+    const saved = await read("ManagerProfile", id);
+    if (saved?.owner?.S === profile.owner.S && saved?.isSquadInitialized?.BOOL) {
+      return true;
+    }
+    throw new Error(retry, { cause: error });
+  }
+  return true;
+}

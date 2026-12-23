@@ -21,9 +21,7 @@ export function LeaderboardView(props: LeaderboardViewProps) {
     <section className="space-y-5">
       <header>
         <h1 className="text-2xl font-bold tracking-tight">Leaderboard</h1>
-        <p className="text-sm text-muted-foreground">
-          Standings, global rankings, and match results.
-        </p>
+        <p className="text-sm text-slate-100">Standings, global rankings, and match results.</p>
       </header>
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="grid h-auto w-full grid-cols-3 sm:w-fit">

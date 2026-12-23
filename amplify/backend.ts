@@ -3,6 +3,7 @@ import { auth } from "./auth/resource";
 import { data } from "./data/resource";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as tasks from "aws-cdk-lib/aws-stepfunctions-tasks";
+import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as scheduler from "aws-cdk-lib/aws-scheduler";
 import * as sqs from "aws-cdk-lib/aws-sqs";
@@ -122,6 +123,43 @@ backend.updateUserProfile.addEnvironment(
   "AVATAR_BUCKET_NAME",
   backend.storage.resources.bucket.bucketName,
 );
+
+// Two small allocation counters, private to the first-season function. No player
+// or profile records are stored here. Existing ranking/division numbers seed them.
+const allocations = new dynamodb.Table(
+  Stack.of(backend.initializeFirstSeason.resources.lambda),
+  "OnboardingAllocations",
+  {
+    partitionKey: { name: "id", type: dynamodb.AttributeType.STRING },
+    billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+    removalPolicy: RemovalPolicy.DESTROY,
+  },
+);
+function onboardingAccess(fn: typeof backend.createPlayer, model: string, actions: Array<string>) {
+  const target = model === "Allocation" ? allocations : backend.data.resources.tables[model];
+  fn.addEnvironment("ONBOARDING_" + model, target.tableName);
+  fn.resources.lambda.addToRolePolicy(
+    new iam.PolicyStatement({
+      resources: [target.tableArn],
+      actions: actions.map((action) => "dynamodb:" + action),
+    }),
+  );
+}
+for (const fn of [backend.createPlayer, backend.initializeFirstSeason]) {
+  onboardingAccess(fn, "ManagerProfile", ["GetItem", "UpdateItem"]);
+  onboardingAccess(fn, "ProfileDeletionRun", ["ConditionCheckItem"]);
+}
+onboardingAccess(backend.createPlayer, "Player", ["GetItem", "PutItem", "UpdateItem"]);
+onboardingAccess(backend.initializeFirstSeason, "Player", ["UpdateItem", "ConditionCheckItem"]);
+onboardingAccess(backend.initializeFirstSeason, "Allocation", ["GetItem", "PutItem"]);
+onboardingAccess(backend.initializeFirstSeason, "GlobalRanking", [
+  "GetItem",
+  "Scan",
+  "PutItem",
+  "ConditionCheckItem",
+]);
+onboardingAccess(backend.initializeFirstSeason, "BotTeam", ["DeleteItem"]);
+onboardingAccess(backend.initializeFirstSeason, "Match", ["Scan", "UpdateItem"]);
 
 const globalRankingTable = backend.data.resources.tables.GlobalRanking;
 const matchSessionTable = backend.data.resources.tables.MatchSession;

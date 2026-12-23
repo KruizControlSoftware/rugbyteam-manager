@@ -995,3 +995,12 @@ export const CreatePlayerInputSchema = z
   });
 
 export type CreatePlayerInput = z.infer<typeof CreatePlayerInputSchema>;
+
+// A submitted legacy squad may have had some or all of its balances cleared.
+// Reconstruct the original pool from the same immutable creation costs.
+export function initialPlayerBalance(raw: unknown) {
+  const player = CreatePlayerInputSchema.parse(raw);
+  return (
+    getInitialTrainingPointsPool(player.status, player.age) - calculateInitialPointsSpent(player)
+  );
+}

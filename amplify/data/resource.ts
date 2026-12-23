@@ -244,6 +244,8 @@ const schema = a
       .arguments({
         managerProfileId: a.id().required(),
         playerId: a.id(),
+        expectedCount: a.integer().required(),
+        expectedDraft: a.string().required(),
         name: a.string().required(),
         status: a.string().required(),
         positionGroup: a.string().required(),
@@ -614,6 +616,7 @@ const schema = a
     initializeFirstSeason: a
       .mutation()
       .arguments({
+        submittedRevision: a.string().required(),
         managerProfileId: a.id().required(),
       })
       .returns(a.boolean())

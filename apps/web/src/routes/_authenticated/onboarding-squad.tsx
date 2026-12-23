@@ -1,5 +1,6 @@
 import { createDraftWriter, lockSquad } from "@/lib/squad-draft";
 import { OnboardingLogout } from "@/components/OnboardingLogout";
+import { OnboardingLockDialog } from "@/components/OnboardingLockDialog";
 import { SquadPlayerAttributes } from "@/components/SquadPlayerAttributes";
 import { Pencil, X } from "lucide-react";
 import { z } from "zod";
@@ -46,7 +47,6 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -471,10 +471,7 @@ function OnboardingSquadWizard() {
   const saveButtonRef = useRef<HTMLButtonElement>(null);
   const confirmSaveButtonRef = useRef<HTMLButtonElement>(null);
   const [isFinalizing, setIsFinalizing] = useState(false);
-  const [lockDialog, setLockDialog] = useState<"closed" | "open" | "checked">("closed");
-  const cancelLockRef = useRef<HTMLButtonElement>(null);
   const canRequestLock = isSquadFull && !editingPlayer && !isSaving && !isFinalizing;
-  const canConfirmLock = canRequestLock && lockDialog === "checked";
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const currentStatus: PlayerStatus = editingPlayer ? editingPlayer.status : nextStatus;
@@ -648,7 +645,14 @@ function OnboardingSquadWizard() {
 
     try {
       const client = await loadAmplifyDataClient();
+      await writer.flush();
+      const expectedDraft = writer.acknowledged();
+      if (!expectedDraft) {
+        throw new Error("Your draft is not saved yet. Please retry.");
+      }
       const { data: validated, errors } = await client.mutations.createCustomPlayer({
+        expectedCount: players.length,
+        expectedDraft,
         managerProfileId: profile.id,
         playerId: editingPlayer?.id,
         name: trimmedName,
@@ -687,10 +691,9 @@ function OnboardingSquadWizard() {
   }
 
   async function handleFinalizeSquad() {
-    if (!canConfirmLock) {
+    if (!canRequestLock) {
       return;
     }
-    setLockDialog("closed");
     setIsFinalizing(true);
     setErrorMsg(null);
 
@@ -793,7 +796,7 @@ function OnboardingSquadWizard() {
   }, [showEditorForm]);
 
   return (
-    <div className="min-h-screen min-h-dvh select-none bg-slate-950 px-3 py-3 text-slate-100 sm:px-4 sm:py-4">
+    <div className="min-h-screen min-h-dvh select-none px-3 py-3 text-slate-100 sm:px-4 sm:py-4">
       <div className="pointer-events-none fixed inset-x-3 top-3 z-40 mx-auto max-w-lg space-y-2">
         {syncStatus?.failed && syncStatus.snapshot === snapshot && !syncStatus.dismissed && (
           <div
@@ -849,7 +852,7 @@ function OnboardingSquadWizard() {
               </CardDescription>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5 text-xs sm:gap-2">
+            <div className="flex w-full shrink-0 items-center justify-end gap-1.5 text-xs sm:gap-2 lg:w-auto">
               {showEditorForm && players.length > 0 && (
                 <button
                   type="button"
@@ -1285,66 +1288,22 @@ function OnboardingSquadWizard() {
             </div>
 
             {isSquadFull && (
-              <Dialog
-                open={lockDialog !== "closed"}
-                onOpenChange={(open) => setLockDialog(open ? "open" : "closed")}
+              <OnboardingLockDialog
+                triggerLabel={
+                  isFinalizing ? "Locking Squad..." : "Lock 35 Players & Proceed to Team Skills"
+                }
+                className="w-full whitespace-normal text-center leading-tight bg-emerald-600 text-white hover:bg-emerald-500 md:w-auto"
+                disabled={!canRequestLock}
+                acknowledgement="I am satisfied with my current squad line-up."
+                onLock={handleFinalizeSquad}
               >
-                <DialogTrigger asChild>
-                  <Button
-                    type="button"
-                    disabled={!canRequestLock}
-                    className="w-full whitespace-normal text-center leading-tight bg-emerald-600 text-white hover:bg-emerald-500 md:w-auto"
-                  >
-                    {isFinalizing
-                      ? "Locking Squad..."
-                      : "Lock 35 Players & Proceed to Team Chemistry"}
-                  </Button>
-                </DialogTrigger>
-                <DialogContent
-                  showCloseButton={false}
-                  className="max-h-[90dvh] select-none overflow-y-auto border-slate-700 bg-slate-900 p-5 text-slate-100 sm:max-w-md"
-                  onOpenAutoFocus={(event) => {
-                    event.preventDefault();
-                    cancelLockRef.current?.focus({ preventScroll: true });
-                  }}
-                >
-                  <DialogHeader className="text-left">
-                    <DialogTitle>Please Confirm</DialogTitle>
-                    <DialogDescription className="whitespace-pre-line leading-relaxed text-slate-300">
-                      There is no way going back: By proceeding you will permanently lock the
-                      posibility of changing your player&apos;s attributes via this editor.{"\n\n"}
-                      After this your player&apos;s attributes can only be influenced indirectly via
-                      training or matches.
-                      {"\n\n"}Do you still want to proceed? Then first click on the checkbox to
-                      activate the &apos;Lock&apos;-button.
-                    </DialogDescription>
-                  </DialogHeader>
-                  <Label className="cursor-pointer items-start gap-3 rounded-lg border border-slate-700 bg-slate-950/60 p-3 leading-5">
-                    <input
-                      type="checkbox"
-                      className="size-5 shrink-0 cursor-pointer accent-sky-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-300"
-                      checked={lockDialog === "checked"}
-                      onChange={(event) => setLockDialog(event.target.checked ? "checked" : "open")}
-                    />
-                    I am satisfied with my current squad line-up.
-                  </Label>
-                  <DialogFooter className="flex-col sm:flex-row">
-                    <DialogClose asChild>
-                      <Button ref={cancelLockRef} type="button" className={saveButtonColors}>
-                        Cancel
-                      </Button>
-                    </DialogClose>
-                    <Button
-                      type="button"
-                      className="bg-red-700 text-white hover:bg-red-700 disabled:bg-slate-700 disabled:text-slate-300 disabled:opacity-100"
-                      disabled={!canConfirmLock}
-                      onClick={() => void handleFinalizeSquad()}
-                    >
-                      Lock Permanently
-                    </Button>
-                  </DialogFooter>
-                </DialogContent>
-              </Dialog>
+                There is no way going back: By proceeding you will permanently lock the posibility
+                of changing your player&apos;s attributes via this editor.{"\n\n"}
+                After this your player&apos;s attributes can only be influenced indirectly via
+                training or matches.
+                {"\n\n"}Do you still want to proceed? Then first click on the checkbox to activate
+                the &apos;Lock&apos;-button.
+              </OnboardingLockDialog>
             )}
           </CardHeader>
 

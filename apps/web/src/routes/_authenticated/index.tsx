@@ -1,3 +1,4 @@
+import { listManagerRows, readManagerCache, writeManagerCache } from "@/lib/manager-data";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { z } from "zod";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
@@ -183,9 +184,12 @@ export async function loadDashboardData(
     return parsed.success ? parsed.data : [];
   }
 
-  const { data: rawPlayers } = await client.models.Player.listPlayersByManagerProfileId({
-    managerProfileId: String(rawProfile.id),
-  });
+  const rawPlayers = await listManagerRows(String(rawProfile.id), "squad", (nextToken) =>
+    client.models.Player.listPlayersByManagerProfileId({
+      managerProfileId: String(rawProfile.id),
+      nextToken,
+    }),
+  );
   const players: Array<VirtualPlayer> = rawPlayers.map((p) => {
     const age = Number(p.age ?? 15);
     const status = p.status === "youth" ? "youth" : "active";
@@ -239,10 +243,15 @@ export async function loadDashboardData(
     phasePlayStructure: Number(rawProfile.phasePlayStructure ?? 0),
   });
 
-  const { data: rawTrainingOptions } =
-    await client.models.TrainingOption.listTrainingOptionsByManagerProfileId({
-      managerProfileId: String(rawProfile.id),
-    });
+  const rawTrainingOptions = await listManagerRows(
+    String(rawProfile.id),
+    "training options",
+    (nextToken) =>
+      client.models.TrainingOption.listTrainingOptionsByManagerProfileId({
+        managerProfileId: String(rawProfile.id),
+        nextToken,
+      }),
+  );
 
   const trainingOptions: Array<TrainingOption> = rawTrainingOptions.flatMap((item) => {
     const parsedOption = TrainingOptionSchema.safeParse({
@@ -263,11 +272,16 @@ export async function loadDashboardData(
   });
 
   const currentWeek = Number(rawProfile.currentWeek ?? 1);
-  const { data: rawSchedules } =
-    await client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({
-      managerProfileId: String(rawProfile.id),
-      weekNumber: currentWeek,
-    });
+  const rawSchedules = await listManagerRows(
+    String(rawProfile.id),
+    "weekly training schedule",
+    (nextToken) =>
+      client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({
+        managerProfileId: String(rawProfile.id),
+        weekNumber: { eq: currentWeek },
+        nextToken,
+      }),
+  );
 
   const scheduleEntries: Array<TrainingScheduleEntry> = rawSchedules.flatMap((item) => {
     const parsed = TrainingScheduleEntrySchema.safeParse({
@@ -444,7 +458,7 @@ function ManagerDashboard() {
         : monthStartAtTwoGmt;
       timer = window.setTimeout(
         refreshSeasonReviewDueState,
-        Math.max(1, nextBoundary - current.getTime()),
+        Math.min(2_147_483_647, Math.max(1, nextBoundary - current.getTime())),
       );
     }
 
@@ -545,39 +559,31 @@ function ManagerDashboard() {
     if (typeof window === "undefined") {
       return [];
     }
-    const cached = localStorage.getItem(`rugbyteam:today-match:${profile.id}:${gmtDate}`);
-    if (!cached) {
-      return [];
-    }
-    try {
-      const parsed = todayMatchStateSchema.safeParse(JSON.parse(cached));
-      return parsed.success ? parsed.data : [];
-    } catch {
-      return [];
-    }
+    return (
+      readManagerCache(`rugbyteam:today-match:${profile.id}:${gmtDate}`, todayMatchStateSchema) ??
+      []
+    );
   });
   useEffect(() => {
     const key = `rugbyteam:today-match:${profile.id}:${gmtDate}`;
-    for (let index = localStorage.length - 1; index >= 0; index -= 1) {
-      const cachedKey = localStorage.key(index);
-      const isOldDailyMatchCache =
-        cachedKey?.startsWith("rugbyteam:today-match:") && cachedKey !== key;
-      const isOldSeasonViewCache =
-        cachedKey?.startsWith("rugbyteam:season-view:") && !cachedKey.endsWith(`:${gmtDate}`);
-      if (cachedKey !== null && (isOldDailyMatchCache || isOldSeasonViewCache)) {
-        localStorage.removeItem(cachedKey);
-      }
-    }
-    const cached = localStorage.getItem(key);
-    if (cached) {
-      try {
-        if (todayMatchStateSchema.safeParse(JSON.parse(cached)).success) {
-          return;
+    try {
+      for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+        const cachedKey = localStorage.key(index);
+        const isOldDailyMatchCache =
+          cachedKey?.startsWith("rugbyteam:today-match:") && cachedKey !== key;
+        const isOldSeasonViewCache =
+          cachedKey?.startsWith("rugbyteam:season-view:") && !cachedKey.endsWith(`:${gmtDate}`);
+        if (cachedKey !== null && (isOldDailyMatchCache || isOldSeasonViewCache)) {
+          localStorage.removeItem(cachedKey);
         }
-      } catch {
-        localStorage.removeItem(key);
       }
+    } catch {
+      // Continue without a persistent cache.
     }
+    if (readManagerCache(key, todayMatchStateSchema)) {
+      return;
+    }
+    let current = true;
     void loadAmplifyDataClient()
       .then((client) =>
         client.queries.getTodayMatchState({ managerProfileId: profile.id, gmtDate }),
@@ -591,10 +597,15 @@ function ManagerDashboard() {
           return;
         }
         const state = parsed.data;
-        setMatchState(state);
-        localStorage.setItem(key, JSON.stringify(state));
+        if (current) {
+          setMatchState(state);
+          writeManagerCache(key, state);
+        }
       })
       .catch(() => undefined);
+    return () => {
+      current = false;
+    };
   }, [gmtDate, profile.id]);
   const effectiveDailyState = useMemo(
     () =>
@@ -628,7 +639,7 @@ function ManagerDashboard() {
     : `Persisted values as of ${effectiveDailyState.gmtTime} GMT. ${effectiveDailyState.effectsNote}`;
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
+    <div className="min-h-screen bg-slate-950/45 text-slate-100">
       {seasonReviewMonth && (
         <Suspense fallback={null}>
           <SeasonReviewModal
@@ -854,7 +865,7 @@ function ManagerDashboard() {
           )}
         </main>
       ) : view === "profile" ? (
-        <Suspense fallback={<div className="fixed inset-0 z-[80] bg-slate-950" />}>
+        <Suspense fallback={null}>
           <UserProfileView
             profile={profile}
             onClose={() => {

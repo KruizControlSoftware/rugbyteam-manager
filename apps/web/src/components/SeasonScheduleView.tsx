@@ -1,3 +1,4 @@
+import { readManagerCache, writeManagerCache } from "@/lib/manager-data";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
@@ -198,16 +199,10 @@ export function SeasonScheduleView({
       // the schedule view always reads a fresh server snapshot. Standings can
       // use the existing daily cache because that screen already refreshes
       // after match completion through the authenticated route.
-      let cached: string | null = null;
-      if (displayMode !== "schedule") {
-        try {
-          cached = localStorage.getItem(cacheKey);
-        } catch {
-          // Continue with the fresh query when storage is disabled.
-        }
-      }
+      const cached =
+        displayMode === "schedule" ? undefined : readManagerCache(cacheKey, seasonViewCacheSchema);
       if (cached) {
-        payload = JSON.parse(cached);
+        payload = cached;
       } else {
         const client = await loadAmplifyDataClient();
         const { data, errors } = await client.queries.getManagerSeasonView({
@@ -219,13 +214,6 @@ export function SeasonScheduleView({
           throw new Error(errors?.[0]?.message ?? "Could not load season data.");
         }
         payload = data;
-        if (displayMode !== "schedule") {
-          try {
-            localStorage.setItem(cacheKey, JSON.stringify(data));
-          } catch {
-            // Caching standings is optional.
-          }
-        }
       }
       if (typeof payload === "string") {
         payload = JSON.parse(payload);
@@ -241,6 +229,9 @@ export function SeasonScheduleView({
         return;
       }
       const record = validatedPayload.data;
+      if (!cached && displayMode !== "schedule") {
+        writeManagerCache(cacheKey, record);
+      }
       const loadedMatches = (record.matches ?? []).flatMap((item) => {
         const parsed = ScheduledMatchFixtureSchema.safeParse({
           seasonMonth: item.seasonMonth,

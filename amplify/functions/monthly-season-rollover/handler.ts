@@ -22,6 +22,9 @@ import {
 import type { HumanClubSeed, LeagueStandingRow, PositionGroup } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/monthly-season-rollover";
 import type { Schema } from "../../data/resource";
+import { matchIndexLevel } from "../shared/match-index";
+import { listAllPages } from "../shared/list-all-pages";
+import type { PaginatedData } from "../shared/list-all-pages";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 
@@ -162,6 +165,7 @@ async function ensureMatch(input: Parameters<typeof client.models.Match.create>[
   }
   const created = await client.models.Match.create({
     ...input,
+    leagueLevel: matchIndexLevel(input),
     expiresAt: monthExpiryEpoch(String(input.seasonMonth)),
   });
   if (created.errors?.length && !(await client.models.Match.get({ id: String(input.id) })).data) {
@@ -313,7 +317,7 @@ async function ensureArchivedMatchHistory(
     managerProfileId,
     seasonMonth: String(match.seasonMonth),
     competitionType: String(match.competitionType),
-    leagueLevel: typeof match.leagueLevel === "number" ? match.leagueLevel : null,
+    leagueLevel: match.competitionType === "league" ? match.leagueLevel : null,
     cupLevel: typeof match.cupLevel === "number" ? match.cupLevel : null,
     cupRound: typeof match.cupRound === "number" ? match.cupRound : null,
     matchDateGmt: String(match.matchDateGmt),
@@ -477,36 +481,6 @@ function parseStringArray(raw: unknown): Array<string> {
     }
   }
   return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
-}
-
-type PaginatedData<T> = {
-  data: Array<T>;
-  nextToken?: string | null;
-  errors?: ReadonlyArray<{ message?: string | null }> | null;
-};
-
-async function listAllPages<T>(
-  fetchPage: (nextToken?: string) => Promise<PaginatedData<T>>,
-  failureMessage: string,
-): Promise<Array<T>> {
-  const rows: Array<T> = [];
-  let nextToken: string | undefined;
-  const seenTokens = new Set<string>();
-  do {
-    const page = await fetchPage(nextToken);
-    if (page.errors?.length) {
-      throw new Error(page.errors[0]?.message ?? failureMessage);
-    }
-    rows.push(...page.data);
-    nextToken = page.nextToken ?? undefined;
-    if (nextToken) {
-      if (seenTokens.has(nextToken)) {
-        throw new Error("Pagination returned a repeated continuation token.");
-      }
-      seenTokens.add(nextToken);
-    }
-  } while (nextToken);
-  return rows;
 }
 
 type MutationResult = { errors?: ReadonlyArray<{ message?: string | null }> | null };

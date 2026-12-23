@@ -11,11 +11,15 @@ import {
   getSeasonCalendarDates,
   hasRemainingSeasonDates,
   pickHighestPlacedBotId,
-  resolveFixtureKickoffTimeGmt,
 } from "@rugbyteam-manager/schemas";
-import type { PositionGroup } from "@rugbyteam-manager/schemas";
+import type { PositionGroup, ScheduledMatchFixture } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/initialize-first-season";
 import type { Schema } from "../../data/resource";
+import { listAllPages } from "../shared/list-all-pages";
+import { read } from "../shared/onboarding-store";
+import { prepareSquad, reserveDivision, activate } from "./admission";
+import { planTransfer } from "./transfer";
+import { matchIndexLevel } from "../shared/match-index";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 
@@ -28,28 +32,39 @@ function monthExpiryEpoch(month: string): number {
   return Math.floor(Date.UTC(Number(yearText), Number(monthText), 1) / 1000);
 }
 
-interface MatchTeamReplacementPayload {
-  id: string;
-  matchTimeGmt?: string;
-  homeTeamId?: string;
-  homeTeamName?: string;
-  homeIsBot?: boolean;
-  awayTeamId?: string;
-  awayTeamName?: string;
-  awayIsBot?: boolean;
+type Match = Schema["Match"]["type"];
+
+function fixtureKey(
+  match: Pick<Match, "competitionType" | "matchDateGmt" | "homeTeamId" | "awayTeamId">,
+) {
+  return [match.competitionType, match.matchDateGmt, match.homeTeamId, match.awayTeamId].join(":");
 }
 
-interface MatchTeamReplacementPayload {
-  id: string;
-  homeTeamId?: string;
-  homeTeamName?: string;
-  homeIsBot?: boolean;
-  awayTeamId?: string;
-  awayTeamName?: string;
-  awayIsBot?: boolean;
+async function ensureFixture(fixture: ScheduledMatchFixture, existing: Map<string, Match>) {
+  // Old first-season fixtures have generated IDs. Keep them (including any scores).
+  const key = fixtureKey(fixture);
+  if (existing.has(key)) {
+    return;
+  }
+  const id = "initial:" + key;
+  const created = await client.models.Match.create({
+    ...fixture,
+    id,
+    leagueLevel: matchIndexLevel(fixture),
+    expiresAt: monthExpiryEpoch(fixture.seasonMonth),
+  });
+  if (created.errors?.length || !created.data) {
+    const saved = await client.models.Match.get({ id });
+    if (saved.errors?.length || !saved.data || fixtureKey(saved.data) !== key) {
+      throw new Error(created.errors?.[0]?.message ?? "Could not save a season fixture.");
+    }
+  }
 }
 
-export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async (event) => {
+export const handler = (async (event: {
+  arguments: { managerProfileId?: unknown; submittedRevision?: unknown };
+  identity?: unknown;
+}) => {
   const rawId = event.arguments.managerProfileId;
   if (typeof rawId !== "string" || rawId.length === 0) {
     throw new Error("managerProfileId is required.");
@@ -57,75 +72,36 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
   const managerProfileId = rawId;
   const callerSub = getCallerSub(event);
 
-  const [
-    { data: profile },
-    { data: allProfiles },
-    { data: allBots },
-    { data: allMatches },
-    { data: allPlayers },
-  ] = await Promise.all([
-    client.models.ManagerProfile.get({ id: managerProfileId }),
-    client.models.ManagerProfile.list(),
-    client.models.BotTeam.list(),
-    client.models.Match.list(),
-    client.models.Player.list(),
-  ]);
-
-  if (!profile) {
-    throw new Error("ManagerProfile not found.");
-  }
+  const stored = await read("ManagerProfile", managerProfileId);
   if (
     !callerSub ||
-    !(profile.owner === callerSub || String(profile.owner ?? "").startsWith(`${callerSub}::`))
+    !stored ||
+    !(stored.owner?.S === callerSub || stored.owner?.S?.startsWith(callerSub + "::"))
   ) {
     throw new Error("Not authorized to initialize this manager profile.");
   }
-  if (profile.deletionDate) {
+  if (stored.deletionDate?.S) {
     throw new Error("A profile scheduled for deletion is managed as a bot.");
   }
-
-  // Idempotently assign the registration-order global ranking after onboarding.
-  const { data: existingGlobalRanking, errors: rankingLookupErrors } =
-    await client.models.GlobalRanking.get({ id: managerProfileId });
-  if (rankingLookupErrors?.length) {
-    throw new Error(rankingLookupErrors[0]?.message ?? "Could not check the global ranking.");
+  if (stored.isSquadInitialized?.BOOL) {
+    return true;
   }
-  if (!existingGlobalRanking) {
-    const rankings: Array<number> = [];
-    let rankingNextToken: string | null | undefined;
-    do {
-      const page = await client.models.GlobalRanking.list({ nextToken: rankingNextToken });
-      if (page.errors?.length) {
-        throw new Error(page.errors[0]?.message ?? "Could not read the global ranking table.");
-      }
-      rankings.push(
-        ...page.data.flatMap((entry) => (typeof entry.ranking === "number" ? [entry.ranking] : [])),
-      );
-      rankingNextToken = page.nextToken;
-    } while (rankingNextToken);
-
-    const nextRanking = rankings.length === 0 ? 1 : Math.max(...rankings) + 1;
-    const createdRanking = await client.models.GlobalRanking.create({
-      id: managerProfileId,
-      teamId: managerProfileId,
-      ranking: nextRanking,
-      delta: 0,
-      globalRankingPartition: "GLOBAL",
-    });
-    if (createdRanking.errors?.length) {
-      // Another retry may have completed the same team's insert while this call was running.
-      const { data: racedRanking, errors: racedLookupErrors } =
-        await client.models.GlobalRanking.get({ id: managerProfileId });
-      if (racedLookupErrors?.length || !racedRanking) {
-        throw new Error(
-          racedLookupErrors?.[0]?.message ??
-            createdRanking.errors[0]?.message ??
-            "Could not assign a global ranking.",
-        );
-      }
-    }
-  }
-
+  const roster = await listAllPages(
+    (nextToken) =>
+      client.models.Player.listPlayersByManagerProfileId({ managerProfileId, nextToken }),
+    "Could not load the locked squad.",
+  );
+  const playerWrites = prepareSquad(
+    stored,
+    event.arguments.submittedRevision,
+    roster,
+    new Date().toISOString(),
+  );
+  const profile = {
+    id: managerProfileId,
+    teamName: stored.teamName?.S,
+    preferredMatchTimeGmt: stored.preferredMatchTimeGmt?.S,
+  };
   const now = new Date();
   const todayGmtDate = now.toISOString().slice(0, 10); // 'YYYY-MM-DD'
   const seasonMonth = todayGmtDate.slice(0, 7); // 'YYYY-MM'
@@ -133,23 +109,48 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
   const year = Number(yearStr ?? 2026);
   const month1To12 = Number(monthStr ?? 12);
 
-  // Idempotency guard: if this manager already has active season matches or was already placed this month
-  const managerSeasonMatches = allMatches.filter(
-    (m) =>
-      String(m.seasonMonth ?? "") === seasonMonth &&
-      (String(m.homeTeamId ?? "") === managerProfileId ||
-        String(m.awayTeamId ?? "") === managerProfileId),
-  );
-  if (managerSeasonMatches.length > 0) {
-    const hasLeagueFixture = managerSeasonMatches.some((m) => m.competitionType === "league");
-    const hasCupFixture = managerSeasonMatches.some((m) => m.competitionType === "cup");
-    if (hasLeagueFixture && hasCupFixture) {
-      return true;
-    }
-    throw new Error("Season initialization is incomplete; administrator recovery is required.");
+  if (stored.lastMonthlyRolloverMonth?.S === seasonMonth) {
+    // A previous client may have finished the season but lost its activation response.
+    return activate(stored, seasonMonth, Number(stored.leagueLevel.N), playerWrites);
   }
-  if (profile.lastMonthlyRolloverMonth === seasonMonth) {
-    return true;
+
+  const [allProfiles, seasonBots, seasonMatches] = await Promise.all([
+    listAllPages(
+      (nextToken) => client.models.ManagerProfile.list({ nextToken }),
+      "Could not load teams.",
+    ),
+    listAllPages(
+      (nextToken) => client.models.BotTeam.listBotsBySeasonAndLeague({ seasonMonth, nextToken }),
+      "Could not load season bots.",
+    ),
+    listAllPages(
+      (nextToken) =>
+        client.models.Match.listMatchesBySeasonAndCompetition({ seasonMonth, nextToken }),
+      "Could not load season fixtures.",
+    ),
+  ]);
+  const managerFixtures = seasonMatches.filter(
+    (m) =>
+      (m.competitionType === "league" || m.competitionType === "cup") &&
+      (m.homeTeamId === managerProfileId || m.awayTeamId === managerProfileId),
+  );
+  // Only resume a division created for this manager. Never mistake an interrupted
+  // first season for a new registration and replace one of this same team's bots.
+  const botPrefix = `initial-${seasonMonth}-${managerProfileId}-bot-`;
+  const seededBots = seasonBots.filter((bot) => bot.id.startsWith(botPrefix));
+  const levels = [
+    ...(stored.setupMonth?.S === seasonMonth ? [Number(stored.setupLevel.N)] : []),
+    ...managerFixtures.map((m) => (m.competitionType === "league" ? m.leagueLevel : m.cupLevel)),
+    ...seededBots.map((b) => b.leagueLevel),
+  ];
+  const resumeLevel = levels.length ? Number(levels[0]) : undefined;
+  if (
+    resumeLevel !== undefined &&
+    (!Number.isInteger(resumeLevel) ||
+      resumeLevel < 1 ||
+      levels.some((level) => level !== resumeLevel))
+  ) {
+    throw new Error("Could not verify the division for the existing fixtures.");
   }
 
   const humanTeamName = String(profile.teamName ?? "Club");
@@ -164,8 +165,6 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
     );
   }
 
-  const seasonBots = allBots.filter((b) => String(b.seasonMonth ?? "") === seasonMonth);
-  const seasonMatches = allMatches.filter((m) => String(m.seasonMonth ?? "") === seasonMonth);
   const activeHumans = allProfiles.filter(
     (p) => p.isSquadInitialized && String(p.id) !== managerProfileId,
   );
@@ -180,7 +179,11 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
   }
 
   // Step 1: Search from lowest league level (highest number) up to Level 1 for a bot to replace
-  for (let lvl = maxExistingLevel; lvl >= 1; lvl -= 1) {
+  for (let lvl = resumeLevel ? 0 : maxExistingLevel; lvl >= 1; lvl -= 1) {
+    // A legacy or newly reserved division is private until its first club activates.
+    if (!activeHumans.some((p) => p.leagueLevel === lvl)) {
+      continue;
+    }
     const botsInLvl = seasonBots.filter((b) => Number(b.leagueLevel ?? 1) === lvl);
     if (botsInLvl.length === 0) {
       continue;
@@ -205,90 +208,21 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
       continue;
     }
 
-    // Transfer all remaining scheduled matches (league & cup) from targetBotId to the new human team
-    for (const m of seasonMatches) {
-      if (m.status !== "scheduled") {
-        continue;
-      }
-      const isHomeBot = String(m.homeTeamId ?? "") === targetBotId;
-      const isAwayBot = String(m.awayTeamId ?? "") === targetBotId;
-      if (!isHomeBot && !isAwayBot) {
-        continue;
-      }
-
-      const updatePayload: MatchTeamReplacementPayload = {
-        id: String(m.id),
-      };
-
-      const nextHomeIsBot = isHomeBot ? false : Boolean(m.homeIsBot);
-      const nextAwayIsBot = isAwayBot ? false : Boolean(m.awayIsBot);
-      const nextHomeId = isHomeBot ? managerProfileId : String(m.homeTeamId ?? "");
-      const nextAwayId = isAwayBot ? managerProfileId : String(m.awayTeamId ?? "");
-
-      if (isHomeBot) {
-        updatePayload.homeTeamId = managerProfileId;
-        updatePayload.homeTeamName = humanTeamName;
-        updatePayload.homeIsBot = false;
-      }
-
-      if (isAwayBot) {
-        updatePayload.awayTeamId = managerProfileId;
-        updatePayload.awayTeamName = humanTeamName;
-        updatePayload.awayIsBot = false;
-      }
-
-      // Only update kick-off time for matches starting tomorrow or later
-      if (String(m.matchDateGmt ?? "") > todayGmtDate) {
-        updatePayload.matchTimeGmt = resolveFixtureKickoffTimeGmt({
-          homeIsBot: nextHomeIsBot,
-          homePreferredTimeGmt: preferredTimeByHumanId.get(nextHomeId),
-          awayIsBot: nextAwayIsBot,
-          awayPreferredTimeGmt: preferredTimeByHumanId.get(nextAwayId),
-        });
-      }
-
-      const updatedMatch = await client.models.Match.update(updatePayload);
-      if (updatedMatch.errors?.length) {
-        throw new Error(updatedMatch.errors[0]?.message ?? "Could not assign the fixture.");
-      }
-    }
-
-    // Delete replaced bot team and assign leagueLevel on ManagerProfile
-    const replacements = await Promise.all([
-      client.models.BotTeam.delete({ id: targetBotId }),
-      client.models.ManagerProfile.update({
-        id: managerProfileId,
-        leagueLevel: lvl,
-        lastMonthlyRolloverMonth: seasonMonth,
-      }),
-    ]);
-    const replacementError = replacements.find((result) => result.errors?.length);
-    if (replacementError?.errors?.length) {
-      throw new Error(
-        replacementError.errors[0]?.message ?? "Could not finish division assignment.",
-      );
-    }
-
-    return true;
+    const transfer = await planTransfer(
+      targetBotId,
+      lvl,
+      todayGmtDate,
+      managerProfileId,
+      humanTeamName,
+      preferredTimeByHumanId,
+    );
+    return activate(stored, seasonMonth, lvl, playerWrites, transfer);
   }
 
-  // Step 2: No bot teams exist in any existing league -> create new league level (maxExistingLevel + 1, or 1 for first user)
-  const newLeagueLevel = maxExistingLevel + 1;
-
-  // Late-month safeguard: if all championship & cup dates for this month have already passed,
-  // assign leagueLevel without scheduling season matches (user can play friendly matches until the 1st)
+  const newLeagueLevel =
+    resumeLevel ?? (await reserveDivision(stored, seasonMonth, maxExistingLevel));
   if (!hasRemainingSeasonDates(year, month1To12, todayGmtDate)) {
-    const updatedProfile = await client.models.ManagerProfile.update({
-      id: managerProfileId,
-      leagueLevel: newLeagueLevel,
-      lastMonthlyRolloverMonth: seasonMonth,
-    });
-    if (updatedProfile.errors?.length) {
-      throw new Error(
-        updatedProfile.errors[0]?.message ?? "Could not assign the manager's division.",
-      );
-    }
-    return true;
+    return activate(stored, seasonMonth, newLeagueLevel, playerWrites);
   }
 
   // Use active (15 starters + 10 replacements) human players in this division. If
@@ -304,6 +238,20 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
     targetDivisionHumans.length >= 2
       ? targetDivisionHumans
       : boundsProfiles.filter((p) => Number(p.leagueLevel ?? 1) >= newLeagueLevel);
+  const allPlayers = (
+    await Promise.all(
+      selectedBoundsProfiles.map((p) =>
+        listAllPages(
+          (nextToken) =>
+            client.models.Player.listPlayersByManagerProfileId({
+              managerProfileId: p.id,
+              nextToken,
+            }),
+          "Could not load division players.",
+        ),
+      ),
+    )
+  ).flat();
   const humanPlayerBounds = allPlayers
     .filter(
       (p) =>
@@ -332,14 +280,37 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
       };
     });
 
-  // Seed 10 bot teams for the new league level
+  // Recover the original numeric seed order, independent of how pages were returned.
+  const divisionBots = seasonBots.filter((bot) => bot.leagueLevel === newLeagueLevel);
+  const byName = new Map(divisionBots.map((bot) => [bot.name, bot]));
+  const expectedNames = Array.from(
+    { length: 10 },
+    (_, i) => `Division ${newLeagueLevel} XV #${i + 1}`,
+  );
+  if (
+    resumeLevel &&
+    (activeHumans.some((p) => p.leagueLevel === newLeagueLevel) ||
+      byName.size !== divisionBots.length ||
+      divisionBots.some((b) => typeof b.name !== "string" || !expectedNames.includes(b.name)) ||
+      (divisionBots.length !== 10 &&
+        (seededBots.length !== divisionBots.length ||
+          (!seededBots.length && stored.setupMonth?.S !== seasonMonth))))
+  ) {
+    throw new Error("Could not safely resume the existing division.");
+  }
   const createdBots: Array<{ id: string; name: string; isBot: boolean }> = [];
 
-  for (let i = 1; i <= 10; i += 1) {
-    const botName = `Division ${newLeagueLevel} XV #${i}`;
+  for (const [index, botName] of expectedNames.entries()) {
+    const previous = byName.get(botName);
+    if (previous) {
+      createdBots.push({ id: previous.id, name: botName, isBot: true });
+      continue;
+    }
+    const i = index + 1;
     const roster = generateBotRosterFromHumanBounds(humanPlayerBounds, i);
 
     const { data: botRecord, errors: botErrors } = await client.models.BotTeam.create({
+      id: botPrefix + i,
       seasonMonth,
       leagueLevel: newLeagueLevel,
       name: botName,
@@ -347,7 +318,16 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
       expiresAt: monthExpiryEpoch(seasonMonth),
     });
     if (botErrors?.length || !botRecord) {
-      throw new Error(botErrors?.[0]?.message ?? `Could not create bot team ${botName}.`);
+      const existing = await client.models.BotTeam.get({ id: botPrefix + i });
+      if (
+        existing.errors?.length ||
+        existing.data?.name !== botName ||
+        existing.data.leagueLevel !== newLeagueLevel
+      ) {
+        throw new Error("Could not verify an existing bot team.");
+      }
+      createdBots.push({ id: botPrefix + i, name: botName, isBot: true });
+      continue;
     }
     createdBots.push({ id: String(botRecord.id), name: botName, isBot: true });
   }
@@ -370,16 +350,6 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
 
   const upcomingLeagueFixtures = allLeagueFixtures.filter((f) => f.matchDateGmt >= todayGmtDate);
 
-  for (const fixture of upcomingLeagueFixtures) {
-    const created = await client.models.Match.create({
-      ...fixture,
-      expiresAt: monthExpiryEpoch(seasonMonth),
-    });
-    if (created.errors?.length || !created.data) {
-      throw new Error(created.errors?.[0]?.message ?? "Could not create a league fixture.");
-    }
-  }
-
   // Schedule initial cup bracket for this new division based on remaining Saturdays
   const remainingSaturdays = getRemainingSaturdaysInMonth(year, month1To12, todayGmtDate);
 
@@ -390,30 +360,33 @@ export const handler: Schema["initializeFirstSeason"]["functionHandler"] = async
     remainingSaturdays,
   });
 
-  for (const fixture of cupFixtures) {
-    const created = await client.models.Match.create({
-      ...fixture,
-      cupLevel: newLeagueLevel,
-      expiresAt: monthExpiryEpoch(seasonMonth),
-    });
-    if (created.errors?.length || !created.data) {
-      throw new Error(created.errors?.[0]?.message ?? "Could not create a cup fixture.");
+  const expected = new Set([...upcomingLeagueFixtures, ...cupFixtures].map(fixtureKey));
+  const existing = new Map<string, Match>();
+  for (const match of seasonMatches) {
+    if (String(match.matchDateGmt) < todayGmtDate) {
+      continue;
     }
+    const sameDivision =
+      (match.competitionType === "league" && match.leagueLevel === newLeagueLevel) ||
+      (match.competitionType === "cup" && match.cupLevel === newLeagueLevel);
+    if (!sameDivision) {
+      continue;
+    }
+    const key = fixtureKey(match);
+    if (!expected.has(key) || existing.has(key)) {
+      throw new Error("The existing fixtures do not match the first-season schedule.");
+    }
+    existing.set(key, match);
+  }
+  for (const fixture of upcomingLeagueFixtures) {
+    await ensureFixture(fixture, existing);
+  }
+  for (const fixture of cupFixtures) {
+    await ensureFixture({ ...fixture, cupLevel: newLeagueLevel }, existing);
   }
 
-  const updatedProfile = await client.models.ManagerProfile.update({
-    id: managerProfileId,
-    leagueLevel: newLeagueLevel,
-    lastMonthlyRolloverMonth: seasonMonth,
-  });
-  if (updatedProfile.errors?.length) {
-    throw new Error(
-      updatedProfile.errors[0]?.message ?? "Could not assign the manager's division.",
-    );
-  }
-
-  return true;
-};
+  return activate(stored, seasonMonth, newLeagueLevel, playerWrites);
+}) satisfies Schema["initializeFirstSeason"]["functionHandler"];
 
 function getCallerSub(value: unknown): string | undefined {
   if (typeof value !== "object" || value === null || !("identity" in value)) {

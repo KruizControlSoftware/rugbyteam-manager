@@ -94,7 +94,7 @@ export const handler: Schema["getManagerSeasonView"]["functionHandler"] = async 
       id: String(match.id),
       seasonMonth: match.seasonMonth,
       competitionType: match.competitionType,
-      leagueLevel: match.leagueLevel,
+      leagueLevel: match.competitionType === "league" ? match.leagueLevel : null,
       cupLevel: match.cupLevel,
       cupRound: match.cupRound,
       matchDateGmt: match.matchDateGmt,

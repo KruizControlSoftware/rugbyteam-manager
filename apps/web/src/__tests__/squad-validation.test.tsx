@@ -75,7 +75,7 @@ test("only a complete squad outside an edit can open the permanent lock dialog",
       age: 18,
     }),
   );
-  const trigger = /<button[^>]*>Lock 35 Players &amp; Proceed to Team Chemistry<\/button>/;
+  const trigger = /<button[^>]*>Lock 35 Players &amp; Proceed to Team Skills<\/button>/;
   expect(renderSquad(players.slice(0, 34), null)).not.toMatch(trigger);
   const ready = renderSquad(players, null).match(trigger)?.[0];
   expect(ready).toContain('aria-haspopup="dialog"');

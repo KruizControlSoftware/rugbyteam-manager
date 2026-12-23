@@ -814,7 +814,7 @@ async function createHistory(match: Schema["Match"]["type"], teamId: string, isH
     managerProfileId: teamId,
     seasonMonth: String(match.seasonMonth),
     competitionType: String(match.competitionType),
-    leagueLevel: match.leagueLevel,
+    leagueLevel: match.competitionType === "league" ? match.leagueLevel : null,
     cupLevel: match.cupLevel,
     cupRound: match.cupRound,
     matchDateGmt: String(match.matchDateGmt),

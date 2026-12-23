@@ -1,6 +1,8 @@
 import "@/lib/amplify-config";
 import { HeadContent, Navigate, Scripts, createRootRouteWithContext } from "@tanstack/react-router";
 import { TooltipProvider } from "../components/ui/tooltip";
+import { ManagerDataError } from "@/lib/manager-data";
+import { Button } from "@/components/ui/button";
 
 import appCss from "../styles.css?url";
 
@@ -35,8 +37,30 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
     ],
   }),
   notFoundComponent: () => <Navigate to="/" replace />,
+  errorComponent: PageLoadError,
   shellComponent: RootDocument,
 });
+
+export function PageLoadError({ error }: { error: unknown }) {
+  return (
+    <main className="grid min-h-dvh place-items-center p-4">
+      <section
+        role="alert"
+        className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-950/95 p-6 text-slate-100 shadow-xl"
+      >
+        <h1 className="text-xl font-semibold">Unable to load this page</h1>
+        <p className="my-4 text-sm text-slate-200">
+          {error instanceof ManagerDataError
+            ? error.message
+            : "Please check your connection and reload this page to try again."}
+        </p>
+        <Button type="button" onClick={() => window.location.reload()}>
+          Reload
+        </Button>
+      </section>
+    </main>
+  );
+}
 
 export function RootDocument({ children }: { children: React.ReactNode }) {
   return (

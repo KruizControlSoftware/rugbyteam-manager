@@ -4,6 +4,7 @@ import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtim
 import { DEFAULT_MATCH_TIME_GMT, resolveFixtureKickoffTimeGmt } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/weekly-cup-draw";
 import type { Schema } from "../../data/resource";
+import { matchIndexLevel } from "../shared/match-index";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 Amplify.configure(resourceConfig, libraryOptions);
@@ -40,6 +41,7 @@ async function ensureFixture(
   }
   const created = await client.models.Match.create({
     ...input,
+    leagueLevel: matchIndexLevel(input),
     expiresAt: monthExpiryEpoch(String(input.seasonMonth)),
   });
   if (created.errors?.length && !(await client.models.Match.get({ id: String(input.id) })).data) {

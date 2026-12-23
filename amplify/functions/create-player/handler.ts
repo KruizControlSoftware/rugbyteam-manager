@@ -4,189 +4,209 @@ import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtim
 import type { Schema } from "../../data/resource";
 import {
   CreatePlayerInputSchema,
-  VirtualPlayerSchema,
+  MAX_ACTIVE_PLAYERS,
+  TOTAL_INITIAL_SQUAD_SIZE,
   calculateInitialPointsSpent,
   getInitialTrainingPointsPool,
 } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/create-player";
+import { listAllPages } from "../shared/list-all-pages";
+import {
+  commit,
+  fieldsForUpdate,
+  guardDeletion,
+  key,
+  notDeleting,
+  read,
+  table,
+  valueOf,
+} from "../shared/onboarding-store";
+import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 
-function requireOwner(owner: unknown): string {
-  if (typeof owner !== "string") {
-    throw new Error("The player owner value is missing or invalid.");
+const conflict =
+  "The squad has changed. Reload this window to check the saved players before continuing.";
+
+async function savedPlayer(id: string, owner: string, managerProfileId: string) {
+  const { data, errors } = await client.models.Player.get({ id });
+  if (
+    errors?.length ||
+    !data ||
+    data.owner !== owner ||
+    data.managerProfileId !== managerProfileId
+  ) {
+    throw new Error(conflict);
   }
-  return owner;
+  return { ...data, owner };
 }
 
-export const handler: Schema["createCustomPlayer"]["functionHandler"] = async (event) => {
+export const handler = (async (event: {
+  identity?: unknown;
+  arguments: Parameters<Schema["createCustomPlayer"]["functionHandler"]>[0]["arguments"];
+}) => {
   const identity = event.identity;
-  if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
+  if (
+    !identity ||
+    typeof identity !== "object" ||
+    !("sub" in identity) ||
+    typeof identity.sub !== "string" ||
+    !identity.sub
+  ) {
     throw new Error("Unauthorized");
   }
-
-  const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
-    id: String(event.arguments.managerProfileId),
-  });
-  if (profileErrors?.length) {
-    throw new Error(profileErrors[0]?.message ?? "Could not verify the manager profile.");
+  const { managerProfileId, expectedCount, expectedDraft, playerId } = event.arguments;
+  if (
+    typeof managerProfileId !== "string" ||
+    typeof expectedCount !== "number" ||
+    typeof expectedDraft !== "string" ||
+    (playerId !== undefined && playerId !== null && typeof playerId !== "string")
+  ) {
+    throw new Error(conflict);
+  }
+  const profile = await read("ManagerProfile", managerProfileId);
+  const owner = profile?.owner?.S;
+  if (!owner || !(owner === identity.sub || owner.startsWith(identity.sub + "::"))) {
+    throw new Error("Not authorized to save this player.");
   }
   if (
-    !profile ||
-    !(profile.owner === identity.sub || String(profile.owner ?? "").startsWith(`${identity.sub}::`))
+    profile?.deletionDate?.S ||
+    profile?.isPlayersLocked?.BOOL ||
+    profile?.isSquadInitialized?.BOOL
   ) {
-    throw new Error("Not authorized to create a player for this manager profile.");
+    throw new Error("This squad is no longer editable.");
   }
-  const { data: deletionRun, errors: deletionErrors } = await client.models.ProfileDeletionRun.get({
-    id: String(profile.id),
-  });
-  if (deletionErrors?.length) {
-    throw new Error(deletionErrors[0]?.message ?? "Could not verify profile deletion state.");
-  }
-  if (deletionRun || profile.deletionDate) {
-    throw new Error("This manager profile is being deleted.");
+  const input = CreatePlayerInputSchema.parse(event.arguments);
+  if (
+    !Number.isInteger(expectedCount) ||
+    expectedCount < 0 ||
+    expectedCount > TOTAL_INITIAL_SQUAD_SIZE ||
+    (!playerId &&
+      (expectedCount === TOTAL_INITIAL_SQUAD_SIZE ||
+        input.status !== (expectedCount < MAX_ACTIVE_PLAYERS ? "active" : "youth")))
+  ) {
+    throw new Error(conflict);
   }
 
-  const validatedInput = CreatePlayerInputSchema.parse(event.arguments);
-  const pool = getInitialTrainingPointsPool(validatedInput.status, validatedInput.age);
-  const pointsSpent = calculateInitialPointsSpent(validatedInput);
-  const remainingPoints = pool - pointsSpent;
-
-  const player = VirtualPlayerSchema.parse({
-    id: crypto.randomUUID(),
-    ...validatedInput,
-    aggression: 75,
-    energy: 100,
-    morale: 0,
-    managerAttunement: 50,
-    availableTrainingPoints: remainingPoints,
-  });
-
-  const playerId = event.arguments.playerId;
-  if (typeof playerId === "string" && playerId.length > 0) {
-    const { data: existing, errors: existingErrors } = await client.models.Player.get({
-      id: playerId,
-    });
-    if (existingErrors?.length) {
-      throw new Error(existingErrors[0]?.message ?? "Could not load player for editing.");
-    }
-    if (
-      !existing ||
-      String(existing.managerProfileId) !== String(profile.id) ||
-      !(
-        existing.owner === identity.sub ||
-        String(existing.owner ?? "").startsWith(`${identity.sub}::`)
+  // A slot, unlike the player name or a per-click UUID, survives lost replies and independent tabs.
+  const id = playerId || "initial-" + managerProfileId + "-" + expectedCount;
+  const balance =
+    getInitialTrainingPointsPool(input.status, input.age) - calculateInitialPointsSpent(input);
+  const fields = Object.fromEntries(
+    Object.entries({ ...input, availableTrainingPoints: balance }).map(([name, value]) => [
+      name,
+      valueOf(value),
+    ]),
+  );
+  async function alreadySaved() {
+    const row = await read("Player", id);
+    return (
+      row !== undefined &&
+      row.owner?.S === owner &&
+      row?.managerProfileId?.S === managerProfileId &&
+      Object.entries(fields).every(
+        ([name, value]) => JSON.stringify(row[name]) === JSON.stringify(value),
       )
+    );
+  }
+  if (!playerId && (await alreadySaved())) {
+    return savedPlayer(id, owner, managerProfileId);
+  }
+  if (!expectedDraft || profile?.onboardingPlayerDraft?.S !== expectedDraft) {
+    throw new Error(conflict);
+  }
+  // Bootstrap previously started squads once. Subsequent writes use the transactional count.
+  if (!profile.rosterCount) {
+    const existing = await listAllPages(
+      (nextToken) =>
+        client.models.Player.listPlayersByManagerProfileId({ managerProfileId, nextToken }),
+      conflict,
+    );
+    if (
+      existing.length !== expectedCount ||
+      existing.filter((p) => p.status === "active").length !==
+        Math.min(expectedCount, MAX_ACTIVE_PLAYERS)
     ) {
-      throw new Error("Not authorized to edit this player.");
+      throw new Error(conflict);
     }
-    const { data: editDeletionRun, errors: editDeletionErrors } =
-      await client.models.ProfileDeletionRun.get({ id: String(profile.id) });
-    if (editDeletionErrors?.length) {
-      throw new Error(editDeletionErrors[0]?.message ?? "Could not verify profile deletion state.");
-    }
-    if (editDeletionRun || profile.deletionDate) {
-      throw new Error("This manager profile is being deleted.");
-    }
-    const updated = await client.models.Player.update({
-      id: playerId,
-      name: player.name,
-      status: player.status,
-      positionGroup: player.positionGroup,
-      templatePosition: player.templatePosition,
-      templateApplied: player.templateApplied,
-      age: player.age,
-      constitution: player.constitution,
-      height: player.height,
-      strength: player.strength,
-      speed: player.speed,
-      agility: player.agility,
-      stamina: player.stamina,
-      handling: player.handling,
-      tackling: player.tackling,
-      rucking: player.rucking,
-      kicking: player.kicking,
-      vision: player.vision,
-      composure: player.composure,
-      discipline: player.discipline,
-      availableTrainingPoints: remainingPoints,
-    });
-    if (updated.errors?.length || !updated.data) {
-      throw new Error(updated.errors?.[0]?.message ?? "Could not update player.");
-    }
-    const [profileAfterUpdate, deletionAfterUpdate] = await Promise.all([
-      client.models.ManagerProfile.get({ id: String(profile.id) }),
-      client.models.ProfileDeletionRun.get({ id: String(profile.id) }),
-    ]);
-    if (profileAfterUpdate.errors?.length || deletionAfterUpdate.errors?.length) {
-      throw new Error(
-        profileAfterUpdate.errors?.[0]?.message ??
-          deletionAfterUpdate.errors?.[0]?.message ??
-          "Could not verify profile deletion state.",
-      );
-    }
-    if (!profileAfterUpdate.data || deletionAfterUpdate.data) {
-      const cleanup = await client.models.Player.delete({ id: playerId });
-      if (cleanup.errors?.length) {
-        throw new Error(cleanup.errors[0]?.message ?? "Could not clean a player during deletion.");
+  }
+  const now = { S: new Date().toISOString() };
+  const update = fieldsForUpdate({ ...fields, updatedAt: now });
+  const playerWrite: TransactWriteItem = playerId
+    ? {
+        Update: {
+          TableName: table("Player"),
+          Key: key(id),
+          ...update,
+          ConditionExpression:
+            "#owner = :owner AND managerProfileId = :club AND #status = :status AND age = :age",
+          ExpressionAttributeNames: {
+            ...update.ExpressionAttributeNames,
+            "#owner": "owner",
+            "#status": "status",
+          },
+          ExpressionAttributeValues: {
+            ...update.ExpressionAttributeValues,
+            ":owner": { S: owner },
+            ":club": { S: managerProfileId },
+            ":status": fields.status,
+            ":age": fields.age,
+          },
+        },
       }
-      throw new Error("This manager profile is being deleted.");
+    : {
+        Put: {
+          TableName: table("Player"),
+          ConditionExpression: "attribute_not_exists(id)",
+          Item: {
+            ...key(id),
+            ...fields,
+            owner: { S: owner },
+            managerProfileId: { S: managerProfileId },
+            playerPartition: { S: "GLOBAL" },
+            aggression: { N: "75" },
+            energy: { N: "100" },
+            morale: { N: "0" },
+            managerAttunement: { N: "50" },
+            playerSynergies: { M: {} },
+            createdAt: now,
+            updatedAt: now,
+            __typename: { S: "Player" },
+          },
+        },
+      };
+  try {
+    await commit([
+      guardDeletion(managerProfileId),
+      {
+        Update: {
+          TableName: table("ManagerProfile"),
+          Key: key(managerProfileId),
+          UpdateExpression: "SET rosterCount = :next, updatedAt = :now",
+          ConditionExpression:
+            "#owner = :owner AND " +
+            notDeleting +
+            " AND (attribute_not_exists(isPlayersLocked) OR isPlayersLocked = :no) AND isSquadInitialized = :no AND onboardingPlayerDraft = :draft AND (attribute_not_exists(rosterCount) OR rosterCount = :count)",
+          ExpressionAttributeNames: { "#owner": "owner" },
+          ExpressionAttributeValues: {
+            ":next": valueOf(expectedCount + (playerId ? 0 : 1)),
+            ":count": valueOf(expectedCount),
+            ":now": now,
+            ":owner": { S: owner },
+            ":no": { BOOL: false },
+            ":draft": { S: expectedDraft },
+            ":nullType": { S: "NULL" },
+          },
+        },
+      },
+      playerWrite,
+    ]);
+  } catch (error) {
+    if (!(await alreadySaved())) {
+      throw new Error(conflict, { cause: error });
     }
-    return { ...updated.data, owner: requireOwner(updated.data.owner) };
   }
-
-  const created = await client.models.Player.create({
-    id: player.id,
-    owner: String(profile.owner ?? identity.sub),
-    managerProfileId: String(profile.id),
-    name: player.name,
-    status: player.status,
-    positionGroup: player.positionGroup,
-    templatePosition: player.templatePosition,
-    templateApplied: player.templateApplied,
-    age: player.age,
-    constitution: player.constitution,
-    height: player.height,
-    strength: player.strength,
-    speed: player.speed,
-    agility: player.agility,
-    stamina: player.stamina,
-    handling: player.handling,
-    tackling: player.tackling,
-    rucking: player.rucking,
-    kicking: player.kicking,
-    vision: player.vision,
-    composure: player.composure,
-    discipline: player.discipline,
-    aggression: player.aggression,
-    energy: player.energy,
-    morale: player.morale,
-    availableTrainingPoints: player.availableTrainingPoints,
-    managerAttunement: 50,
-    playerSynergies: JSON.stringify({}),
-  });
-  if (created.errors?.length || !created.data) {
-    throw new Error(created.errors?.[0]?.message ?? "Could not create player.");
-  }
-  const [profileAfterCreate, deletionAfterCreate] = await Promise.all([
-    client.models.ManagerProfile.get({ id: String(profile.id) }),
-    client.models.ProfileDeletionRun.get({ id: String(profile.id) }),
-  ]);
-  if (profileAfterCreate.errors?.length || deletionAfterCreate.errors?.length) {
-    const cleanup = await client.models.Player.delete({ id: player.id });
-    if (cleanup.errors?.length) {
-      throw new Error(cleanup.errors[0]?.message ?? "Could not roll back player creation.");
-    }
-    throw new Error("Could not confirm the manager profile is still active.");
-  }
-  if (!profileAfterCreate.data || deletionAfterCreate.data) {
-    const cleanup = await client.models.Player.delete({ id: player.id });
-    if (cleanup.errors?.length) {
-      throw new Error(cleanup.errors[0]?.message ?? "Could not roll back player creation.");
-    }
-    throw new Error("This manager profile is being deleted.");
-  }
-  return { ...created.data, owner: requireOwner(created.data.owner) };
-};
+  return savedPlayer(id, owner, managerProfileId);
+}) satisfies Schema["createCustomPlayer"]["functionHandler"];

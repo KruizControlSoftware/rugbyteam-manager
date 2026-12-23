@@ -263,7 +263,7 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
 
   return (
     <section
-      className="fixed inset-0 z-[80] flex h-[100dvh] flex-col bg-slate-950 text-slate-100"
+      className="fixed inset-0 z-[80] flex h-[100dvh] flex-col bg-slate-950/70 text-slate-100"
       role="dialog"
       aria-modal="true"
       aria-labelledby="user-profile-title"

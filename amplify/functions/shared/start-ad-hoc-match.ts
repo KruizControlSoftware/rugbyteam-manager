@@ -2,6 +2,7 @@ import type { SFNClient } from "@aws-sdk/client-sfn";
 import { StartExecutionCommand } from "@aws-sdk/client-sfn";
 import type { generateClient } from "aws-amplify/data";
 import type { Schema } from "../../data/resource";
+import { matchIndexLevel } from "./match-index";
 
 type BackendDataClient = ReturnType<typeof generateClient<Schema>>;
 type AdHocMatchInput = Omit<Schema["Match"]["type"], "createdAt" | "updatedAt">;
@@ -69,6 +70,7 @@ export async function startAdHocMatch(
 
   const created = await client.models.Match.create({
     ...input,
+    leagueLevel: matchIndexLevel(input),
     status: "live",
     liveStartedAtIso: new Date().toISOString(),
     // Keep a match that starts just before month rollover long enough to finish.
