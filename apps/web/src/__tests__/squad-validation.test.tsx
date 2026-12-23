@@ -263,3 +263,9 @@ test("editing requires a name and a selected position", () => {
   expect(html).toContain('aria-describedby="wizard-name-error"');
   expect(html).toMatch(/<button[^>]*type="submit"[^>]*disabled[^>]*>Save Changes/);
 });
+
+test("Generate All precedes the A-side counter and disappears once a player is saved", () => {
+  const html = renderSquad([], null);
+  expect(html).toMatch(/<button[^>]*bg-green-700[^>]*>Generate All<\/button>.*>A-side</);
+  expect(renderDraft("Saved Player", true)).not.toContain("Generate All");
+});

@@ -1,3 +1,10 @@
+import {
+  matchInstant,
+  localClock,
+  localDateTime,
+  kickoffOptions,
+  kickoffChangeDate,
+} from "@/lib/local-time";
 import { readManagerCache, writeManagerCache } from "@/lib/manager-data";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
@@ -11,20 +18,15 @@ import {
 import type { LeagueStandingRow, ScheduledMatchFixture } from "@rugbyteam-manager/schemas";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
-const KICKOFF_TIME_OPTIONS_GMT = Array.from(
-  { length: 23 },
-  (_, hour) => `${String(hour + 1).padStart(2, "0")}:00`,
-);
-
 const seasonViewCacheSchema = z.object({
   matches: z.array(
     z.object({
       id: z.unknown(),
       seasonMonth: z.unknown(),
       competitionType: z.unknown(),
-      leagueLevel: z.unknown(),
-      cupLevel: z.unknown(),
-      cupRound: z.unknown(),
+      leagueLevel: z.unknown().optional(),
+      cupLevel: z.unknown().optional(),
+      cupRound: z.unknown().optional(),
       matchDateGmt: z.unknown(),
       matchTimeGmt: z.unknown(),
       homeTeamId: z.unknown(),
@@ -38,8 +40,8 @@ const seasonViewCacheSchema = z.object({
       initiatorFriendlySlot: z.unknown().optional(),
       initiatorFriendlyWeek: z.unknown().optional(),
       liveStartedAtIso: z.unknown().optional(),
-      homeScore: z.unknown(),
-      awayScore: z.unknown(),
+      homeScore: z.unknown().optional(),
+      awayScore: z.unknown().optional(),
       status: z.unknown(),
     }),
   ),
@@ -70,7 +72,7 @@ export interface ArchivedSeasonItem {
 }
 
 export interface SeasonScheduleViewProps {
-  displayMode: "schedule" | "leaderboard";
+  displayMode: "schedule" | "leaderboard" | "home";
   myTeamId: string;
   currentLeagueLevel: number;
   seasonMonth: string;
@@ -152,11 +154,10 @@ export function SeasonScheduleView({
       ? selectedTimeState.value
       : persistedPreferredTime;
 
+  const changeDate = kickoffChangeDate();
   function showKickoffTimingNotice() {
     setKickoffTimingNotice(
-      new Date().getUTCDay() === 0
-        ? "If you change the preferred start time on Sundays, that new start time will only come into effect after the next week has finished and not as of tomorrow."
-        : "If you change the preferred start time now, that new start time will only come into effect after this week has finished.",
+      `Changes made now apply on ${localDateTime(changeDate)}. Existing fixtures keep their scheduled times.`,
     );
   }
 
@@ -200,7 +201,9 @@ export function SeasonScheduleView({
       // use the existing daily cache because that screen already refreshes
       // after match completion through the authenticated route.
       const cached =
-        displayMode === "schedule" ? undefined : readManagerCache(cacheKey, seasonViewCacheSchema);
+        displayMode !== "leaderboard"
+          ? undefined
+          : readManagerCache(cacheKey, seasonViewCacheSchema);
       if (cached) {
         payload = cached;
       } else {
@@ -229,7 +232,7 @@ export function SeasonScheduleView({
         return;
       }
       const record = validatedPayload.data;
-      if (!cached && displayMode !== "schedule") {
+      if (!cached && displayMode === "leaderboard") {
         writeManagerCache(cacheKey, record);
       }
       const loadedMatches = (record.matches ?? []).flatMap((item) => {
@@ -465,8 +468,55 @@ export function SeasonScheduleView({
     [viewArchives, selectedArchiveId],
   );
 
+  if (displayMode === "home") {
+    if (viewError) {
+      return (
+        <p role="alert">
+          Could not load match results.{" "}
+          <button type="button" className="underline" onClick={() => void loadSeasonView()}>
+            Retry
+          </button>
+        </p>
+      );
+    }
+    if (!viewLoaded) {
+      return <p role="status">Loading match results…</p>;
+    }
+    const results = myFixtures
+      .filter(
+        (match) =>
+          match.status === "completed" &&
+          typeof match.homeScore === "number" &&
+          typeof match.awayScore === "number",
+      )
+      .reverse();
+    if (!results.length) {
+      return <p>There are no match results yet.</p>;
+    }
+    return (
+      <ul className="divide-y divide-slate-700">
+        {results.map((match) => (
+          <li key={match.id} className="flex flex-wrap justify-between gap-2 py-2">
+            <time
+              className="text-slate-400"
+              dateTime={matchInstant(match.matchDateGmt, match.matchTimeGmt).toISOString()}
+            >
+              {localDateTime(match.matchDateGmt, match.matchTimeGmt)}
+            </time>
+            <span className="break-words">
+              {match.homeTeamName}{" "}
+              <strong className="whitespace-nowrap text-white">
+                {match.homeScore} – {match.awayScore}
+              </strong>{" "}
+              {match.awayTeamName}
+            </span>
+          </li>
+        ))}
+      </ul>
+    );
+  }
   return (
-    <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-6">
+    <section className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold text-white">
@@ -480,7 +530,7 @@ export function SeasonScheduleView({
         {displayMode === "schedule" && showKickoffTimeControl && (
           <div className="flex flex-col items-start gap-1 sm:items-end">
             <label htmlFor="reviewKickoffTimeGmt" className="text-xs font-medium text-slate-300">
-              Home Kick-Off (GMT)
+              Home Kick-Off (local time)
             </label>
             <select
               id="reviewKickoffTimeGmt"
@@ -491,9 +541,9 @@ export function SeasonScheduleView({
               onChange={(event) => void handleKickoffTimeChange(event.target.value)}
               className="min-h-10 rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none disabled:opacity-50"
             >
-              {KICKOFF_TIME_OPTIONS_GMT.map((slot) => (
+              {kickoffOptions(changeDate).map(({ value: slot, label }) => (
                 <option key={slot} value={slot}>
-                  {slot}
+                  {label}
                 </option>
               ))}
             </select>
@@ -504,8 +554,8 @@ export function SeasonScheduleView({
                 (isSavingTime
                   ? "Saving kickoff preference…"
                   : pendingPreferredMatchTimeGmt && preferredMatchTimeEffectiveDateGmt
-                    ? `Pending change applies ${preferredMatchTimeEffectiveDateGmt} at 00:00 GMT`
-                    : "Changes take effect on Monday at 00:00 GMT")}
+                    ? `Pending change applies ${localDateTime(preferredMatchTimeEffectiveDateGmt)}`
+                    : `Changes take effect on ${localDateTime(changeDate)}`)}
             </span>
             {kickoffTimingNotice && (
               <div
@@ -569,7 +619,7 @@ export function SeasonScheduleView({
           {viewError}
         </p>
       )}
-      {!viewLoaded ? (
+      {viewError ? null : !viewLoaded ? (
         <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">
           {viewLoading
             ? "Loading your fixtures and division results…"
@@ -587,12 +637,11 @@ export function SeasonScheduleView({
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
                   {myFixtures.map((match) => {
                     const isHome = match.homeTeamId === myTeamId;
-                    const matchDate = new Date(`${match.matchDateGmt}T00:00:00.000Z`);
-                    const dateLabel = new Intl.DateTimeFormat("en", {
+                    const matchDate = matchInstant(match.matchDateGmt, match.matchTimeGmt);
+                    const dateLabel = new Intl.DateTimeFormat(undefined, {
                       weekday: "short",
                       month: "short",
                       day: "numeric",
-                      timeZone: "UTC",
                     }).format(matchDate);
                     const resultLabel =
                       match.status === "completed" &&
@@ -610,7 +659,7 @@ export function SeasonScheduleView({
                       >
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <time
-                            dateTime={match.matchDateGmt}
+                            dateTime={matchDate.toISOString()}
                             className="text-sm font-semibold text-slate-100"
                           >
                             {dateLabel}
@@ -619,7 +668,7 @@ export function SeasonScheduleView({
                             {getCompetitionLabel(match)}
                           </span>
                         </div>
-                        <p className="mt-2 text-xs text-slate-400">{match.matchTimeGmt} GMT</p>
+                        <p className="mt-2 text-xs text-slate-400">{localClock(matchDate)}</p>
                         <p className="mt-3 break-words text-sm leading-6 text-slate-100">
                           <span className={isHome ? "font-semibold text-emerald-300" : ""}>
                             {match.homeTeamName}
@@ -649,7 +698,8 @@ export function SeasonScheduleView({
               </h3>
               {liveStandings.length === 0 ? (
                 <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">
-                  Standings are recomputed by the server at 00:00 GMT on workdays.
+                  There are no standings yet. Standings update overnight after each league match
+                  day.
                 </p>
               ) : (
                 <>

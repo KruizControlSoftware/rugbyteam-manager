@@ -705,29 +705,56 @@ export type SynergyScoreMap = z.infer<typeof SynergyScoreMapSchema>;
 // Append / update in packages/schemas/src/training.ts
 
 export const MAX_TRAINING_LANES_PER_DAY = 3;
-export const DAYS_PER_TRAINING_WEEK = 7;
+export const DAYS_PER_TRAINING_WEEK = 5;
+
+export function fitsTrainingWeek(startDay: number, durationDays: number) {
+  return (
+    Number.isInteger(startDay) &&
+    Number.isInteger(durationDays) &&
+    startDay >= 1 &&
+    durationDays >= 1 &&
+    startDay + durationDays - 1 <= DAYS_PER_TRAINING_WEEK
+  );
+}
+
+// Built-in IDs are schedule references. Keep them stable when editing drill labels.
+export const BUILTIN_TRAINING_OPTIONS: ReadonlyArray<TrainingOption> = DEFAULT_TRAINING_OPTIONS.map(
+  (drill) => ({
+    ...drill,
+    id: "builtin-" + drill.name.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-"),
+    isActive: true,
+  }),
+);
+export function builtinDrill(id: string) {
+  return BUILTIN_TRAINING_OPTIONS.find((drill) => drill.id === id);
+}
 
 export const TrainingScheduleStatusSchema = z.enum(["scheduled", "in_progress", "completed"]);
 export type TrainingScheduleStatus = z.infer<typeof TrainingScheduleStatusSchema>;
 
-export const TrainingScheduleEntrySchema = z.object({
-  id: z.string(),
-  managerProfileId: z.string(),
-  trainingOptionId: z.string(),
-  exerciseName: z.string(),
-  weekNumber: z.number().int().min(1),
-  startDay: z.number().int().min(1).max(DAYS_PER_TRAINING_WEEK), // 1 = Mon .. 7 = Sun
-  laneIndex: z
-    .number()
-    .int()
-    .min(0)
-    .max(MAX_TRAINING_LANES_PER_DAY - 1), // 0, 1, 2
-  durationDays: z.number().int().min(1).max(5),
-  trainingLanes: z.number().int().min(1).max(MAX_TRAINING_LANES_PER_DAY),
-  participantIds: z.array(z.string()).max(35),
-  daysCompleted: z.number().int().min(0).max(5).default(0),
-  status: TrainingScheduleStatusSchema.default("scheduled"),
-});
+export const TrainingScheduleEntrySchema = z
+  .object({
+    id: z.string(),
+    managerProfileId: z.string(),
+    trainingOptionId: z.string(),
+    exerciseName: z.string(),
+    weekNumber: z.number().int().min(1),
+    startDay: z.number().int().min(1).max(DAYS_PER_TRAINING_WEEK), // 1 = Mon .. 5 = Fri
+    laneIndex: z
+      .number()
+      .int()
+      .min(0)
+      .max(MAX_TRAINING_LANES_PER_DAY - 1), // 0, 1, 2
+    durationDays: z.number().int().min(1).max(5),
+    trainingLanes: z.number().int().min(1).max(MAX_TRAINING_LANES_PER_DAY),
+    participantIds: z.array(z.string()).max(35),
+    daysCompleted: z.number().int().min(0).max(5).default(0),
+    status: TrainingScheduleStatusSchema.default("scheduled"),
+  })
+  .refine((entry) => fitsTrainingWeek(entry.startDay, entry.durationDays), {
+    message: "Training must start and finish between Monday and Friday.",
+    path: ["durationDays"],
+  });
 
 export type TrainingScheduleEntry = z.infer<typeof TrainingScheduleEntrySchema>;
 
@@ -784,7 +811,7 @@ export function canFitInCell(
   const endDay = startDay + durationDays - 1;
   const endLane = laneIndex + trainingLanes - 1;
 
-  if (endDay > DAYS_PER_TRAINING_WEEK) {
+  if (!fitsTrainingWeek(startDay, durationDays)) {
     return false;
   }
   if (endLane >= MAX_TRAINING_LANES_PER_DAY) {

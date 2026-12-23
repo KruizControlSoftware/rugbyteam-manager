@@ -1,4 +1,9 @@
-import { CopyObjectCommand, DeleteObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import {
+  CopyObjectCommand,
+  DeleteObjectCommand,
+  HeadObjectCommand,
+  S3Client,
+} from "@aws-sdk/client-s3";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -55,12 +60,13 @@ type ProfileCondition = {
   or?: Array<ProfileCondition>;
   deletionDate?: { attributeExists?: boolean };
   deletionStartedAt?: { attributeExists?: boolean };
-  avatarKey?: { attributeExists?: boolean; eq?: string | null };
-  avatarCleanupKey?: { attributeExists?: boolean; eq?: string | null };
-  avatarUpdateLeaseToken?: { attributeExists?: boolean; eq?: string | null };
+  avatarKey?: { attributeExists?: boolean; attributeType?: "_null"; eq?: string };
+  avatarCleanupKey?: { attributeExists?: boolean; attributeType?: "_null"; eq?: string };
+  avatarUpdateLeaseToken?: { attributeExists?: boolean; attributeType?: "_null"; eq?: string };
   avatarUpdateLeaseUntilEpochSeconds?: {
     attributeExists?: boolean;
-    eq?: number | null;
+    attributeType?: "_null";
+    eq?: number;
     le?: number;
   };
 };
@@ -82,13 +88,18 @@ function versionCondition(version: ProfileAvatarVersion): ProfileCondition {
   return {
     and: [
       version.avatarKey === null
-        ? { or: [{ avatarKey: { attributeExists: false } }, { avatarKey: { eq: null } }] }
+        ? {
+            or: [
+              { avatarKey: { attributeExists: false } },
+              { avatarKey: { attributeType: "_null" } },
+            ],
+          }
         : { avatarKey: { eq: version.avatarKey } },
       version.avatarCleanupKey === null
         ? {
             or: [
               { avatarCleanupKey: { attributeExists: false } },
-              { avatarCleanupKey: { eq: null } },
+              { avatarCleanupKey: { attributeType: "_null" } },
             ],
           }
         : { avatarCleanupKey: { eq: version.avatarCleanupKey } },
@@ -105,33 +116,44 @@ function isOwnedAvatarPath(
   return (
     parts.length === 4 &&
     parts[0] === prefix &&
-    parts[1] !== "" &&
+    /^[a-z0-9-]+:[a-f0-9-]{36}$/i.test(parts[1] ?? "") &&
     parts[2] === userSub &&
     /^avatar-[A-Za-z0-9-]+\.jpg$/.test(parts[3] ?? "")
   );
 }
 
-interface ProfileAliasAvatar {
-  id: string;
-  alias: string;
-  avatarKey?: string | null;
-}
-
-async function getAllProfiles(): Promise<ReadonlyArray<ProfileAliasAvatar>> {
-  const result: Array<ProfileAliasAvatar> = [];
+async function checkProfileReferences(
+  id: string,
+  alias: string | undefined,
+  keys: Array<string | null>,
+) {
+  const result = new Set<string>();
+  const normalized = alias?.trim().toLowerCase();
   let nextToken: string | undefined;
   const seenTokens = new Set<string>();
   do {
-    const page = await client.models.ManagerProfile.list({ nextToken });
+    const page = await client.models.ManagerProfile.list({
+      nextToken,
+      selectionSet: ["id", "avatarKey", "alias"],
+    });
     if (page.errors?.length) {
       throw new Error(page.errors[0]?.message ?? "Could not verify profile details.");
     }
     for (const item of page.data) {
-      result.push({
-        id: String(item.id),
-        alias: String(item.alias),
-        avatarKey: typeof item.avatarKey === "string" ? item.avatarKey : null,
-      });
+      if (item.id === id) {
+        continue;
+      }
+      if (
+        normalized &&
+        String(item.alias ?? "")
+          .trim()
+          .toLowerCase() === normalized
+      ) {
+        throw new Error("That manager alias is already taken. Please choose another.");
+      }
+      if (typeof item.avatarKey === "string" && keys.includes(item.avatarKey)) {
+        result.add(item.avatarKey);
+      }
     }
     nextToken = page.nextToken ?? undefined;
     if (nextToken && seenTokens.has(nextToken)) {
@@ -144,9 +166,19 @@ async function getAllProfiles(): Promise<ReadonlyArray<ProfileAliasAvatar>> {
   return result;
 }
 
-export const handler: Schema["updateUserProfile"]["functionHandler"] = async (event) => {
+type UpdateProfileHandler = Schema["updateUserProfile"]["functionHandler"];
+export const handler = (async (event: {
+  identity?: unknown;
+  arguments: Parameters<UpdateProfileHandler>[0]["arguments"];
+}) => {
   const identity = event.identity;
-  if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
+  if (
+    !identity ||
+    typeof identity !== "object" ||
+    !("sub" in identity) ||
+    typeof identity.sub !== "string" ||
+    !identity.sub
+  ) {
     throw new Error("Unauthorized");
   }
   const userSub = identity.sub;
@@ -225,7 +257,7 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
         {
           or: [
             { avatarUpdateLeaseUntilEpochSeconds: { attributeExists: false } },
-            { avatarUpdateLeaseUntilEpochSeconds: { eq: null } },
+            { avatarUpdateLeaseUntilEpochSeconds: { attributeType: "_null" } },
             { avatarUpdateLeaseUntilEpochSeconds: { le: now } },
           ],
         },
@@ -253,25 +285,14 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
     const currentAvatarKey = typeof profile.avatarKey === "string" ? profile.avatarKey : null;
     const currentCleanupKey =
       typeof profile.avatarCleanupKey === "string" ? profile.avatarCleanupKey : null;
-    const profiles =
-      stagedAvatarKey || details.alias || currentCleanupKey ? await getAllProfiles() : [];
-    if (details.alias) {
-      const normalizedAlias = details.alias.trim().toLowerCase();
-      if (
-        profiles.some(
-          (candidate) =>
-            candidate.id !== managerProfileId &&
-            candidate.alias.trim().toLowerCase() === normalizedAlias,
-        )
-      ) {
-        throw new Error("That manager alias is already taken. Please choose another.");
-      }
-    }
-
-    const isReferencedByAnotherProfile = (key: string) =>
-      profiles.some(
-        (candidate) => candidate.id !== managerProfileId && candidate.avatarKey === key,
-      );
+    const references =
+      stagedAvatarKey || details.alias || currentCleanupKey
+        ? await checkProfileReferences(managerProfileId, details.alias, [
+            currentCleanupKey,
+            currentAvatarKey,
+          ])
+        : new Set<string>();
+    const isReferencedByAnotherProfile = (key: string) => references.has(key);
     const deleteIfUnreferenced = async (key: string) => {
       if (!isOwnedAvatarPath(key, userSub, "avatars")) {
         throw new Error("A saved avatar cleanup path does not belong to this manager.");
@@ -289,7 +310,7 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
     };
 
     // Resume a previous deletion first. Keep its marker until S3 deletion has succeeded.
-    if (currentCleanupKey) {
+    if (currentCleanupKey && currentCleanupKey !== currentAvatarKey) {
       await deleteIfUnreferenced(currentCleanupKey);
       await updateProfile(
         { id: managerProfileId, avatarCleanupKey: null },
@@ -323,6 +344,17 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
     }
 
     if (stagedAvatarKey && permanentAvatarKey && permanentAvatarKey !== currentAvatarKey) {
+      const source = await s3Client.send(
+        new HeadObjectCommand({ Bucket: env.AVATAR_BUCKET_NAME, Key: stagedAvatarKey }),
+      );
+      if (
+        !source.ETag ||
+        source.ContentType !== "image/jpeg" ||
+        !source.ContentLength ||
+        source.ContentLength > 1_048_576
+      ) {
+        throw new Error("Please upload a valid small JPEG avatar.");
+      }
       // Record the destination as cleanup work before copying. A retry or account deletion can
       // then remove it even if the pointer swap fails after the S3 copy succeeds.
       await updateProfile(
@@ -339,7 +371,9 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
           Bucket: env.AVATAR_BUCKET_NAME,
           Key: permanentAvatarKey,
           CopySource: `${env.AVATAR_BUCKET_NAME}/${stagedAvatarKey.split("/").map(encodeURIComponent).join("/")}`,
-          MetadataDirective: "COPY",
+          CopySourceIfMatch: source.ETag,
+          MetadataDirective: "REPLACE",
+          ContentType: "image/jpeg",
         }),
       );
       updates.avatarKey = permanentAvatarKey;
@@ -357,10 +391,8 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
       } catch {
         // S3 lifecycle expires unclaimed staging uploads after one day.
       }
-      if (currentAvatarKey && !isReferencedByAnotherProfile(currentAvatarKey)) {
-        await s3Client.send(
-          new DeleteObjectCommand({ Bucket: env.AVATAR_BUCKET_NAME, Key: currentAvatarKey }),
-        );
+      if (currentAvatarKey) {
+        await deleteIfUnreferenced(currentAvatarKey);
       }
       await updateProfile(
         { id: managerProfileId, avatarCleanupKey: null },
@@ -391,4 +423,4 @@ export const handler: Schema["updateUserProfile"]["functionHandler"] = async (ev
       // Lease expires automatically; never mask the original update error.
     }
   }
-};
+}) satisfies UpdateProfileHandler;

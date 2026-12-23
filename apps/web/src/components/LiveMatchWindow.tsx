@@ -1,3 +1,4 @@
+import { localDateTime } from "@/lib/local-time";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { DEFAULT_KIT_COLOR, normalizeKitColor } from "@rugbyteam-manager/schemas";
@@ -809,7 +810,7 @@ export function LiveMatchWindow({
               state="countdown"
               teams={`${candidateMatch.homeTeamName} vs ${candidateMatch.awayTeamName}`}
               countdown={formatMmSs(secondsUntilKickoff)}
-              kickoffTimeGmt={candidateMatch.matchTimeGmt}
+              kickoffLocal={localDateTime(candidateMatch.matchDateGmt, candidateMatch.matchTimeGmt)}
             />
           </div>
         )}
@@ -841,7 +842,7 @@ export function LiveMatchWindow({
                   live match window
                 </h2>
                 <span className="text-xs text-slate-400">
-                  {candidateMatch.matchDateGmt} · {candidateMatch.matchTimeGmt} GMT
+                  {localDateTime(candidateMatch.matchDateGmt, candidateMatch.matchTimeGmt)}
                 </span>
               </div>
               <button

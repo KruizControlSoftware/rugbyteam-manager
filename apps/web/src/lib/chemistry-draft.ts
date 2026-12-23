@@ -127,7 +127,7 @@ export function createChemistryDraft(id: string, raw: string | null, pool: numbe
     if (value === null) {
       throw new Error("Missing chemistry draft.");
     }
-    await updateChemistryProfile(profileId, previous, { onboardingPlayerDraft: value });
+    await updateChemistryProfile(profileId, previous, value);
     // Another edit may have arrived in flight. Only advance this tab's local copy.
     const cached = readDraft(key, pendingDraft);
     if (cached && cached.revision === latestRevision) {
@@ -155,7 +155,7 @@ export function createChemistryDraft(id: string, raw: string | null, pool: numbe
     restoreLocal: Boolean(restoreLocal),
     stage,
     flush: () => writer.flush(),
-    async submit(allocation: TeamChemistryInput, timestamps: string) {
+    async submit(allocation: TeamChemistryInput) {
       if (invalid) {
         throw new Error("Cannot confirm an invalid chemistry draft.");
       }
@@ -166,11 +166,7 @@ export function createChemistryDraft(id: string, raw: string | null, pool: numbe
       }
       const frozen = snapshot(allocation, true);
       const token = JSON.stringify(frozen);
-      await updateChemistryProfile(id, writer.acknowledged(), {
-        ...allocation,
-        lastTrainedSkills: timestamps,
-        onboardingPlayerDraft: token,
-      });
+      await updateChemistryProfile(id, writer.acknowledged(), token, true);
       submitted = token;
       return frozen.revision;
     },

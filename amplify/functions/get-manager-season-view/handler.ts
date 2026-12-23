@@ -1,3 +1,4 @@
+import { listAllPages } from "../shared/list-all-pages";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -8,9 +9,18 @@ const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env)
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 
-export const handler: Schema["getManagerSeasonView"]["functionHandler"] = async (event) => {
+type SeasonHandler = Schema["getManagerSeasonView"]["functionHandler"];
+export const handler = (async (event: {
+  arguments: Parameters<SeasonHandler>[0]["arguments"];
+  identity?: unknown;
+}) => {
   const identity = event.identity;
-  if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
+  if (
+    !identity ||
+    typeof identity !== "object" ||
+    !("sub" in identity) ||
+    typeof identity.sub !== "string"
+  ) {
     throw new Error("Unauthorized");
   }
   const { managerProfileId, seasonMonth, leagueLevel, archiveSeasonMonth } = event.arguments;
@@ -32,43 +42,51 @@ export const handler: Schema["getManagerSeasonView"]["functionHandler"] = async 
       : Number(profile.leagueLevel ?? leagueLevel)
     : leagueLevel;
 
-  const [matchResult, standingResult, archiveResult] = await Promise.all([
-    Promise.all([
-      client.models.Match.listMatchesByHomeTeamAndDate({
-        homeTeamId: String(profile.id),
-        matchDateGmt: { beginsWith: seasonMonth },
-      }),
-      client.models.Match.listMatchesByAwayTeamAndDate({
-        awayTeamId: String(profile.id),
-        matchDateGmt: { beginsWith: seasonMonth },
-      }),
-    ]),
-    client.models.LeagueStanding.listStandingsBySeasonAndLeague({
-      seasonMonth,
-      leagueLevel: archiveLeagueLevel,
-    }),
-    client.models.SeasonArchive.listArchivesByLeagueAndSeason({
-      leagueLevel: archiveLeagueLevel,
-      seasonMonth: archiveSeasonMonth ? { eq: archiveSeasonMonth } : { le: seasonMonth },
-    }),
+  const [home, away, standingRows, archiveRows] = await Promise.all([
+    listAllPages(
+      (nextToken) =>
+        client.models.Match.listMatchesByHomeTeamAndDate({
+          homeTeamId: profile.id,
+          matchDateGmt: { beginsWith: seasonMonth },
+          nextToken,
+        }),
+      "Could not load home fixtures.",
+    ),
+    listAllPages(
+      (nextToken) =>
+        client.models.Match.listMatchesByAwayTeamAndDate({
+          awayTeamId: profile.id,
+          matchDateGmt: { beginsWith: seasonMonth },
+          nextToken,
+        }),
+      "Could not load away fixtures.",
+    ),
+    listAllPages(
+      (nextToken) =>
+        client.models.LeagueStanding.listStandingsBySeasonAndLeague({
+          seasonMonth,
+          leagueLevel: { eq: leagueLevel },
+          nextToken,
+        }),
+      "Could not load standings.",
+    ),
+    listAllPages(
+      (nextToken) =>
+        client.models.SeasonArchive.listArchivesByLeagueAndSeason({
+          leagueLevel: archiveLeagueLevel,
+          seasonMonth: archiveSeasonMonth ? { eq: archiveSeasonMonth } : { le: seasonMonth },
+          nextToken,
+        }),
+      "Could not load season archives.",
+    ),
   ]);
-  const [homeMatchesResult, awayMatchesResult] = matchResult;
-  const errors = [
-    ...(homeMatchesResult.errors ?? []),
-    ...(awayMatchesResult.errors ?? []),
-    ...(standingResult.errors ?? []),
-    ...(archiveResult.errors ?? []),
-  ];
-  if (errors.length) {
-    throw new Error(errors[0]?.message ?? "Could not load season data.");
-  }
-  const matches = [...homeMatchesResult.data, ...awayMatchesResult.data].filter(
+  const matches = [...home, ...away].filter(
     (match) =>
       match.seasonMonth === seasonMonth &&
-      (match.homeTeamId === String(profile.id) || match.awayTeamId === String(profile.id)),
+      (match.homeTeamId === profile.id || match.awayTeamId === profile.id),
   );
 
-  const standings = standingResult.data.map((row) => ({
+  const standings = standingRows.map((row) => ({
     teamId: row.teamId,
     teamName: row.teamName,
     isBot: row.isBot,
@@ -83,7 +101,7 @@ export const handler: Schema["getManagerSeasonView"]["functionHandler"] = async 
     bonusPoints: row.bonusPoints,
     tablePoints: row.tablePoints,
   }));
-  const archives = archiveResult.data.map((archive) => ({
+  const archives = archiveRows.map((archive) => ({
     id: String(archive.id),
     seasonMonth: archive.seasonMonth,
     leagueLevel: archive.leagueLevel,
@@ -117,4 +135,4 @@ export const handler: Schema["getManagerSeasonView"]["functionHandler"] = async 
     standings,
     archives,
   };
-};
+}) satisfies SeasonHandler;

@@ -19,18 +19,13 @@ import { listAllPages } from "../shared/list-all-pages";
 import { read } from "../shared/onboarding-store";
 import { prepareSquad, reserveDivision, activate } from "./admission";
 import { planTransfer } from "./transfer";
-import { matchIndexLevel } from "../shared/match-index";
+import { matchIndexLevel, fixtureExpiryEpoch } from "../shared/match-index";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 
 Amplify.configure(resourceConfig, libraryOptions);
 
 const client = generateClient<Schema>();
-
-function monthExpiryEpoch(month: string): number {
-  const [yearText, monthText] = month.split("-");
-  return Math.floor(Date.UTC(Number(yearText), Number(monthText), 1) / 1000);
-}
 
 type Match = Schema["Match"]["type"];
 
@@ -51,7 +46,7 @@ async function ensureFixture(fixture: ScheduledMatchFixture, existing: Map<strin
     ...fixture,
     id,
     leagueLevel: matchIndexLevel(fixture),
-    expiresAt: monthExpiryEpoch(fixture.seasonMonth),
+    expiresAt: fixtureExpiryEpoch(fixture.seasonMonth),
   });
   if (created.errors?.length || !created.data) {
     const saved = await client.models.Match.get({ id });
@@ -315,7 +310,7 @@ export const handler = (async (event: {
       leagueLevel: newLeagueLevel,
       name: botName,
       roster: JSON.stringify(roster),
-      expiresAt: monthExpiryEpoch(seasonMonth),
+      expiresAt: fixtureExpiryEpoch(seasonMonth),
     });
     if (botErrors?.length || !botRecord) {
       const existing = await client.models.BotTeam.get({ id: botPrefix + i });

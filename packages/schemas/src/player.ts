@@ -11,6 +11,8 @@ export const PLAYER_STATUS_LABELS = {
 export const MAX_ACTIVE_PLAYERS = 25;
 export const MAX_YOUTH_PLAYERS = 10;
 export const TOTAL_INITIAL_SQUAD_SIZE = MAX_ACTIVE_PLAYERS + MAX_YOUTH_PLAYERS; // 35
+// Registration reserves the empty squad until the existing generation transaction clears it.
+export const GENERATE_SQUAD_DRAFT = JSON.stringify({ kind: "generateInitialSquad" });
 
 export const INITIAL_TRAINING_POINTS_POOL = 2500;
 const MIN_ACTIVE_AGE = 17;
@@ -290,7 +292,7 @@ export const PLAYER_ATTRIBUTE_RULES = {
     pointCost: null,
   },
   managerAttunement: {
-    label: "Manager Rapport",
+    label: "Loyalty",
     category: "Dynamic Skill",
     description: "The manager's relationship with the player, measured from 0 to 100.",
     min: 0,
@@ -745,9 +747,9 @@ export function normalizePlayerSynergyMap(value: unknown): PlayerSynergyMap {
   );
 }
 
-/**
- * Builds an initial player-to-player synergy map where every teammate starts at 1/100.
- */
+export const INITIAL_PLAYER_SYNERGY = 50;
+
+/** Initialize each teammate relationship once the full squad is known. */
 export function buildInitialPlayerSynergies(
   playerId: string,
   allSquadPlayerIds: ReadonlyArray<string>,
@@ -755,7 +757,7 @@ export function buildInitialPlayerSynergies(
   const synergies: PlayerSynergyMap = {};
   for (const otherId of allSquadPlayerIds) {
     if (otherId !== playerId) {
-      synergies[otherId] = 1;
+      synergies[otherId] = INITIAL_PLAYER_SYNERGY;
     }
   }
   return synergies;
@@ -876,6 +878,37 @@ export function applyPositionPriorityTemplate<T extends Pick<VirtualPlayer, Trai
   }
 
   return next;
+}
+
+export function getBaseStats(): Pick<VirtualPlayer, TrainableAttributeKey> {
+  return {
+    constitution: PLAYER_ATTRIBUTE_RULES.constitution.initialValue,
+    height: 0,
+    strength: PLAYER_ATTRIBUTE_RULES.strength.initialValue,
+    speed: PLAYER_ATTRIBUTE_RULES.speed.initialValue,
+    agility: PLAYER_ATTRIBUTE_RULES.agility.initialValue,
+    stamina: PLAYER_ATTRIBUTE_RULES.stamina.initialValue,
+    handling: PLAYER_ATTRIBUTE_RULES.handling.initialValue,
+    tackling: PLAYER_ATTRIBUTE_RULES.tackling.initialValue,
+    rucking: PLAYER_ATTRIBUTE_RULES.rucking.initialValue,
+    kicking: PLAYER_ATTRIBUTE_RULES.kicking.initialValue,
+    vision: PLAYER_ATTRIBUTE_RULES.vision.initialValue,
+    composure: PLAYER_ATTRIBUTE_RULES.composure.initialValue,
+    discipline: PLAYER_ATTRIBUTE_RULES.discipline.initialValue,
+  };
+}
+
+export function newPlayerTemplateBudget(totalPool: number) {
+  return Math.floor(totalPool * 0.9);
+}
+
+export function buildTemplateStats(
+  position: StartingPositionNumber,
+  status: PlayerStatus,
+  age: number,
+) {
+  const pool = getInitialTrainingPointsPool(status, age);
+  return applyPositionPriorityTemplate(getBaseStats(), position, newPlayerTemplateBudget(pool));
 }
 
 // --- 4. Full Virtual Player Schema (20 Fields) ---

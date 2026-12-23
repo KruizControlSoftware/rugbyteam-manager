@@ -1,9 +1,11 @@
+import { fetchAuthSession } from "aws-amplify/auth";
+import { localDateTime, seasonWeek } from "@/lib/local-time";
 import { listManagerRows, readManagerCache, writeManagerCache } from "@/lib/manager-data";
+import { byCreationOrder } from "@/lib/roster";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { z } from "zod";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
 import Header from "@/components/Header";
-import Footer from "@/components/Footer";
 import { MarkedForDeletionOverlay } from "@/components/MarkedForDeletionOverlay";
 import type { checkManagerStep } from "@/routes/-onboarding";
 import { getUrl } from "aws-amplify/storage";
@@ -13,6 +15,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { DEFAULT_AVATAR_128 } from "@/lib/avatar";
 import {
   TrainingScheduleEntrySchema,
+  BUILTIN_TRAINING_OPTIONS,
   PlayerTrainingBenefitSchema,
   TeamTrainingBenefitSchema,
   TrainingOptionSchema,
@@ -156,6 +159,9 @@ export async function loadDashboardData(
 ) {
   const client = await loadAmplifyDataClient();
 
+  const groups = await fetchAuthSession()
+    .then((session) => session.tokens?.accessToken.payload["cognito:groups"])
+    .catch(() => undefined);
   const parsedLang = SupportedLanguageSchema.safeParse(rawProfile.preferredLanguage);
   const language: SupportedLanguage = parsedLang.success ? parsedLang.data : "en";
 
@@ -190,6 +196,7 @@ export async function loadDashboardData(
       nextToken,
     }),
   );
+  rawPlayers.sort(byCreationOrder);
   const players: Array<VirtualPlayer> = rawPlayers.map((p) => {
     const age = Number(p.age ?? 15);
     const status = p.status === "youth" ? "youth" : "active";
@@ -203,6 +210,8 @@ export async function loadDashboardData(
       age,
       status,
       positionGroup: parsedGroup.success ? parsedGroup.data : "Front Row",
+      templatePosition: p.templatePosition,
+      templateApplied: p.templateApplied,
       lineupSlot: typeof p.lineupSlot === "number" ? p.lineupSlot : null,
       constitution: Number(p.constitution ?? 60),
       height: Number(p.height ?? 0),
@@ -271,6 +280,11 @@ export async function loadDashboardData(
     return parsedOption.success ? [parsedOption.data] : [];
   });
 
+  const storedNames = new Set(trainingOptions.map((option) => option.name));
+  const plannerOptions = [
+    ...trainingOptions.filter((option) => option.isActive),
+    ...BUILTIN_TRAINING_OPTIONS.filter((option) => !storedNames.has(option.name)),
+  ];
   const currentWeek = Number(rawProfile.currentWeek ?? 1);
   const rawSchedules = await listManagerRows(
     String(rawProfile.id),
@@ -312,6 +326,8 @@ export async function loadDashboardData(
       id: String(rawProfile.id),
       alias: String(rawProfile.alias),
       teamName: String(rawProfile.teamName),
+      canManageTraining: Array.isArray(groups) && groups.includes("Admin"),
+      joinedMonth: rawProfile.createdAt?.slice(0, 7),
       jerseyColor: normalizeKitColor(rawProfile.jerseyColor),
       shortsColor: normalizeKitColor(rawProfile.shortsColor),
       nationality: String(rawProfile.nationality),
@@ -341,6 +357,7 @@ export async function loadDashboardData(
     playerProjectionMetadata,
     teamSkills,
     trainingOptions,
+    plannerOptions,
     currentWeek,
     scheduleEntries,
     seasonMonth,
@@ -377,7 +394,6 @@ function DashboardLayout() {
     <>
       <Header />
       <ManagerDashboard />
-      <Footer />
       <MarkedForDeletionOverlay />
       {import.meta.env.DEV && (
         <Suspense fallback={null}>
@@ -395,6 +411,7 @@ function ManagerDashboard() {
     playerProjectionMetadata,
     teamSkills,
     trainingOptions,
+    plannerOptions,
     currentWeek,
     scheduleEntries,
     seasonMonth,
@@ -617,7 +634,7 @@ function ManagerDashboard() {
         lastProcessedGmtDate: profile.lastProcessedGmtDate,
         currentWeek,
         scheduleEntries,
-        trainingOptions,
+        trainingOptions: plannerOptions,
         todayMatches: matchState,
         now,
       }),
@@ -631,16 +648,16 @@ function ManagerDashboard() {
       scheduleEntries,
       teamSkills,
       matchState,
-      trainingOptions,
+      plannerOptions,
     ],
   );
   const projectionAsOfDescription = effectiveDailyState.isProjected
-    ? `Projected at ${effectiveDailyState.gmtTime} GMT for ${effectiveDailyState.gmtDate}. ${effectiveDailyState.effectsNote}`
-    : `Persisted values as of ${effectiveDailyState.gmtTime} GMT. ${effectiveDailyState.effectsNote}`;
+    ? `Projected at ${localDateTime(effectiveDailyState.gmtDate, effectiveDailyState.gmtTime)}. ${effectiveDailyState.effectsNote}`
+    : `Persisted values as of ${localDateTime(effectiveDailyState.gmtDate, effectiveDailyState.gmtTime)}. ${effectiveDailyState.effectsNote}`;
 
   return (
     <div className="min-h-screen bg-slate-950/45 text-slate-100">
-      {seasonReviewMonth && (
+      {seasonReviewMonth && (!profile.joinedMonth || profile.joinedMonth < seasonReviewMonth) && (
         <Suspense fallback={null}>
           <SeasonReviewModal
             key={seasonReviewMonth}
@@ -747,9 +764,9 @@ function ManagerDashboard() {
             )}
             <Card className="border-slate-800 bg-slate-900 text-slate-100">
               <CardHeader className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
-                <CardTitle className="min-w-0 break-words text-xl">{profile.teamName}</CardTitle>
+                <CardTitle className="min-w-0 wrap-anywhere text-xl">{profile.teamName}</CardTitle>
                 <CardDescription className="shrink-0 text-slate-400">
-                  Division {profile.leagueLevel}
+                  {players.length} players · Division {profile.leagueLevel}
                 </CardDescription>
               </CardHeader>
             </Card>
@@ -761,8 +778,18 @@ function ManagerDashboard() {
                 </CardDescription>
               </CardHeader>
               <CardContent className="text-sm text-slate-300">
-                {effectiveDailyState.players.length} players · Week {currentWeek} · Division{" "}
-                {currentLeagueLevel}
+                <Suspense fallback={<SectionLoading label="Match results" />}>
+                  <SeasonScheduleView
+                    key={matchEventVersion}
+                    displayMode="home"
+                    myTeamId={profile.id}
+                    currentLeagueLevel={currentLeagueLevel}
+                    seasonMonth={now.toISOString().slice(0, 7)}
+                    matches={seasonMatches}
+                    archives={seasonArchives}
+                    onMatchesLoaded={setSeasonViewMatches}
+                  />
+                </Suspense>
               </CardContent>
             </Card>
           </main>
@@ -771,18 +798,18 @@ function ManagerDashboard() {
         <main className="mx-auto min-h-[calc(100vh-3.5rem)] max-w-7xl p-4 sm:p-6">
           <h1 className="mb-5 text-2xl font-bold">Planning</h1>
           <Tabs defaultValue="squad" className="gap-6">
-            <TabsList className="grid h-auto w-full grid-cols-4 sm:w-fit">
+            <TabsList className="grid w-full grid-cols-2 sm:w-fit sm:grid-cols-4">
               <TabsTrigger value="squad" className="min-h-11 px-2 text-xs sm:min-h-9 sm:text-sm">
                 Squad
+              </TabsTrigger>
+              <TabsTrigger value="lineup" className="min-h-11 px-2 text-xs sm:min-h-9 sm:text-sm">
+                Lineup
               </TabsTrigger>
               <TabsTrigger value="training" className="min-h-11 px-2 text-xs sm:min-h-9 sm:text-sm">
                 Training
               </TabsTrigger>
               <TabsTrigger value="triggers" className="min-h-11 px-2 text-xs sm:min-h-9 sm:text-sm">
                 Triggers
-              </TabsTrigger>
-              <TabsTrigger value="synergy" className="min-h-11 px-2 text-xs sm:min-h-9 sm:text-sm">
-                Synergy
               </TabsTrigger>
             </TabsList>
             <TabsContent value="squad" className="grid gap-6">
@@ -792,6 +819,10 @@ function ManagerDashboard() {
                   asOfDescription={projectionAsOfDescription}
                   possibleBoundaryHits={effectiveDailyState.possibleBoundaryHits}
                 />
+              </Suspense>
+            </TabsContent>
+            <TabsContent value="lineup">
+              <Suspense fallback={<SectionLoading label="Matchday Lineup" />}>
                 <MatchdayLineupPitch
                   managerProfileId={profile.id}
                   players={effectiveDailyState.players}
@@ -804,16 +835,23 @@ function ManagerDashboard() {
                 <WeeklyTrainingScheduler
                   managerProfileId={profile.id}
                   currentWeek={currentWeek}
+                  displayWeek={seasonWeek(now)}
                   players={players}
-                  trainingOptions={trainingOptions}
+                  trainingOptions={plannerOptions}
                   scheduleEntries={scheduleEntries}
                   onRefresh={() => void router.invalidate()}
                 />
-                <TrainingOptionManager
-                  managerProfileId={profile.id}
-                  options={trainingOptions}
-                  onRefresh={() => void router.invalidate()}
+                <TeamChemistryCard
+                  skills={effectiveDailyState.teamSkills}
+                  asOfDescription={projectionAsOfDescription}
                 />
+                {profile.canManageTraining && (
+                  <TrainingOptionManager
+                    managerProfileId={profile.id}
+                    options={trainingOptions}
+                    onRefresh={() => void router.invalidate()}
+                  />
+                )}
               </Suspense>
             </TabsContent>
             <TabsContent value="triggers">
@@ -823,12 +861,6 @@ function ManagerDashboard() {
                   Match trigger definitions are still to be discussed.
                 </p>
               </section>
-            </TabsContent>
-            <TabsContent value="synergy" className="grid gap-6">
-              <TeamChemistryCard
-                skills={effectiveDailyState.teamSkills}
-                asOfDescription={projectionAsOfDescription}
-              />
             </TabsContent>
           </Tabs>
         </main>

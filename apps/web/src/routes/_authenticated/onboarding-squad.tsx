@@ -1,17 +1,14 @@
 import { createDraftWriter, lockSquad } from "@/lib/squad-draft";
+import { byCreationOrder } from "@/lib/roster";
 import { OnboardingLogout } from "@/components/OnboardingLogout";
 import { OnboardingLockDialog } from "@/components/OnboardingLockDialog";
 import { SquadPlayerAttributes } from "@/components/SquadPlayerAttributes";
 import { Pencil, X } from "lucide-react";
 import { z } from "zod";
-import {
-  generatePlayerName,
-  needsPlayerSaveConfirmation,
-  newPlayerTemplateBudget,
-} from "@/lib/new-player";
+import { needsPlayerSaveConfirmation } from "@/lib/new-player";
 import { readDraft, saveDraft } from "@/lib/onboarding-draft";
 import { useEffect, useState, useRef, useMemo } from "react";
-import { loadOnboardingPlayers } from "@/routes/-onboarding";
+import { generateSquad, loadSquadEditor } from "@/routes/-onboarding";
 import { createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
 import {
   CreatePlayerInputSchema,
@@ -25,7 +22,9 @@ import {
   TOTAL_INITIAL_SQUAD_SIZE,
   TrainableAttributeKeySchema,
   VirtualPlayerSchema,
-  applyPositionPriorityTemplate,
+  buildTemplateStats,
+  generatePlayerName,
+  getBaseStats,
   calculateInitialPointsSpent,
   generateRandomPlayerAge,
   getInitialTrainingPointsPool,
@@ -82,24 +81,6 @@ const STAT_GROUPS: ReadonlyArray<{
 
 type TrainableStats = Pick<VirtualPlayer, TrainableAttributeKey>;
 
-function getBaseStats(): TrainableStats {
-  return {
-    constitution: PLAYER_ATTRIBUTE_RULES.constitution.initialValue,
-    height: 0,
-    strength: PLAYER_ATTRIBUTE_RULES.strength.initialValue,
-    speed: PLAYER_ATTRIBUTE_RULES.speed.initialValue,
-    agility: PLAYER_ATTRIBUTE_RULES.agility.initialValue,
-    stamina: PLAYER_ATTRIBUTE_RULES.stamina.initialValue,
-    handling: PLAYER_ATTRIBUTE_RULES.handling.initialValue,
-    tackling: PLAYER_ATTRIBUTE_RULES.tackling.initialValue,
-    rucking: PLAYER_ATTRIBUTE_RULES.rucking.initialValue,
-    kicking: PLAYER_ATTRIBUTE_RULES.kicking.initialValue,
-    vision: PLAYER_ATTRIBUTE_RULES.vision.initialValue,
-    composure: PLAYER_ATTRIBUTE_RULES.composure.initialValue,
-    discipline: PLAYER_ATTRIBUTE_RULES.discipline.initialValue,
-  };
-}
-
 function getPositionGroupForNumber(posNumber: StartingPositionNumber): PositionGroup {
   const found = STARTING_POSITIONS.find((p) => p.number === posNumber);
   return found ? found.unit : "Front Row";
@@ -109,11 +90,9 @@ export const Route = createFileRoute("/_authenticated/onboarding-squad")({
   loader: {
     staleReloadMode: "blocking",
     handler: async ({ context: { profile: rawProfile } }) => {
-      const clubPlayers = await loadOnboardingPlayers(rawProfile.id);
+      const { players: clubPlayers, savedDraft } = await loadSquadEditor(rawProfile);
       // Indexed reads have no guaranteed creation order. Keep review numbers stable.
-      clubPlayers.sort(
-        (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
-      );
+      clubPlayers.sort(byCreationOrder);
       const players: Array<VirtualPlayer> = clubPlayers.map((p) => {
         const parsedGroup = PositionGroupSchema.safeParse(p.positionGroup);
         return VirtualPlayerSchema.parse({
@@ -149,10 +128,7 @@ export const Route = createFileRoute("/_authenticated/onboarding-squad")({
         profile: {
           id: String(rawProfile.id),
           teamName: String(rawProfile.teamName),
-          savedDraft:
-            typeof rawProfile.onboardingPlayerDraft === "string"
-              ? rawProfile.onboardingPlayerDraft
-              : null,
+          savedDraft,
         },
         players,
       };
@@ -161,14 +137,7 @@ export const Route = createFileRoute("/_authenticated/onboarding-squad")({
   component: OnboardingSquadWizard,
 });
 
-export function buildTemplateStats(
-  position: StartingPositionNumber,
-  status: PlayerStatus,
-  age: number,
-) {
-  const pool = getInitialTrainingPointsPool(status, age);
-  return applyPositionPriorityTemplate(getBaseStats(), position, newPlayerTemplateBudget(pool));
-}
+export { buildTemplateStats };
 
 export function playerTemplate(player: VirtualPlayer) {
   const candidates = STARTING_POSITIONS.filter((p) => p.unit === player.positionGroup);
@@ -465,7 +434,9 @@ function OnboardingSquadWizard() {
   const [stats, setStats] = useState<TrainableStats>(() => draft?.stats ?? getBaseStats());
   const [selectedPositionNumber, setSelectedPositionNumber] =
     useState<StartingPositionNumber | null>(draft ? draft.position : 1);
-  const [isSaving, setIsSaving] = useState(false);
+  const [savingPlayer, setSavingPlayer] = useState(false);
+  const [generation, setGeneration] = useState<"saving" | "loading" | "reload" | null>(null);
+  const isSaving = savingPlayer || generation !== null;
   const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
   const cancelEditButtonRef = useRef<HTMLButtonElement>(null);
   const saveButtonRef = useRef<HTMLButtonElement>(null);
@@ -488,7 +459,7 @@ function OnboardingSquadWizard() {
   const positionMissing = selectedPositionNumber === null || !currentPositionGroup;
   const canSavePlayer = !isSaving && parsedName.success && !positionMissing;
 
-  const [writer] = useState(() => createDraftWriter(profile.id, profile.savedDraft));
+  const [writer, setWriter] = useState(() => createDraftWriter(profile.id, profile.savedDraft));
   const [syncStatus, setSyncStatus] = useState<{
     snapshot: string;
     failed: boolean;
@@ -641,7 +612,7 @@ function OnboardingSquadWizard() {
     const trimmedName = parsedName.data;
 
     setErrorMsg(null);
-    setIsSaving(true);
+    setSavingPlayer(true);
 
     try {
       const client = await loadAmplifyDataClient();
@@ -686,8 +657,52 @@ function OnboardingSquadWizard() {
     } catch (error) {
       setErrorMsg(error instanceof Error ? error.message : "Failed to save player.");
     } finally {
-      setIsSaving(false);
+      setSavingPlayer(false);
     }
+  }
+
+  async function handleGenerateAll() {
+    if (players.length || isSaving || editingPlayer) {
+      return;
+    }
+    setErrorMsg(null);
+    setGeneration("saving");
+    try {
+      await writer.flush();
+      const expectedDraft = writer.acknowledged();
+      if (!expectedDraft) {
+        throw new Error("Missing draft");
+      }
+      await generateSquad(profile.id, expectedDraft);
+      // The transaction cleared the starting draft. Subsequent edits start from an empty draft.
+      saveDraft(draftKey, null);
+      setWriter(createDraftWriter(profile.id, null));
+      setGeneration("loading");
+      // The player index can briefly lag behind the transaction. Retry only the read.
+      for (const delay of [0, 250, 750, 1500]) {
+        if (delay) {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, delay);
+          });
+        }
+        await router.invalidate();
+        const match = router.state.matches.find((row) => row.routeId === Route.id);
+        if (!match) {
+          return;
+        }
+        if (match.loaderData?.players.length === TOTAL_INITIAL_SQUAD_SIZE) {
+          setGeneration(null);
+          requestAnimationFrame(() => focusSquadSection("squad-review"));
+          return;
+        }
+      }
+    } catch {
+      // A lost response can mean the entire squad is already saved.
+    }
+    setGeneration("reload");
+    setErrorMsg(
+      "Unable to verify the squad. Check your connection and reload to see saved players.",
+    );
   }
 
   async function handleFinalizeSquad() {
@@ -842,7 +857,7 @@ function OnboardingSquadWizard() {
               <CardTitle
                 id="squad-setup"
                 tabIndex={-1}
-                className="text-lg font-bold focus-visible:outline-sky-300 sm:text-xl"
+                className="wrap-anywhere text-lg font-bold focus-visible:outline-sky-300 sm:text-xl"
               >
                 {profile.teamName} — Initial Squad Setup
               </CardTitle>
@@ -852,15 +867,36 @@ function OnboardingSquadWizard() {
               </CardDescription>
             </div>
 
-            <div className="flex w-full shrink-0 items-center justify-end gap-1.5 text-xs sm:gap-2 lg:w-auto">
-              {showEditorForm && players.length > 0 && (
-                <button
+            <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-1.5 text-xs sm:gap-2 lg:w-auto">
+              {generation === "reload" ? (
+                <Button type="button" size="sm" onClick={() => window.location.reload()}>
+                  Reload
+                </Button>
+              ) : players.length === 0 || generation ? (
+                <Button
                   type="button"
-                  className="min-w-0 rounded-md px-1 py-2 text-xs sm:px-2 sm:text-sm font-semibold text-sky-300 underline underline-offset-4 hover:ring-2 hover:ring-sky-300"
-                  onClick={() => focusSquadSection("squad-review")}
+                  size="sm"
+                  className="h-10 min-w-0 shrink whitespace-normal bg-green-700 px-2 text-xs leading-tight text-white hover:bg-green-700 sm:h-9 sm:px-3 sm:text-sm"
+                  disabled={isSaving}
+                  aria-busy={generation !== null}
+                  onClick={() => void handleGenerateAll()}
                 >
-                  View squad ↓
-                </button>
+                  {generation === "loading"
+                    ? "Loading…"
+                    : generation
+                      ? "Generating…"
+                      : "Generate All"}
+                </Button>
+              ) : (
+                showEditorForm && (
+                  <button
+                    type="button"
+                    className="min-w-0 rounded-md px-1 py-2 text-xs sm:px-2 sm:text-sm font-semibold text-sky-300 underline underline-offset-4 hover:ring-2 hover:ring-sky-300"
+                    onClick={() => focusSquadSection("squad-review")}
+                  >
+                    View squad ↓
+                  </button>
+                )
               )}
               <div className="flex shrink-0 flex-col items-center rounded-lg sm:flex-row border border-emerald-500/30 bg-emerald-950/40 px-1.5 py-1 sm:gap-2 sm:px-2.5">
                 <div className="text-slate-400">{PLAYER_STATUS_LABELS.active}</div>
@@ -886,7 +922,7 @@ function OnboardingSquadWizard() {
                 <CardTitle
                   id="player-editor"
                   tabIndex={-1}
-                  className="scroll-mt-4 text-lg font-bold focus-visible:outline-sky-300"
+                  className="scroll-mt-4 wrap-anywhere text-lg font-bold focus-visible:outline-sky-300"
                 >
                   {editingPlayer
                     ? `Editing: ${editingPlayer.name}`
@@ -1210,7 +1246,7 @@ function OnboardingSquadWizard() {
                       className={`px-2 text-xs sm:px-4 sm:text-sm ${saveButtonColors}`}
                       disabled={!canSavePlayer}
                     >
-                      {isSaving
+                      {savingPlayer
                         ? "Saving..."
                         : editingPlayer
                           ? "Save Changes"
@@ -1278,7 +1314,7 @@ function OnboardingSquadWizard() {
               <CardTitle
                 id="squad-review"
                 tabIndex={-1}
-                className="scroll-mt-4 text-lg font-bold focus-visible:outline-sky-300"
+                className="scroll-mt-4 wrap-anywhere text-lg font-bold focus-visible:outline-sky-300"
               >
                 Squad Review ({players.length} / {TOTAL_INITIAL_SQUAD_SIZE})
               </CardTitle>

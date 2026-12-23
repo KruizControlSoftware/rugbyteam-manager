@@ -22,7 +22,7 @@ import {
 import type { HumanClubSeed, LeagueStandingRow, PositionGroup } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/monthly-season-rollover";
 import type { Schema } from "../../data/resource";
-import { matchIndexLevel } from "../shared/match-index";
+import { matchIndexLevel, fixtureExpiryEpoch } from "../shared/match-index";
 import { listAllPages } from "../shared/list-all-pages";
 import type { PaginatedData } from "../shared/list-all-pages";
 
@@ -166,7 +166,7 @@ async function ensureMatch(input: Parameters<typeof client.models.Match.create>[
   const created = await client.models.Match.create({
     ...input,
     leagueLevel: matchIndexLevel(input),
-    expiresAt: monthExpiryEpoch(String(input.seasonMonth)),
+    expiresAt: fixtureExpiryEpoch(String(input.seasonMonth)),
   });
   if (created.errors?.length && !(await client.models.Match.get({ id: String(input.id) })).data) {
     throw new Error(created.errors[0]?.message ?? `Could not persist fixture ${String(input.id)}.`);
@@ -1013,7 +1013,7 @@ export const handler = async (): Promise<void> => {
         (nextToken) =>
           client.models.LeagueStanding.listStandingsBySeasonAndLeague({
             seasonMonth: previousSeasonMonth,
-            leagueLevel,
+            leagueLevel: { eq: leagueLevel },
             nextToken,
           }),
         (id) => client.models.LeagueStanding.delete({ id }),
@@ -1264,7 +1264,7 @@ export const handler = async (): Promise<void> => {
       (nextToken) =>
         client.models.LeagueStanding.listStandingsBySeasonAndLeague({
           seasonMonth: previousSeasonMonth,
-          leagueLevel,
+          leagueLevel: { eq: leagueLevel },
           nextToken,
         }),
       (id) => client.models.LeagueStanding.delete({ id }),
@@ -1574,7 +1574,7 @@ export const handler = async (): Promise<void> => {
         leagueLevel: lvl,
         name: botName,
         roster: JSON.stringify(roster),
-        expiresAt: monthExpiryEpoch(currentSeasonMonth),
+        expiresAt: fixtureExpiryEpoch(currentSeasonMonth),
       });
       if (!botRecord) {
         ({ data: botRecord } = await client.models.BotTeam.get({ id: botId }));
@@ -1645,7 +1645,7 @@ export const handler = async (): Promise<void> => {
           leagueLevel: maxLeagueLevel,
           name: cupBotName,
           roster: JSON.stringify(roster),
-          expiresAt: monthExpiryEpoch(currentSeasonMonth),
+          expiresAt: fixtureExpiryEpoch(currentSeasonMonth),
         });
         if (!botRecord) {
           ({ data: botRecord } = await client.models.BotTeam.get({ id: botId }));

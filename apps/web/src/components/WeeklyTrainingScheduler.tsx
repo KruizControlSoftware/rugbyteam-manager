@@ -24,6 +24,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 interface WeeklyTrainingSchedulerProps {
   managerProfileId: string;
   currentWeek: number;
+  displayWeek: number;
   players: ReadonlyArray<VirtualPlayer>;
   trainingOptions: ReadonlyArray<TrainingOption>;
   scheduleEntries: ReadonlyArray<TrainingScheduleEntry>;
@@ -40,8 +41,6 @@ const DAY_META: ReadonlyArray<{
   { day: 3, shortName: "Wed (D3)", matchTag: "League Match" },
   { day: 4, shortName: "Thu (D4)", matchTag: "League Match" },
   { day: 5, shortName: "Fri (D5)", matchTag: "League Match" },
-  { day: 6, shortName: "Sat (D6)", matchTag: "Cup Knockout" },
-  { day: 7, shortName: "Sun (D7)", matchTag: "Ladder Challenge" },
 ];
 
 type NumericAttrKey = Exclude<
@@ -122,6 +121,7 @@ function buildPlayerPreviewBars(
 export function WeeklyTrainingScheduler({
   managerProfileId,
   currentWeek,
+  displayWeek,
   players,
   trainingOptions,
   scheduleEntries,
@@ -301,12 +301,12 @@ export function WeeklyTrainingScheduler({
     <Card className="border-slate-800 bg-slate-900 text-slate-100">
       <CardHeader className="border-b border-slate-800 pb-4">
         <CardTitle className="text-xl font-bold">
-          Weekly Training Planner — Week {currentWeek}
+          Weekly Training Planner — Week {displayWeek}
         </CardTitle>
         <CardDescription className="text-slate-400">
           Select any empty slot (up to {MAX_TRAINING_LANES_PER_DAY} lanes/day,{" "}
-          {DAYS_PER_TRAINING_WEEK} days/week) to assign an exercise. Today&apos;s slots are locked
-          while daily training processes at 0:00 GMT.
+          {DAYS_PER_TRAINING_WEEK} days/week) to assign an exercise. Today&apos;s slots are locked.
+          Training runs Monday to Friday.
         </CardDescription>
       </CardHeader>
 
@@ -414,8 +414,8 @@ export function WeeklyTrainingScheduler({
           </div>
         )}
 
-        {/* 7-Day x 3-Lane Visual Grid */}
-        <div className="grid gap-3 xl:grid-cols-7">
+        {/* 5-Day x 3-Lane Visual Grid */}
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
           {DAY_META.map(({ day, shortName, matchTag }) => {
             const isTodayLocked = day === todayDayOfWeek;
 

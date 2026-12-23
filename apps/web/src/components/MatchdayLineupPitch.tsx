@@ -1,3 +1,4 @@
+import { orderedRoster } from "@/lib/roster";
 import { useMemo, useState } from "react";
 import {
   HEIGHT_LABELS,
@@ -20,7 +21,10 @@ export function MatchdayLineupPitch({
   players,
   onSaved,
 }: MatchdayLineupPitchProps) {
-  const activePlayers = useMemo(() => players.filter((p) => p.status === "active"), [players]);
+  const activePlayers = useMemo(
+    () => orderedRoster(players).filter((p) => p.status === "active"),
+    [players],
+  );
 
   const [starters, setStarters] = useState<Record<number, string | null>>(() => {
     const map: Record<number, string | null> = {};
@@ -234,8 +238,18 @@ export function MatchdayLineupPitch({
 
   const assignedStarterCount = Object.values(starters).filter(Boolean).length;
 
+  const autoAssign = (
+    <Button
+      type="button"
+      disabled={isSaving}
+      className="mb-2 bg-blue-600 text-white hover:bg-blue-700"
+      onClick={handleAutoFillLineup}
+    >
+      Auto-Assign 1–25
+    </Button>
+  );
   return (
-    <Card className="border-slate-800 bg-slate-900 text-slate-100">
+    <Card className="min-w-0 border-slate-800 bg-slate-900 text-slate-100">
       <CardHeader className="flex flex-col gap-4 border-b border-slate-800 pb-4 md:flex-row md:items-center md:justify-between">
         <div>
           <CardTitle className="text-xl font-bold">
@@ -249,9 +263,6 @@ export function MatchdayLineupPitch({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={handleAutoFillLineup}>
-            Auto-Assign 1–25
-          </Button>
           <Button
             type="button"
             size="sm"
@@ -266,14 +277,14 @@ export function MatchdayLineupPitch({
         </div>
       </CardHeader>
 
-      <CardContent className="pt-6">
+      <CardContent className="px-3 pt-6 sm:px-6">
         {statusMessage && (
           <div className="mb-4 rounded-md border border-sky-500/40 bg-sky-950/50 p-3 text-xs text-sky-300">
             {statusMessage}
           </div>
         )}
 
-        <div className="grid gap-6 lg:grid-cols-[1fr_320px]">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
           {/* Graphical Rugby Pitch */}
           <div className="relative mx-auto hidden aspect-[68/100] w-full max-w-[660px] overflow-hidden rounded-xl border-2 border-emerald-700/70 bg-emerald-950 shadow-inner lg:block">
             <svg
@@ -439,7 +450,7 @@ export function MatchdayLineupPitch({
               );
             })}
           </div>
-          <div className="space-y-5 lg:hidden">
+          <div className="min-w-0 space-y-5 lg:hidden">
             <section aria-labelledby="mobile-starters-title" className="space-y-2">
               <h3 id="mobile-starters-title" className="text-sm font-bold text-slate-100">
                 Starting XV
@@ -462,7 +473,7 @@ export function MatchdayLineupPitch({
                         handleRemoveFromPitchSlot(position.number);
                       }
                     }}
-                    className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-2 text-sm text-slate-100"
+                    className="w-0 min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-2 text-sm text-slate-100"
                   >
                     <option value="">Unassigned</option>
                     {activePlayers.map((player) => (
@@ -478,6 +489,7 @@ export function MatchdayLineupPitch({
               <h3 id="mobile-replacements-title" className="text-sm font-bold text-slate-100">
                 Replacements and unpositioned players
               </h3>
+              {autoAssign}
               {replacementIds.map((playerId, index) => {
                 const player = playerById.get(playerId);
                 if (!player) {
@@ -489,7 +501,7 @@ export function MatchdayLineupPitch({
                     className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3"
                   >
                     <span className="w-8 shrink-0 text-xs font-bold text-amber-300">
-                      #{16 + index}
+                      {assignedStarterCount === 15 ? "#" + (16 + index) : "—"}
                     </span>
                     <span className="min-w-0 flex-1 truncate text-sm text-slate-100">
                       {player.name}
@@ -539,6 +551,7 @@ export function MatchdayLineupPitch({
               </p>
             </div>
 
+            {autoAssign}
             <div className="max-h-[620px] space-y-2 overflow-y-auto pr-1">
               {replacementIds.map((pid, idx) => {
                 const player = playerById.get(pid);
@@ -576,7 +589,7 @@ export function MatchdayLineupPitch({
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
-                          #{16 + idx}
+                          {assignedStarterCount === 15 ? "#" + (16 + idx) : "—"}
                         </span>
                         <span className="truncate text-xs font-semibold text-slate-100">
                           {player.name}

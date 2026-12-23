@@ -1,3 +1,4 @@
+import { orderedRoster, starterIds } from "@/lib/roster";
 import { useMemo, useState } from "react";
 import {
   createColumnHelper,
@@ -26,7 +27,7 @@ import type {
 } from "@rugbyteam-manager/schemas";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -50,7 +51,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { TriangleAlert } from "lucide-react";
+import { CircleHelp, Search, TriangleAlert } from "lucide-react";
 
 interface SquadRosterTableProps {
   players: ReadonlyArray<VirtualPlayer>;
@@ -116,9 +117,9 @@ function PlayerAttributeTooltip({
   keys: ReadonlyArray<DisplayAttributeKey>;
 }) {
   return (
-    <TooltipContent className="max-h-72 max-w-sm overflow-y-auto border-slate-700 bg-slate-950 p-3 text-slate-200">
+    <TooltipContent className="max-h-72 max-w-[min(24rem,92vw)] wrap-anywhere overflow-y-auto border-slate-700 bg-slate-950 p-3 text-slate-200">
       <div className="mb-2 font-semibold text-sky-300">{player.name} attributes</div>
-      <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+      <div className="grid grid-cols-1 min-[400px]:grid-cols-2 gap-x-4 gap-y-1 text-xs">
         {keys.map((key) => (
           <div key={key} className="flex justify-between gap-3">
             <span className="text-slate-400">
@@ -175,6 +176,17 @@ export function SquadRosterTable({
   asOfDescription,
   possibleBoundaryHits = {},
 }: SquadRosterTableProps) {
+  const [helpOpen, setHelpOpen] = useState(false);
+  const starters = useMemo(() => starterIds(players), [players]);
+  const nameClass = useMemo(
+    () => (player: VirtualPlayer) =>
+      player.status === "youth"
+        ? "text-orange-400"
+        : starters.has(player.id)
+          ? "text-green-400"
+          : "text-blue-400",
+    [starters],
+  );
   const [nameFilter, setNameFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
   const [positionFilter, setPositionFilter] = useState<PositionFilter>("ALL");
@@ -187,7 +199,7 @@ export function SquadRosterTable({
 
   const filteredData = useMemo(() => {
     const query = nameFilter.trim().toLowerCase();
-    return players.filter((p) => {
+    return orderedRoster(players).filter((p) => {
       const matchesStatus = statusFilter === "ALL" || p.status === statusFilter;
       const matchesPosition = positionFilter === "ALL" || p.positionGroup === positionFilter;
       const matchesName = !query || p.name.toLowerCase().includes(query);
@@ -206,7 +218,9 @@ export function SquadRosterTable({
               ? []
               : ALL_ATTRIBUTE_KEYS.filter((key) => !ATTRIBUTE_GROUPS[categoryView].includes(key));
           return (
-            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-100">
+            <span
+              className={`inline-flex items-center gap-1.5 font-semibold ${nameClass(info.row.original)}`}
+            >
               {hiddenAttributeKeys.length > 0 ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -231,7 +245,8 @@ export function SquadRosterTable({
                     />
                   </TooltipTrigger>
                   <TooltipContent>
-                    Possible same-day boundary reached: {hits.join(", ")}
+                    The saved value reached a limit. The earlier value may be approximate for{" "}
+                    {hits.join(", ")}.
                   </TooltipContent>
                 </Tooltip>
               )}
@@ -239,23 +254,8 @@ export function SquadRosterTable({
           );
         },
       }),
-      columnHelper.accessor("status", {
-        header: "Status",
-        cell: (info) => {
-          const status = info.getValue();
-          return status === "active" ? (
-            <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-950/60 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-              {PLAYER_STATUS_LABELS.active}
-            </span>
-          ) : (
-            <span className="inline-flex items-center rounded-full border border-amber-500/30 bg-amber-950/60 px-2 py-0.5 text-[11px] font-medium text-amber-300">
-              Youth Academy
-            </span>
-          );
-        },
-      }),
       columnHelper.accessor("positionGroup", {
-        header: "Position Group",
+        header: "Speciality",
         cell: (info) => (
           <span className="inline-flex items-center rounded bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300">
             {info.getValue()}
@@ -266,14 +266,14 @@ export function SquadRosterTable({
         header: "Age",
       }),
       columnHelper.accessor("managerAttunement", {
-        header: "Manager Rapport",
+        header: "Loyalty",
         cell: (info) => {
           const level = info.getValue();
           return (
             <span
               className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${getAttunementBadgeClass(level)}`}
             >
-              {level}/100 · {getAttunementLabel(level)}
+              {getAttunementLabel(level)}
             </span>
           );
         },
@@ -284,12 +284,11 @@ export function SquadRosterTable({
         cell: (info) => (
           <Button
             type="button"
-            size="sm"
-            variant="outline"
-            className="h-6 px-2 text-[11px]"
+            aria-label={`View synergy for ${info.row.original.name}`}
+            className="size-6 pointer-coarse:size-9 shrink-0 border border-sky-400 bg-blue-700 p-0 has-[>svg]:px-0 text-white hover:bg-blue-600"
             onClick={() => setSynergyPlayer(info.row.original)}
           >
-            Matrix
+            <Search size={12} className="size-3!" aria-hidden="true" />
           </Button>
         ),
       }),
@@ -377,7 +376,7 @@ export function SquadRosterTable({
     }
 
     return [...baseCols, ...physicalCols, ...technicalCols, ...mentalCols, ...dynamicCols];
-  }, [categoryView, possibleBoundaryHits]);
+  }, [categoryView, possibleBoundaryHits, nameClass]);
 
   const table = useTable({
     features,
@@ -385,6 +384,10 @@ export function SquadRosterTable({
     columns,
   });
 
+  // Keep the academy below the A-side even after a manual column sort.
+  const rows = [...table.getRowModel().rows].sort(
+    (a, b) => Number(a.original.status === "youth") - Number(b.original.status === "youth"),
+  );
   const categories: ReadonlyArray<CategoryFilter> = [
     "ALL",
     "Core Physical",
@@ -400,19 +403,34 @@ export function SquadRosterTable({
     return players.filter((p) => p.id !== synergyPlayer.id);
   }, [players, synergyPlayer]);
   return (
-    <Card className="border-slate-800 bg-slate-900 text-slate-100">
+    <Card className="min-w-0 border-slate-800 bg-slate-900 text-slate-100">
       <CardHeader className="space-y-4 border-b border-slate-800 pb-4">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div>
-            <CardTitle className="text-xl font-bold">
-              Club Squad Roster ({players.length})
+            <CardTitle className="flex items-center gap-1.5 text-xl font-bold">
+              Club Squad Roster
+              <Tooltip open={helpOpen} onOpenChange={setHelpOpen}>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    className="grid size-8 shrink-0 place-items-center text-sky-300 hover:text-sky-100"
+                    aria-label="About the squad roster"
+                    onClick={() => setHelpOpen(true)}
+                  >
+                    <CircleHelp className="size-5" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent
+                  className="max-w-[min(22rem,90vw)] bg-slate-950 text-slate-100"
+                  sideOffset={6}
+                >
+                  {asOfDescription}
+                  <br />
+                  {PLAYER_STATUS_LABELS.active} {activeCount}/{MAX_ACTIVE_PLAYERS} • Youth Academy{" "}
+                  {youthCount}/{MAX_YOUTH_PLAYERS}
+                </TooltipContent>
+              </Tooltip>
             </CardTitle>
-            <CardDescription className="text-slate-400">
-              {asOfDescription}
-              <br />
-              {PLAYER_STATUS_LABELS.active}: {activeCount}/{MAX_ACTIVE_PLAYERS} • Youth Academy:{" "}
-              {youthCount}/{MAX_YOUTH_PLAYERS}
-            </CardDescription>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -469,11 +487,11 @@ export function SquadRosterTable({
               }}
             >
               <SelectTrigger className="h-8 w-full sm:w-44 border-slate-700 bg-slate-950 text-xs">
-                <SelectValue placeholder="Position Group" />
+                <SelectValue placeholder="Speciality" />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="ALL" className="text-xs">
-                  All Position Groups
+                  All Specialities
                 </SelectItem>
                 {PositionGroupSchema.options.map((group) => (
                   <SelectItem key={group} value={group} className="text-xs">
@@ -544,7 +562,7 @@ export function SquadRosterTable({
                 </TableHeader>
 
                 <TableBody>
-                  {table.getRowModel().rows.map((row) => (
+                  {rows.map((row) => (
                     <TableRow key={row.id} className="border-slate-800 hover:bg-slate-800/50">
                       {row.getAllCells().map((cell) => (
                         <TableCell
@@ -560,7 +578,7 @@ export function SquadRosterTable({
               </Table>
             </div>
             <div className="space-y-2 lg:hidden">
-              {table.getRowModel().rows.map((row) => {
+              {rows.map((row) => {
                 const player = row.original;
                 const hits = possibleBoundaryHits[player.id] ?? [];
                 return (
@@ -575,7 +593,7 @@ export function SquadRosterTable({
                             <TooltipTrigger asChild>
                               <button
                                 type="button"
-                                className="truncate text-left text-sm font-semibold text-slate-100 underline decoration-dotted underline-offset-2"
+                                className={`min-w-0 wrap-anywhere text-left text-sm font-semibold underline decoration-dotted underline-offset-2 ${nameClass(player)}`}
                               >
                                 {player.name}
                               </button>
@@ -584,33 +602,29 @@ export function SquadRosterTable({
                           </Tooltip>
                           {hits.length > 0 && (
                             <TriangleAlert
-                              aria-label={`Possible boundary reached: ${hits.join(", ")}`}
+                              aria-label={`Earlier values may be approximate for ${hits.join(", ")}`}
                               className="size-4 shrink-0 text-orange-400"
                             />
                           )}
                         </div>
                         <p className="mt-1 text-xs text-slate-400">
-                          {player.status === "active"
-                            ? PLAYER_STATUS_LABELS.active
-                            : "Youth Academy"}{" "}
-                          · {player.positionGroup} · Age {player.age}
+                          {player.positionGroup} · Age {player.age}
                         </p>
                       </div>
                       <Button
                         type="button"
-                        size="sm"
-                        variant="outline"
-                        className="h-7 shrink-0 px-2 text-[11px]"
+                        aria-label={`View synergy for ${player.name}`}
+                        className="size-6 pointer-coarse:size-9 shrink-0 border border-sky-400 bg-blue-700 p-0 has-[>svg]:px-0 text-white hover:bg-blue-600"
                         onClick={() => setSynergyPlayer(player)}
                       >
-                        Synergy
+                        <Search size={12} className="size-3!" aria-hidden="true" />
                       </Button>
                     </div>
                     <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
                       <span
                         className={`rounded-full border px-2 py-0.5 ${getAttunementBadgeClass(player.managerAttunement)}`}
                       >
-                        Rapport {player.managerAttunement}/100
+                        Loyalty · {getAttunementLabel(player.managerAttunement)}
                       </span>
                       {categoryView !== "ALL" &&
                         ATTRIBUTE_GROUPS[categoryView].map((key) => (
@@ -648,11 +662,9 @@ export function SquadRosterTable({
               {synergyPlayer?.name} — Teammate Synergy Matrix
             </DialogTitle>
             <DialogDescription className="text-slate-400">
-              Manager Rapport:{" "}
+              Loyalty:{" "}
               <strong className="text-slate-200">
-                {synergyPlayer
-                  ? `${synergyPlayer.managerAttunement}/100 · ${getAttunementLabel(synergyPlayer.managerAttunement)}`
-                  : "Poor"}
+                {synergyPlayer ? getAttunementLabel(synergyPlayer.managerAttunement) : "Poor"}
               </strong>{" "}
               • Attunement and teammate synergy range from 0 to 100.
             </DialogDescription>
@@ -678,7 +690,7 @@ export function SquadRosterTable({
                     <span
                       className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${getAttunementBadgeClass(level)}`}
                     >
-                      {level}/100 · {getAttunementLabel(level)}
+                      {getAttunementLabel(level)}
                     </span>
                   </div>
                 );

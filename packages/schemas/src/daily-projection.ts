@@ -7,6 +7,8 @@ import {
   evaluatePlayerNeglectDecay,
   evaluateTeamSkillDecay,
   getGmtDayInfo,
+  DAYS_PER_TRAINING_WEEK,
+  fitsTrainingWeek,
 } from "./training.js";
 import type {
   PlayerTrainingBenefit,
@@ -414,15 +416,24 @@ export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectio
   const hasMatchToday = input.todayMatches.length > 0;
   const persistedToday = input.lastProcessedGmtDate === gmtDateStr;
   const players = new Map(
-    input.players.map((player) => [player.id, { ...player } satisfies VirtualPlayer]),
+    input.players.map((player) => [
+      player.id,
+      { ...player, playerSynergies: { ...player.playerSynergies } } satisfies VirtualPlayer,
+    ]),
   );
   const metadata = new Map(input.playerMetadata.map((item) => [item.playerId, { ...item }]));
   const teamSkills: TeamChemistryInput = { ...input.teamSkills };
   const skillTimestamps = parseStringMap(input.lastTrainedSkills);
+  const trainingEntries =
+    dayOfWeek > DAYS_PER_TRAINING_WEEK
+      ? []
+      : input.scheduleEntries.filter((entry) =>
+          fitsTrainingWeek(entry.startDay, entry.durationDays),
+        );
   const dueEntries = buildTodaysEntries(
     input.currentWeek,
     dayOfWeek,
-    input.scheduleEntries,
+    trainingEntries,
     input.trainingOptions,
   );
 
@@ -432,7 +443,7 @@ export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectio
       metadata,
       teamSkills,
       skillTimestamps,
-      input.scheduleEntries,
+      trainingEntries,
       input.trainingOptions,
       input.currentWeek,
       dayOfWeek,
@@ -542,30 +553,31 @@ export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectio
   const effectsNote =
     "Match and injury effects are placeholders and currently have no numeric attribute changes.";
   const possibleBoundaryHits: Record<string, Array<string>> = {};
-  if (!persistedToday || beforeCutoff) {
-    for (const projected of players.values()) {
-      const persisted = input.players.find((player) => player.id === projected.id);
-      if (!persisted) {
+  // Only reversing an already settled effect can lose information at a saved limit.
+  // Forward projections (including normal rest and exact drops to zero) are known.
+  if (persistedToday && beforeCutoff) {
+    for (const persisted of input.players) {
+      const projected = players.get(persisted.id);
+      if (!projected) {
         continue;
       }
-      const hits: Array<string> = BOUNDARY_CHECK_ATTRIBUTES.filter((key) => {
+      const hits: Array<string> = [];
+      for (const key of BOUNDARY_CHECK_ATTRIBUTES) {
         const rule = PLAYER_ATTRIBUTE_RULES[key];
-        const next = projected[key];
         const previous = persisted[key];
-        return (
-          typeof next === "number" &&
-          typeof previous === "number" &&
-          next !== previous &&
-          (next <= rule.min || next >= rule.max || previous <= rule.min || previous >= rule.max)
-        );
-      });
-      for (const [teammateId, next] of Object.entries(projected.playerSynergies)) {
-        const previous = persisted.playerSynergies[teammateId] ?? 0;
-        if (next !== previous && (next <= 0 || next >= 100 || previous <= 0 || previous >= 100)) {
-          hits.push(`Synergy (${teammateId})`);
+        if (projected[key] !== previous && (previous === rule.min || previous === rule.max)) {
+          hits.push(rule.label);
         }
       }
-      if (hits.length > 0) {
+      if (
+        Object.entries(persisted.playerSynergies).some(
+          ([id, value]) =>
+            (value === 0 || value === 100) && projected.playerSynergies[id] !== value,
+        )
+      ) {
+        hits.push("Teammate synergy");
+      }
+      if (hits.length) {
         possibleBoundaryHits[projected.id] = hits;
       }
     }

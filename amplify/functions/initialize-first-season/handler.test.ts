@@ -9,6 +9,8 @@ import {
   VirtualPlayerSchema,
 } from "@rugbyteam-manager/schemas";
 import { matchIndexLevel } from "../shared/match-index";
+import { generateInitialPlayers } from "../create-player/generate";
+import { prepareSquad } from "./admission";
 
 const store = vi.hoisted(() => ({
   commit: vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>(),
@@ -230,6 +232,43 @@ test("every competition supplies a concrete index level, and leagues require a d
   expect(matchIndexLevel({ competitionType: "league", leagueLevel: 3 })).toBe(3);
   expect(() => matchIndexLevel({ competitionType: "league" })).toThrow();
 });
+
+test.each(["manual", "Generate All"])(
+  "%s initializes all 35 players with 34 teammate scores at 50",
+  (mode) => {
+    const { stored, roster } = setup();
+    const generated = mode === "Generate All" ? generateInitialPlayers() : [];
+    const players = roster.map((player, index) => {
+      const input = generated[index] ?? player;
+      return {
+        ...player,
+        ...input,
+        availableTrainingPoints: initialPlayerBalance(input),
+        lastTrainedAttributes: null,
+        lastTrainedSynergies: null,
+      };
+    });
+    const now = new Date().toISOString();
+    const writes = prepareSquad(stored, "saved", players, now);
+    expect(writes).toHaveLength(35);
+    for (const [index, { Update }] of writes.entries()) {
+      expect(Update?.Key?.id.S).toBe(players[index].id);
+      const fields = Object.fromEntries(
+        Object.entries(Update!.ExpressionAttributeNames!).map(([alias, name]) => [
+          name,
+          Update!.ExpressionAttributeValues![alias.replace("#c", ":v")],
+        ]),
+      );
+      const teammates = players.filter((p) => p.id !== players[index].id);
+      expect(fields.playerSynergies.M).toEqual(
+        Object.fromEntries(teammates.map(({ id }) => [id, { N: "50" }])),
+      );
+      expect(fields.lastTrainedSynergies.M).toEqual(
+        Object.fromEntries(teammates.map(({ id }) => [id, { S: now }])),
+      );
+    }
+  },
+);
 
 test("an entire previously initialized roster is verified without rewriting training data", async () => {
   const { roster } = setup();

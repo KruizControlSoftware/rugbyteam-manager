@@ -1,3 +1,4 @@
+import { localDateTime } from "@/lib/local-time";
 import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
@@ -130,37 +131,36 @@ export function RecentMatchesView({ managerProfileId }: { managerProfileId: stri
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h2 className="text-xl font-semibold">Recent matches</h2>
-          <p className="text-sm text-muted-foreground">
+          <p className="text-sm text-slate-300">
             Completed matches from the current and previous seasons.
           </p>
         </div>
         <Input
           aria-label="Search recent matches"
-          className="w-full sm:max-w-xs"
+          className="w-full border-slate-600 bg-slate-950 text-slate-100 placeholder:text-slate-400 sm:max-w-xs"
           placeholder="Search teams, competition, score…"
           value={search}
           onChange={(event) => setSearch(event.target.value)}
         />
       </div>
       {loading ? (
-        <p className="py-8 text-center text-sm text-muted-foreground">Loading match history…</p>
+        <p className="py-8 text-center text-sm text-slate-300">Loading match history…</p>
       ) : error ? (
-        <Card>
-          <CardContent className="p-5 text-sm text-destructive">{error}</CardContent>
+        <Card className="border-slate-700 bg-slate-950 text-slate-100">
+          <CardContent className="p-5 text-sm text-rose-300">{error}</CardContent>
         </Card>
       ) : visibleMatches.length ? (
         <div className="grid gap-3">
           {visibleMatches.map((match) => {
-            const date = new Date(`${match.matchDateGmt}T${match.matchTimeGmt}:00Z`);
             return (
-              <Card key={match.id}>
+              <Card key={match.id} className="border-slate-700 bg-slate-950 text-slate-100">
                 <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0 p-4 pb-2">
                   <div className="min-w-0">
                     <CardTitle className="text-base">
-                      {match.teamName} <span className="font-normal text-muted-foreground">vs</span>{" "}
+                      {match.teamName} <span className="font-normal text-slate-300">vs</span>{" "}
                       {match.opponentTeamName}
                     </CardTitle>
-                    <p className="mt-1 text-xs text-muted-foreground">
+                    <p className="mt-1 text-xs text-slate-300">
                       {competitionLabel(match)} · {match.seasonMonth}
                     </p>
                   </div>
@@ -168,17 +168,8 @@ export function RecentMatchesView({ managerProfileId }: { managerProfileId: stri
                     {match.teamScore}–{match.opponentScore}
                   </p>
                 </CardHeader>
-                <CardContent className="flex flex-wrap justify-between gap-2 px-4 pb-4 text-xs text-muted-foreground">
-                  <span>
-                    {Number.isNaN(date.getTime())
-                      ? match.matchDateGmt
-                      : date.toLocaleString(undefined, {
-                          dateStyle: "medium",
-                          timeStyle: "short",
-                          timeZone: "UTC",
-                        })}{" "}
-                    GMT
-                  </span>
+                <CardContent className="flex flex-wrap justify-between gap-2 px-4 pb-4 text-xs text-slate-300">
+                  <span>{localDateTime(match.matchDateGmt, match.matchTimeGmt)}</span>
                   <span>
                     {match.teamScore > match.opponentScore
                       ? "Win"
@@ -192,7 +183,7 @@ export function RecentMatchesView({ managerProfileId }: { managerProfileId: stri
           })}
         </div>
       ) : (
-        <p className="rounded-md border p-8 text-center text-sm text-muted-foreground">
+        <p className="rounded-md border p-8 text-center text-sm text-slate-300">
           No completed matches found.
         </p>
       )}

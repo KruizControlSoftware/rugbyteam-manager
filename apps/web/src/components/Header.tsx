@@ -21,6 +21,27 @@ export default function Header() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
 
   useEffect(() => {
+    function closeOutside(event: Event) {
+      const menu = menuRef.current;
+      if (menu?.open && !event.composedPath().includes(menu)) {
+        menu.open = false;
+      }
+    }
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape" && menuRef.current?.open) {
+        menuRef.current.open = false;
+        menuRef.current.querySelector("summary")?.focus();
+      }
+    }
+    document.addEventListener("click", closeOutside, true);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("click", closeOutside, true);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, []);
+
+  useEffect(() => {
     let active = true;
     async function refreshAvatar() {
       try {
@@ -108,12 +129,8 @@ export default function Header() {
                 strokeLinecap="round"
                 strokeLinejoin="round"
               >
-                <path d="M14 21v8h4v-8" fill="#334155" />
-                <path d="M3 21v-7a6 6 0 0 1 6-6h14a6 6 0 0 1 6 6v7Z" fill="#0369a1" />
-                <path d="M3 21v-7a6 6 0 0 1 12 0v7Z" fill="#0f172a" />
-                <path d="M6.5 14h5" />
-                <path d="M20 15V3h7v4h-7" stroke="#fda4af" fill="#fb7185" />
-                <circle cx="20" cy="15" r="1.5" fill="currentColor" />
+                <path d="M21 5H6a3 3 0 0 0-3 3v9a3 3 0 0 0 3 3h2v5l5-5h8a3 3 0 0 0 3-3V8a3 3 0 0 0-3-3Z" />
+                <path d="M8 10h11M8 15h7M28 12v10a3 3 0 0 1-3 3h-1v4l-5-4h-5" />
               </svg>
               {unreadMailAndMessageCount > 0 && (
                 <span className="absolute -right-2 -top-2 min-w-5 rounded-full bg-rose-500 px-1 text-center text-[10px] font-bold leading-5 text-white shadow">

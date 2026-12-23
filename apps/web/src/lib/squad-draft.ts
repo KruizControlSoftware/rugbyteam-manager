@@ -1,92 +1,45 @@
-import type { GraphQLQuery } from "aws-amplify/api";
-import type { TeamChemistryInput } from "@rugbyteam-manager/schemas";
 import { loadAmplifyDataClient } from "./load-amplify-data-client";
 
-// The owner can update this string, but a GraphQL null is a field deletion.
-// JSON null clears the draft while keeping the update owner-authorized.
 const clearedDraft = "null";
 
-const mutation = `mutation UpdateSquadProfile($input: UpdateManagerProfileInput!, $condition: ModelManagerProfileConditionInput!) {
-  updateManagerProfile(input: $input, condition: $condition) { id }
-}`;
-
-type DraftUpdate = { onboardingPlayerDraft: string };
-type ChemistryUpdate =
-  | DraftUpdate
-  | (DraftUpdate & TeamChemistryInput & { lastTrainedSkills: string });
-
-// The two editors share one owner-only field. The squad lock separates their writes.
-async function updateSquadProfile(
-  id: string,
+async function saveProgress(
+  managerProfileId: string,
+  action: "squad" | "lock" | "chemistry" | "submit",
   previous: string | null,
-  changes: ChemistryUpdate | { isPlayersLocked: true },
-  step: "squad" | "chemistry",
+  value: string | null,
 ) {
   const client = await loadAmplifyDataClient();
-  const result = await client.graphql<
-    GraphQLQuery<{ updateManagerProfile: { id: string } | null }>
-  >({
-    query: mutation,
-    variables: {
-      input: { id, ...changes },
-      condition: {
-        and: [
-          step === "chemistry"
-            ? { isPlayersLocked: { eq: true }, isSquadInitialized: { eq: false } }
-            : {
-                or: [
-                  { isPlayersLocked: { attributeExists: false } },
-                  { isPlayersLocked: { eq: false } },
-                ],
-              },
-          previous === null
-            ? {
-                or: [
-                  { onboardingPlayerDraft: { attributeExists: false } },
-                  { onboardingPlayerDraft: { attributeType: "_null" } },
-                  { onboardingPlayerDraft: { eq: clearedDraft } },
-                ],
-              }
-            : { onboardingPlayerDraft: { eq: previous } },
-        ],
-      },
-    },
+  const result = await client.mutations.saveOnboardingProgress({
+    managerProfileId,
+    action,
+    expectedDraft: previous ?? clearedDraft,
+    nextDraft: value ?? clearedDraft,
   });
-  if (!("data" in result) || result.errors?.length || !result.data?.updateManagerProfile) {
-    if (step === "chemistry") {
-      throw new Error(
-        "Could not save Team Chemistry. Reload to check for changes on another device.",
-        { cause: result },
-      );
-    }
+  if (result.errors?.length || result.data !== true) {
     throw new Error(
-      "isPlayersLocked" in changes
+      action === "lock"
         ? "Could not lock the squad. Reload to check for changes before trying again."
-        : "Unable to save player draft.",
+        : "Unable to save onboarding progress. Reload to check for changes.",
+      { cause: result },
     );
   }
 }
 
 export function writeSquadDraft(id: string, previous: string | null, value: string | null) {
-  return updateSquadProfile(
-    id,
-    previous,
-    { onboardingPlayerDraft: value ?? clearedDraft },
-    "squad",
-  );
+  return saveProgress(id, "squad", previous, value);
 }
 
 export function lockSquad(id: string) {
-  // Only lock an unlocked squad with no outstanding edit, including in another tab.
-  return updateSquadProfile(id, null, { isPlayersLocked: true }, "squad");
+  return saveProgress(id, "lock", null, null);
 }
 
 export function updateChemistryProfile(
   id: string,
   previous: string | null,
-  changes: ChemistryUpdate,
+  draft: string,
+  submit = false,
 ) {
-  return updateSquadProfile(id, previous, changes, "chemistry");
+  return saveProgress(id, submit ? "submit" : "chemistry", previous, draft);
 }
 
 // Serialize writes so each conditional update compares against the last acknowledged draft.

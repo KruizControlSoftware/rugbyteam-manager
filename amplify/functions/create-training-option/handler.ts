@@ -33,6 +33,13 @@ export const handler: Schema["createTrainingOptionForManager"]["functionHandler"
   if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
     throw new Error("Unauthorized");
   }
+  if (
+    !("groups" in identity) ||
+    !Array.isArray(identity.groups) ||
+    !identity.groups.includes("Admin")
+  ) {
+    throw new Error("Training catalog changes require administrator access.");
+  }
   const managerProfileId = String(event.arguments.managerProfileId);
   const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
     id: managerProfileId,
@@ -61,9 +68,7 @@ export const handler: Schema["createTrainingOptionForManager"]["functionHandler"
     teamBenefit: parseJsonField(event.arguments.teamBenefit, TeamTrainingBenefitSchema),
     playerBenefit: parseJsonField(event.arguments.playerBenefit, PlayerTrainingBenefitSchema),
   });
-  const created = await client.models.TrainingOption.create({
-    managerProfileId,
-    owner: String(profile.owner),
+  const fields = {
     name: input.name,
     description: input.description,
     level: input.level,
@@ -74,6 +79,28 @@ export const handler: Schema["createTrainingOptionForManager"]["functionHandler"
     teamBenefit: JSON.stringify(input.teamBenefit),
     playerBenefit: JSON.stringify(input.playerBenefit),
     isActive: true,
+  };
+  const id = event.arguments.optionId;
+  if (typeof id === "string" && id) {
+    const option = await client.models.TrainingOption.get({ id });
+    if (
+      option.errors?.length ||
+      !option.data ||
+      option.data.managerProfileId !== managerProfileId ||
+      option.data.owner !== profile.owner
+    ) {
+      throw new Error("Cannot edit this training option.");
+    }
+    const updated = await client.models.TrainingOption.update({ id, ...fields });
+    if (updated.errors?.length || !updated.data) {
+      throw new Error("Could not save this training option.");
+    }
+    return true;
+  }
+  const created = await client.models.TrainingOption.create({
+    ...fields,
+    managerProfileId,
+    owner: String(profile.owner),
   });
   if (created.errors?.length || !created.data) {
     throw new Error(created.errors?.[0]?.message ?? "Could not create the training option.");

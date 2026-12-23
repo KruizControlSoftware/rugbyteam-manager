@@ -1,3 +1,4 @@
+import { localDateTime } from "@/lib/local-time";
 import { useEffect, useState } from "react";
 import { getCurrentUser } from "aws-amplify/auth";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
@@ -87,7 +88,7 @@ export function MarkedForDeletionOverlay() {
         <h2 id="profile-deletion-title" className="mb-3 text-lg font-semibold">
           Profile deletion scheduled
         </h2>
-        <p>This profile will be deleted on {deletionDate}.</p>
+        <p>This profile will be deleted on {localDateTime(deletionDate)}.</p>
         {error && (
           <p className="mt-3 text-sm text-red-300" role="alert">
             {error}

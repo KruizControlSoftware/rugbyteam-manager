@@ -30,6 +30,12 @@ release. Add a tool name to select part of the graph. For example, run
 
 <!--VITE PLUS END-->
 
+## Amplify sandbox validation
+
+For an explicitly authorized Frankfurt rugbytest deployment, use `vp run sandbox`.
+It runs `vp check` after Amplify finishes generating function environment types.
+Do not run separate lint or type checks concurrently with Amplify synthesis.
+
 <!-- BEGIN AWS Agent Toolkit rules -->
 
 # AWS Guidance for the new AWS experience
@@ -108,3 +114,18 @@ Constraints for each level:
 - MUST still execute the user's choice if they disagree with a suggestion
 
 <!-- END AWS Agent Toolkit rules -->
+
+## Session checks and handoff
+
+The user requests an internet and AWS sign-in check before each new instruction or
+question. Follow the AWS skill lookup above first. Use a minimal read-only identity
+check in the selected Region. Report unavailable checks and continue independent local
+work. Keep live signups, game writes, deployments and teardown within explicit approval.
+
+Record decisions, remarks, intentions, reservations, open work, test results and explicit
+handoff requests in HANDOFF-NOTES.md as the work progresses. Append new dated bullets
+and include them in the relevant commit. Distinguish plans from verified results.
+Preserve existing notes and exclude secrets, identifiers and personal data. When the
+user commits directly, leave the notes ready to include. Git cannot read conversation
+history. After a commit verify that the local Vite+ post-commit hook refreshed
+HANDOFF-CODEX-LATEST.rtf. See README.md for recovery. Never commit recursively.

@@ -14,7 +14,7 @@ interface MatchFlowNotificationProps {
   teams: string;
   countdown?: string;
   score?: string;
-  kickoffTimeGmt?: string;
+  kickoffLocal?: string;
   onOpen?: () => void;
 }
 
@@ -91,7 +91,7 @@ export function MatchFlowNotification({
   teams,
   countdown,
   score,
-  kickoffTimeGmt,
+  kickoffLocal,
   onOpen,
 }: MatchFlowNotificationProps) {
   const presentation = flowPresentation[flow];
@@ -112,8 +112,8 @@ export function MatchFlowNotification({
             {countdown}
           </p>
         )}
-        {state === "countdown" && kickoffTimeGmt && (
-          <p className="mt-1 text-xs font-medium">Kick-off at {kickoffTimeGmt} GMT</p>
+        {state === "countdown" && kickoffLocal && (
+          <p className="mt-1 text-xs font-medium">Kick-off at {kickoffLocal}</p>
         )}
         {state !== "countdown" && score && <p className="mt-1 text-sm font-bold">{score}</p>}
       </div>

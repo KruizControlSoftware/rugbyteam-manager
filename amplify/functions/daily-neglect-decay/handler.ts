@@ -12,6 +12,9 @@ import {
   evaluatePlayerNeglectDecay,
   evaluateTeamSkillDecay,
   getGmtDayInfo,
+  DAYS_PER_TRAINING_WEEK,
+  fitsTrainingWeek,
+  builtinDrill,
   normalizeAttunementScore,
   normalizePlayerSynergyMap,
 } from "@rugbyteam-manager/schemas";
@@ -303,7 +306,14 @@ async function buildPlan(managerProfileId: string, date: Date): Promise<Settleme
   };
   const skillTimestamps = parseTimestamps(profile.lastTrainedSkills);
   for (const entry of entries) {
-    const option = optionMap.get(String(entry.trainingOptionId));
+    if (
+      dayOfWeek > DAYS_PER_TRAINING_WEEK ||
+      !fitsTrainingWeek(Number(entry.startDay), Number(entry.durationDays))
+    ) {
+      continue;
+    }
+    const option =
+      builtinDrill(String(entry.trainingOptionId)) ?? optionMap.get(String(entry.trainingOptionId));
     if (!option) {
       continue;
     }

@@ -1,3 +1,4 @@
+import { builtinDrill } from "@rugbyteam-manager/schemas";
 import { Amplify } from "aws-amplify";
 import { z } from "zod";
 import { generateClient } from "aws-amplify/data";
@@ -65,9 +66,12 @@ export const handler: Schema["createTrainingScheduleForManager"]["functionHandle
   if (entry.weekNumber !== Number(profile.currentWeek ?? 1)) {
     throw new Error("Training can only be scheduled for the current training week.");
   }
-  const { data: option, errors: optionErrors } = await client.models.TrainingOption.get({
-    id: entry.trainingOptionId,
-  });
+  const builtin = builtinDrill(entry.trainingOptionId);
+  const { data: option, errors: optionErrors } = builtin
+    ? { data: { ...builtin, managerProfileId, owner: profile.owner }, errors: undefined }
+    : await client.models.TrainingOption.get({
+        id: entry.trainingOptionId,
+      });
   if (optionErrors?.length) {
     throw new Error(optionErrors[0]?.message ?? "Could not verify the selected training option.");
   }

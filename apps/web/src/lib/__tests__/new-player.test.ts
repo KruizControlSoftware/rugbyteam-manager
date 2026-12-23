@@ -1,5 +1,7 @@
 import { expect, test } from "vite-plus/test";
 import {
+  generatePlayerName,
+  newPlayerTemplateBudget,
   STARTING_POSITIONS,
   TOTAL_INITIAL_SQUAD_SIZE,
   VirtualPlayerSchema,
@@ -7,11 +9,7 @@ import {
   calculateInitialPointsSpent,
   getInitialTrainingPointsPool,
 } from "@rugbyteam-manager/schemas";
-import {
-  generatePlayerName,
-  needsPlayerSaveConfirmation,
-  newPlayerTemplateBudget,
-} from "../new-player";
+import { needsPlayerSaveConfirmation } from "../new-player";
 
 test("only first saves below 67% of the player's own allowance require confirmation", () => {
   const pool = getInitialTrainingPointsPool("active", 18);

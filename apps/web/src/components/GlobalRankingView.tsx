@@ -138,11 +138,11 @@ export function GlobalRankingView() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h2 className="text-xl font-semibold">Global ranking</h2>
-          <p className="text-sm text-muted-foreground">Search teams or sort by any column.</p>
+          <p className="text-sm text-slate-300">Search teams or sort by any column.</p>
         </div>
         <Input
           aria-label="Search team rankings"
-          className="w-full sm:max-w-xs"
+          className="w-full border-slate-600 bg-slate-950 text-slate-100 placeholder:text-slate-400 sm:max-w-xs"
           placeholder="Search team, ranking, or delta"
           value={search}
           onChange={(event) => {
@@ -159,19 +159,19 @@ export function GlobalRankingView() {
               key={row.ranking}
               className={
                 row.ranking === 1
-                  ? "border-amber-400 bg-amber-50/70 dark:bg-amber-950/20"
-                  : "border-border"
+                  ? "border-amber-400 bg-slate-950 text-slate-100"
+                  : "border-slate-700 bg-slate-950 text-slate-100"
               }
             >
               <CardContent className="flex min-h-24 items-center justify-between gap-3 p-4">
                 <div className="min-w-0">
-                  <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-300">
                     #{row.ranking}
                   </p>
                   <p className="truncate text-lg font-bold">{row.teamName}</p>
                 </div>
                 <p
-                  className={`shrink-0 text-xl font-bold tabular-nums ${row.delta > 0 ? "text-green-600" : row.delta < 0 ? "text-red-600" : "text-muted-foreground"}`}
+                  className={`shrink-0 text-xl font-bold tabular-nums ${row.delta > 0 ? "text-green-400" : row.delta < 0 ? "text-red-400" : "text-slate-300"}`}
                 >
                   {row.delta > 0 ? `+${row.delta}` : row.delta}
                 </p>
@@ -182,10 +182,10 @@ export function GlobalRankingView() {
       )}
 
       {loading ? (
-        <p className="py-8 text-center text-sm text-muted-foreground">Loading rankings…</p>
+        <p className="py-8 text-center text-sm text-slate-300">Loading rankings…</p>
       ) : error ? (
-        <Card>
-          <CardContent className="p-5 text-sm text-destructive">{error}</CardContent>
+        <Card className="border-slate-700 bg-slate-950 text-slate-100">
+          <CardContent className="p-5 text-sm text-rose-300">{error}</CardContent>
         </Card>
       ) : (
         <>
@@ -194,7 +194,7 @@ export function GlobalRankingView() {
               <TableHeader>
                 <TableRow>
                   {(["teamName", "ranking", "delta"] as const).map((key) => (
-                    <TableHead key={key}>
+                    <TableHead key={key} className="text-blue-100">
                       <button
                         type="button"
                         className="font-semibold hover:underline"
@@ -214,7 +214,7 @@ export function GlobalRankingView() {
                       <TableCell className="font-medium">{row.teamName}</TableCell>
                       <TableCell className="tabular-nums">{row.ranking}</TableCell>
                       <TableCell
-                        className={`font-semibold tabular-nums ${row.delta > 0 ? "text-green-600" : row.delta < 0 ? "text-red-600" : "text-muted-foreground"}`}
+                        className={`font-semibold tabular-nums ${row.delta > 0 ? "text-green-400" : row.delta < 0 ? "text-red-400" : "text-slate-300"}`}
                       >
                         {row.delta > 0 ? `+${row.delta}` : row.delta}
                       </TableCell>
@@ -222,7 +222,7 @@ export function GlobalRankingView() {
                   ))
                 ) : (
                   <TableRow>
-                    <TableCell className="h-20 text-center text-muted-foreground" colSpan={3}>
+                    <TableCell className="h-20 text-center text-slate-300" colSpan={3}>
                       No teams match this search.
                     </TableCell>
                   </TableRow>
@@ -231,7 +231,7 @@ export function GlobalRankingView() {
             </Table>
           </div>
           <div className="flex items-center justify-between gap-3">
-            <p className="text-sm text-muted-foreground">
+            <p className="text-sm text-slate-300">
               Page {page + 1} of {pageCount} · up to {PAGE_SIZE} teams per page
             </p>
             <div className="flex gap-2">

@@ -39,7 +39,11 @@ test.each([
   mocks.profiles.mockResolvedValue({
     data: [{ id: "club", owner: "me", teamName: "Test", isPlayersLocked }],
   });
-  mocks.players.mockResolvedValue({ data: [] });
+  mocks.players.mockResolvedValue({
+    data: isPlayersLocked
+      ? Array.from({ length: 35 }, (_, i) => ({ id: String(i), managerProfileId: "club" }))
+      : [],
+  });
   const router = createRouter({
     routeTree,
     history: createMemoryHistory({ initialEntries: [initial] }),
@@ -215,5 +219,41 @@ test("custom cards preserve the selected position for editing, including older s
   expect(squadReviewRows([matching])[0]?.position).toBe("Loosehead Prop");
   expect(squadReviewRows([{ ...matching, templateApplied: false }])[0]?.position).toBe(
     "Custom Setting",
+  );
+});
+
+test("refreshing after Generate All preserves numeric slot order and editable roles", async () => {
+  mocks.profiles.mockResolvedValue({
+    data: [{ id: "club", owner: "me", teamName: "Test", isPlayersLocked: false }],
+  });
+  mocks.players.mockResolvedValue({ data: [] });
+  const router = createRouter({
+    routeTree,
+    history: createMemoryHistory({ initialEntries: ["/onboarding-squad"] }),
+    context: { queryClient: new QueryClient() },
+    isServer: false,
+    origin: "http://localhost",
+  });
+  await router.load();
+  const players = Array.from({ length: 35 }, (_, slot) => ({
+    id: "initial-club-" + slot,
+    managerProfileId: "club",
+    name: "Player " + slot,
+    createdAt: "2026-12-23T00:00:00.000Z",
+    status: slot < 25 ? "active" : "youth",
+    templateApplied: true,
+    templatePosition: 1,
+    positionGroup: "Front Row",
+    age: 18,
+  }));
+  mocks.players.mockResolvedValue({ data: [...players].reverse() });
+  await router.invalidate();
+  const match = router.state.matches.find(
+    (row) => row.routeId === "/_authenticated/onboarding-squad",
+  );
+  const saved = match?.loaderData?.players ?? [];
+  expect(saved.map((p) => p.name)).toEqual(players.map((p) => p.name));
+  expect(squadReviewRows(saved).map((row) => row.role)).toEqual(
+    players.map((_, slot) => (slot < 15 ? "Starters" : slot < 25 ? "Replacement" : "Youth")),
   );
 });

@@ -135,7 +135,7 @@ export function TrainingOptionManager({
       );
 
       if (missing.length === 0) {
-        setFeedback("All 9 default training drills already exist in the database.");
+        setFeedback("All default training drills already exist in the database.");
         return;
       }
 
@@ -209,22 +209,13 @@ export function TrainingOptionManager({
         playerBenefit: JSON.stringify(parsed.data.playerBenefit),
       };
 
-      if (editingId) {
-        const { errors } = await client.models.TrainingOption.update({
-          id: editingId,
-          ...payload,
-          isActive: true,
-        });
-        if (errors?.length) {
-          throw new Error(errors[0]?.message ?? "Failed to update drill.");
-        }
-      } else {
-        const { errors, data } = await client.mutations.createTrainingOptionForManager(payload);
-        if (errors?.length || data !== true) {
-          throw new Error(errors?.[0]?.message ?? "Failed to create drill.");
-        }
+      const { errors, data } = await client.mutations.createTrainingOptionForManager({
+        ...payload,
+        optionId: editingId ?? undefined,
+      });
+      if (errors?.length || data !== true) {
+        throw new Error(errors?.[0]?.message ?? "Could not save the drill.");
       }
-
       setIsDialogOpen(false);
       onRefresh();
     } catch (error) {
@@ -562,7 +553,7 @@ export function TrainingOptionManager({
                       }
                       className="rounded border-slate-700 bg-slate-900"
                     />
-                    +1 Manager Rapport
+                    +1 Loyalty
                   </label>
 
                   <label className="flex cursor-pointer items-center gap-1.5 text-slate-200">

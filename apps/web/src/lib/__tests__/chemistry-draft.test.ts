@@ -7,9 +7,9 @@ import {
   chemistryDraftFailure,
 } from "../chemistry-draft";
 
-const graphql = vi.hoisted(() => vi.fn());
+const save = vi.hoisted(() => vi.fn());
 vi.mock("../load-amplify-data-client", () => ({
-  loadAmplifyDataClient: async () => ({ graphql }),
+  loadAmplifyDataClient: async () => ({ mutations: { saveOnboardingProgress: save } }),
 }));
 
 const allocation = {
@@ -36,19 +36,14 @@ beforeEach(() => {
     removeItem: (name: string) => local.delete(name),
   });
   stored = "null";
-  graphql.mockReset().mockImplementation(({ variables: { input, condition } }) => {
-    expect(input.id).toBe("club");
-    expect(condition.and[0]).toEqual({
-      isPlayersLocked: { eq: true },
-      isSquadInitialized: { eq: false },
-    });
-    const check = condition.and[1];
-    const alternatives: Array<{ onboardingPlayerDraft: { eq?: string } }> = check.or ?? [check];
-    if (!alternatives.some((c) => c.onboardingPlayerDraft.eq === stored)) {
+  save.mockReset().mockImplementation(({ managerProfileId, expectedDraft, nextDraft, action }) => {
+    expect(managerProfileId).toBe("club");
+    expect(["chemistry", "submit"]).toContain(action);
+    if (expectedDraft !== stored) {
       return { errors: [{ message: "ConditionalCheckFailed" }] };
     }
-    stored = input.onboardingPlayerDraft;
-    return { data: { updateManagerProfile: { id: "club" } } };
+    stored = nextDraft;
+    return { data: true };
   });
 });
 
@@ -99,7 +94,7 @@ test("an older line-out draft preserves level 100 and only pays for 60 levels", 
   expect(draft.skills).toEqual({ ...INITIAL_TEAM_SKILLS, lineoutSynchronisation: 100 });
   expect(calculateTeamSkillsPointsSpent(draft.skills)).toBe(2400);
   await draft.flush();
-  expect(graphql).not.toHaveBeenCalled();
+  expect(save).not.toHaveBeenCalled();
   draft.stage(INITIAL_TEAM_SKILLS);
   await draft.flush();
   expect(open(0).skills).toEqual(INITIAL_TEAM_SKILLS);
@@ -119,13 +114,10 @@ test("an untouched form is read-only on the server and a private browser restore
   const first = open();
   expect(first.restoreLocal).toBe(false);
   await first.flush();
-  expect(graphql).not.toHaveBeenCalled();
+  expect(save).not.toHaveBeenCalled();
   first.stage(allocation);
   await first.flush();
-  expect(Object.keys(graphql.mock.calls[0][0].variables.input).sort()).toEqual([
-    "id",
-    "onboardingPlayerDraft",
-  ]);
+  expect(save.mock.calls[0][0].action).toBe("chemistry");
   expect(local.has(key)).toBe(false);
   vi.stubGlobal("localStorage", undefined);
   const second = open();
@@ -145,7 +137,7 @@ test("a server reset beats old local allocations, stale edits and stale confirma
   await second.flush();
   local.set(key, JSON.stringify(allocation));
   expect(open().skills).toEqual(INITIAL_TEAM_SKILLS);
-  await expect(first.submit(allocation, "{}")).rejects.toThrow();
+  await expect(first.submit(allocation)).rejects.toThrow();
   first.stage(allocation);
   await expect(first.flush()).rejects.toSatisfy(
     (error: unknown) => chemistryDraftFailure(error) === "conflict",
@@ -156,7 +148,7 @@ test("a server reset beats old local allocations, stale edits and stale confirma
 test("distinguishes a rejected stale write from a lost connection", async () => {
   const draft = open();
   draft.stage(allocation);
-  graphql.mockRejectedValueOnce({
+  save.mockRejectedValueOnce({
     errors: [{ errorType: "DynamoDB:ConditionalCheckFailedException" }],
   });
   await expect(draft.flush()).rejects.toSatisfy(
@@ -178,7 +170,7 @@ test.each(["offline", "Load failed", "Failed to fetch", "Network Error", "Reques
 test("a retry after going offline can discover another device's newer draft", async () => {
   const first = open();
   first.stage(allocation);
-  graphql.mockRejectedValueOnce(new Error("Load failed"));
+  save.mockRejectedValueOnce(new Error("Load failed"));
   await expect(first.flush()).rejects.toSatisfy(
     (error: unknown) => chemistryDraftFailure(error) === "connection",
   );
@@ -210,15 +202,15 @@ test.each(["broken", '{"count":35}', '{"kind":"chemistry","skills":{}}'])(
     expect(draft.invalid).toBe(true);
     draft.stage(INITIAL_TEAM_SKILLS);
     await draft.flush();
-    await expect(draft.submit(INITIAL_TEAM_SKILLS, "{}")).rejects.toThrow();
-    expect(graphql).not.toHaveBeenCalled();
+    await expect(draft.submit(INITIAL_TEAM_SKILLS)).rejects.toThrow();
+    expect(save).not.toHaveBeenCalled();
   },
 );
 
 test("keeps a pending edit through a network failure and retries against the acknowledged revision", async () => {
   const draft = open();
   draft.stage(allocation);
-  graphql.mockRejectedValueOnce(new Error("offline"));
+  save.mockRejectedValueOnce(new Error("offline"));
   await expect(draft.flush()).rejects.toThrow("offline");
   expect(open().skills).toEqual(allocation);
   await draft.flush();
@@ -229,34 +221,35 @@ test("keeps a pending edit through a network failure and retries against the ack
 test("a submitted allocation can resume after the player pool was already cleared", async () => {
   const first = open();
   first.stage(allocation);
-  await first.submit(allocation, "{}");
+  await first.submit(allocation);
   const retry = open(0);
   expect(retry.invalid).toBe(false);
   expect(retry.submitted).toBe(true);
   expect(retry.skills).toEqual(allocation);
   const frozen = stored;
-  const before = graphql.mock.calls.length;
-  expect(await retry.submit(retry.skills, "{}")).toBe(JSON.parse(frozen).revision);
-  expect(graphql).toHaveBeenCalledTimes(before);
+  const before = save.mock.calls.length;
+  expect(await retry.submit(retry.skills)).toBe(JSON.parse(frozen).revision);
+  expect(save).toHaveBeenCalledTimes(before);
   expect(stored).toBe(frozen);
 });
 
 test("submission flushes pending edits once and never clears the server draft from the browser", async () => {
   const draft = open();
   draft.stage(allocation);
-  const revision = await draft.submit(allocation, "{}");
-  expect(graphql).toHaveBeenCalledTimes(2);
-  expect(graphql.mock.calls[1][0].variables.input).toMatchObject({
-    ...allocation,
-    lastTrainedSkills: "{}",
+  const revision = await draft.submit(allocation);
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(save.mock.calls[1][0].action).toBe("submit");
+  expect(JSON.parse(save.mock.calls[1][0].nextDraft)).toMatchObject({
+    submitted: true,
+    skills: allocation,
   });
   const submitted = open();
   submitted.stage(INITIAL_TEAM_SKILLS);
   await submitted.flush();
   expect(open().skills).toEqual(allocation);
-  expect(await submitted.submit(allocation, "{}")).toBe(revision);
+  expect(await submitted.submit(allocation)).toBe(revision);
   draft.clearLocalAfterActivation();
   expect(JSON.parse(stored).revision).toBe(revision);
   expect(local.has(key)).toBe(false);
-  expect(graphql).toHaveBeenCalledTimes(2);
+  expect(save).toHaveBeenCalledTimes(2);
 });

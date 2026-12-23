@@ -25,7 +25,7 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
         content: "width=device-width, initial-scale=1, viewport-fit=cover",
       },
       {
-        title: "TanStack Start Starter",
+        title: "Rugby Team Manager",
       },
     ],
     links: [

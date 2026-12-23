@@ -55,7 +55,7 @@ const schema = a
           .string()
           .default("GLOBAL")
           .authorization((allow) => [allow.owner().to(["read"])]),
-        owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
+        owner: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         alias: a.string().required(),
         teamName: a.string().required(),
         jerseyColor: a
@@ -74,10 +74,12 @@ const schema = a
         previousLeagueLevelSeasonMonth: a
           .string()
           .authorization((allow) => [allow.owner().to(["read"])]),
-        avatarKey: a.string().authorization((allow) => [allow.owner().to(["read", "create"])]),
+        avatarKey: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         budget: a.integer().default(500_000),
         isPlayersLocked: a.boolean().default(false),
         onboardingPlayerDraft: a.string(),
+        // The player transaction owns this count. Readers can detect a lagging player index.
+        rosterCount: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
         isSquadInitialized: a.boolean().default(false),
         scrumCohesion: a.integer().default(0),
         lineoutSynchronisation: a.integer().default(0),
@@ -141,7 +143,7 @@ const schema = a
           .sortKeys([amplifyIndexField("deletionDate")])
           .queryField("listManagersByPartitionAndDeletionDate"),
       ])
-      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read", "update"])]),
+      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read"])]),
 
     GlobalRanking: a
       .model({
@@ -181,11 +183,11 @@ const schema = a
           .string()
           .default("GLOBAL")
           .authorization((allow) => [allow.owner().to(["read"])]),
-        owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
+        owner: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         managerProfileId: a
           .id()
           .required()
-          .authorization((allow) => [allow.owner().to(["read", "create"])]),
+          .authorization((allow) => [allow.owner().to(["read"])]),
         managerProfile: a.belongsTo("ManagerProfile", "managerProfileId"),
         name: a.string().required(),
         status: a.string().required(),
@@ -223,7 +225,7 @@ const schema = a
       .secondaryIndexes((index) => [
         index(amplifyIndexField("managerProfileId")).queryField("listPlayersByManagerProfileId"),
       ])
-      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read", "update"])]),
+      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read"])]),
 
     registerTeam: a
       .mutation()
@@ -233,11 +235,35 @@ const schema = a
         nationality: a.string().required(),
         preferredLanguage: a.string().required(),
         preferredMatchTimeGmt: a.string().required(),
-        avatarKey: a.string(),
+        jerseyColor: a.string(),
+        shortsColor: a.string(),
+        autoGenerateSquad: a.boolean(),
       })
       .returns(a.boolean())
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(createInitialSquad)),
+
+    saveOnboardingProgress: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+        action: a.string().required(),
+        expectedDraft: a.string().required(),
+        nextDraft: a.string().required(),
+      })
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(createPlayer)),
+
+    generateInitialSquad: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+        expectedDraft: a.string().required(),
+      })
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(createPlayer)),
 
     createCustomPlayer: a
       .mutation()
@@ -286,11 +312,11 @@ const schema = a
           .string()
           .default("GLOBAL")
           .authorization((allow) => [allow.owner().to(["read"])]),
-        owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
+        owner: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         managerProfileId: a
           .id()
           .required()
-          .authorization((allow) => [allow.owner().to(["read", "create"])]),
+          .authorization((allow) => [allow.owner().to(["read"])]),
         name: a.string().required(),
         description: a.string().required(),
         level: a.string().required(), // 'Team' | 'Group' | 'Individual'
@@ -307,7 +333,7 @@ const schema = a
           "listTrainingOptionsByManagerProfileId",
         ),
       ])
-      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read", "update"])]),
+      .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read"])]),
 
     TrainingSchedule: a
       .model({
@@ -315,18 +341,18 @@ const schema = a
           .string()
           .default("GLOBAL")
           .authorization((allow) => [allow.owner().to(["read"])]),
-        owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
+        owner: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         managerProfileId: a
           .id()
           .required()
-          .authorization((allow) => [allow.owner().to(["read", "create"])]),
+          .authorization((allow) => [allow.owner().to(["read"])]),
         trainingOptionId: a
           .id()
           .required()
-          .authorization((allow) => [allow.owner().to(["read", "create"])]),
+          .authorization((allow) => [allow.owner().to(["read"])]),
         exerciseName: a.string().required(),
         weekNumber: a.integer().required(),
-        startDay: a.integer().required(), // 1..7
+        startDay: a.integer().required(), // 1..5
         laneIndex: a.integer().required(), // 0..2
         durationDays: a.integer().required(), // 1..5
         trainingLanes: a.integer().required(), // 1..3
@@ -349,11 +375,11 @@ const schema = a
           .string()
           .default("GLOBAL")
           .authorization((allow) => [allow.owner().to(["read"])]),
-        owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
+        owner: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         managerProfileId: a
           .id()
           .required()
-          .authorization((allow) => [allow.owner().to(["read", "create"])]),
+          .authorization((allow) => [allow.owner().to(["read"])]),
         gmtDate: a.string().required(),
         status: a.string().required(),
         plan: a.json().required(),
@@ -375,11 +401,11 @@ const schema = a
           .string()
           .default("GLOBAL")
           .authorization((allow) => [allow.owner().to(["read"])]),
-        owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
+        owner: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         managerProfileId: a
           .id()
           .required()
-          .authorization((allow) => [allow.owner().to(["read", "create"])]),
+          .authorization((allow) => [allow.owner().to(["read"])]),
         weekStartGmt: a.string().required(),
         status: a.string().required(),
         plan: a.json().required(),
@@ -397,17 +423,14 @@ const schema = a
 
     MonthlyRolloverRun: a
       .model({
-        monthlyRolloverRunPartition: a
-          .string()
-          .default("GLOBAL")
-          .authorization((allow) => [allow.owner().to(["read"])]),
-        owner: a.string().authorization((allow) => [allow.owner().to(["read", "delete"])]),
+        monthlyRolloverRunPartition: a.string().default("GLOBAL"),
+        owner: a.string(),
         month: a.string().required(),
         phase: a.string().required(),
         managerIndexBackfilledAt: a.integer(),
         expiresAt: a.integer(),
       })
-      .authorization((allow) => [allow.ownerDefinedIn("owner")]),
+      .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
 
     LeagueStanding: a
       .model({
@@ -780,6 +803,7 @@ const schema = a
       .mutation()
       .arguments({
         managerProfileId: a.id().required(),
+        optionId: a.id(),
         name: a.string().required(),
         description: a.string().required(),
         level: a.string().required(),

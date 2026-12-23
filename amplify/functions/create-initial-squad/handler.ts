@@ -1,7 +1,13 @@
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
-import { MatchTimeGmtSchema, TeamOnboardingSchema } from "@rugbyteam-manager/schemas";
+import {
+  DEFAULT_KIT_COLOR,
+  GENERATE_SQUAD_DRAFT,
+  KitColorSchema,
+  MatchTimeGmtSchema,
+  TeamOnboardingSchema,
+} from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/create-initial-squad";
 import type { Schema } from "../../data/resource";
 
@@ -9,16 +15,15 @@ const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env)
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 
-interface OwnedProfileSummary {
-  id: string;
-  avatarKey?: string;
-}
-
-async function findOwnedProfile(userSub: string): Promise<OwnedProfileSummary | undefined> {
+async function findOwnedProfile(userSub: string, alias: string) {
+  let taken = false;
   let nextToken: string | undefined;
   const seenTokens = new Set<string>();
   do {
-    const page = await client.models.ManagerProfile.list({ nextToken });
+    const page = await client.models.ManagerProfile.list({
+      nextToken,
+      selectionSet: ["owner", "alias"],
+    });
     if (page.errors?.length) {
       throw new Error(page.errors[0]?.message ?? "Could not check for an existing profile.");
     }
@@ -26,12 +31,14 @@ async function findOwnedProfile(userSub: string): Promise<OwnedProfileSummary | 
       (item) => item.owner === userSub || String(item.owner ?? "").startsWith(`${userSub}::`),
     );
     if (profile) {
-      return {
-        id: String(profile.id),
-        avatarKey: typeof profile.avatarKey === "string" ? profile.avatarKey : undefined,
-      };
+      return true;
     }
-
+    taken ||= page.data.some(
+      (item) =>
+        String(item.alias ?? "")
+          .trim()
+          .toLowerCase() === alias.trim().toLowerCase(),
+    );
     nextToken = page.nextToken ?? undefined;
     if (nextToken && seenTokens.has(nextToken)) {
       throw new Error("Manager profile query returned a repeated continuation token.");
@@ -40,7 +47,10 @@ async function findOwnedProfile(userSub: string): Promise<OwnedProfileSummary | 
       seenTokens.add(nextToken);
     }
   } while (nextToken);
-  return undefined;
+  if (taken) {
+    throw new Error("That manager alias is already taken. Please choose another.");
+  }
+  return false;
 }
 
 async function hasProfileDeletionRun(userSub: string): Promise<boolean> {
@@ -68,36 +78,35 @@ async function hasProfileDeletionRun(userSub: string): Promise<boolean> {
   return false;
 }
 
-function isOwnedAvatarPath(key: string, userSub: string): boolean {
-  const parts = key.split("/");
-  return (
-    parts.length === 4 &&
-    parts[0] === "avatars" &&
-    parts[1] !== "" &&
-    parts[2] === userSub &&
-    parts[3] === "avatar-128.jpg"
-  );
-}
-
-export const handler: Schema["registerTeam"]["functionHandler"] = async (event) => {
+type RegisterTeamHandler = Schema["registerTeam"]["functionHandler"];
+export const handler = (async (event: {
+  arguments: Parameters<RegisterTeamHandler>[0]["arguments"];
+  identity?: unknown;
+}) => {
   const validated = TeamOnboardingSchema.parse(event.arguments);
   const preferredMatchTimeGmt = MatchTimeGmtSchema.parse(event.arguments.preferredMatchTimeGmt);
+  const jerseyColor = KitColorSchema.parse(
+    event.arguments.jerseyColor ?? DEFAULT_KIT_COLOR,
+  ).toUpperCase();
+  const shortsColor = KitColorSchema.parse(
+    event.arguments.shortsColor ?? DEFAULT_KIT_COLOR,
+  ).toUpperCase();
   const identity = event.identity;
-  if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
+  if (
+    !identity ||
+    typeof identity !== "object" ||
+    !("sub" in identity) ||
+    typeof identity.sub !== "string" ||
+    !identity.sub
+  ) {
     throw new Error("Unauthorized");
   }
-  if (validated.avatarKey && !isOwnedAvatarPath(validated.avatarKey, identity.sub)) {
-    throw new Error("Avatar object does not belong to the signed-in user.");
-  }
 
-  const existingProfile = await findOwnedProfile(identity.sub);
+  const existingProfile = await findOwnedProfile(identity.sub, validated.alias);
   if (await hasProfileDeletionRun(identity.sub)) {
     throw new Error("This manager profile is being deleted and cannot be registered again yet.");
   }
   if (existingProfile) {
-    if (validated.avatarKey && String(existingProfile.avatarKey ?? "") !== validated.avatarKey) {
-      throw new Error("A manager profile already exists and the uploaded avatar was not saved.");
-    }
     return true;
   }
 
@@ -108,8 +117,11 @@ export const handler: Schema["registerTeam"]["functionHandler"] = async (event) 
     teamName: validated.teamName,
     nationality: validated.nationality.toUpperCase(),
     preferredLanguage: validated.preferredLanguage,
+    jerseyColor,
+    shortsColor,
+    onboardingPlayerDraft:
+      event.arguments.autoGenerateSquad === true ? GENERATE_SQUAD_DRAFT : undefined,
     squadState: "inactive",
-    avatarKey: validated.avatarKey ?? null,
     leagueLevel: 1,
     preferredMatchTimeGmt,
     budget: 500_000,
@@ -124,10 +136,7 @@ export const handler: Schema["registerTeam"]["functionHandler"] = async (event) 
     if (!recoveredProfile) {
       throw new Error(created.errors?.[0]?.message ?? "Could not create the manager profile.");
     }
-    if (validated.avatarKey && String(recoveredProfile.avatarKey ?? "") !== validated.avatarKey) {
-      throw new Error("A manager profile was created with a different avatar.");
-    }
     return true;
   }
   return true;
-};
+}) satisfies RegisterTeamHandler;

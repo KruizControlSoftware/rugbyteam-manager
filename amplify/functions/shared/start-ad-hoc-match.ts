@@ -2,15 +2,10 @@ import type { SFNClient } from "@aws-sdk/client-sfn";
 import { StartExecutionCommand } from "@aws-sdk/client-sfn";
 import type { generateClient } from "aws-amplify/data";
 import type { Schema } from "../../data/resource";
-import { matchIndexLevel } from "./match-index";
+import { matchIndexLevel, fixtureExpiryEpoch } from "./match-index";
 
 type BackendDataClient = ReturnType<typeof generateClient<Schema>>;
 type AdHocMatchInput = Omit<Schema["Match"]["type"], "createdAt" | "updatedAt">;
-
-function monthExpiryEpoch(month: string) {
-  const [yearText, monthText] = month.split("-");
-  return Math.floor(Date.UTC(Number(yearText), Number(monthText), 1) / 1000);
-}
 
 export async function startMatchWorkflow(
   sfnClient: SFNClient,
@@ -75,7 +70,7 @@ export async function startAdHocMatch(
     liveStartedAtIso: new Date().toISOString(),
     // Keep a match that starts just before month rollover long enough to finish.
     expiresAt: Math.max(
-      monthExpiryEpoch(String(input.seasonMonth)),
+      fixtureExpiryEpoch(String(input.seasonMonth)),
       Math.floor(Date.now() / 1000) + 3600,
     ),
   });

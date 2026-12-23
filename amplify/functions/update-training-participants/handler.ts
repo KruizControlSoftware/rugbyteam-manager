@@ -1,3 +1,4 @@
+import { builtinDrill } from "@rugbyteam-manager/schemas";
 import { Amplify } from "aws-amplify";
 import { z } from "zod";
 import { generateClient } from "aws-amplify/data";
@@ -83,9 +84,12 @@ export const handler: Schema["updateTrainingParticipants"]["functionHandler"] = 
   }
 
   const participantIds = parseParticipantIds(event.arguments.participantIds);
-  const { data: option, errors: optionErrors } = await client.models.TrainingOption.get({
-    id: String(schedule.trainingOptionId),
-  });
+  const builtin = builtinDrill(String(schedule.trainingOptionId));
+  const { data: option, errors: optionErrors } = builtin
+    ? { data: { ...builtin, managerProfileId, owner: profile.owner }, errors: undefined }
+    : await client.models.TrainingOption.get({
+        id: String(schedule.trainingOptionId),
+      });
   if (optionErrors?.length) {
     throw new Error(optionErrors[0]?.message ?? "Could not verify the training option.");
   }

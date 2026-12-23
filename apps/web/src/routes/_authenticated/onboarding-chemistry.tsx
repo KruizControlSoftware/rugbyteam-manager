@@ -14,6 +14,7 @@ import { useEffect, useState } from "react";
 import { loadOnboardingPlayers } from "@/routes/-onboarding";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import {
+  TOTAL_INITIAL_SQUAD_SIZE,
   INITIAL_TEAM_SKILL_VALUE,
   TEAM_SKILL_RULES,
   TeamChemistryInputSchema,
@@ -51,7 +52,7 @@ export const Route = createFileRoute("/_authenticated/onboarding-chemistry")({
   loader: {
     staleReloadMode: "blocking",
     handler: async ({ context: { profile: rawProfile } }) => {
-      const clubPlayers = await loadOnboardingPlayers(rawProfile.id);
+      const clubPlayers = await loadOnboardingPlayers(rawProfile.id, TOTAL_INITIAL_SQUAD_SIZE);
       const pooledPoints = clubPlayers.reduce(
         (sum, p) =>
           sum +
@@ -172,21 +173,7 @@ function OnboardingChemistryPage() {
     setSetupStage("team");
     try {
       const client = await loadAmplifyDataClient();
-      const nowIso = new Date().toISOString();
-
-      const initialTeamTimestamps = {
-        scrumCohesion: nowIso,
-        lineoutSynchronisation: nowIso,
-        halfbackLink: nowIso,
-        defensiveLineChemistry: nowIso,
-        setPieceRoutines: nowIso,
-        phasePlayStructure: nowIso,
-      };
-
-      const submittedRevision = await draft.submit(
-        parsed.data,
-        JSON.stringify(initialTeamTimestamps),
-      );
+      const submittedRevision = await draft.submit(parsed.data);
       setSubmitted(true);
       setSetupStage("championship");
       // Require the revision-aware API. An older deployment must never receive a
@@ -224,7 +211,9 @@ function OnboardingChemistryPage() {
         <Card className="border-slate-800 bg-slate-900 text-slate-100">
           <CardHeader className="flex flex-col gap-4 border-b border-slate-800 pb-4 md:flex-row md:items-center md:justify-between">
             <div>
-              <CardTitle className="text-2xl font-bold">{profile.teamName} — Team Skills</CardTitle>
+              <CardTitle className="wrap-anywhere text-2xl font-bold">
+                {profile.teamName} — Team Skills
+              </CardTitle>
               <CardDescription className="text-slate-400">
                 Each skill starts at {INITIAL_TEAM_SKILL_VALUE} for free. Spend the points left by
                 your 35 players to raise skills above that level. Unused points are lost when you
@@ -245,7 +234,7 @@ function OnboardingChemistryPage() {
             </div>
           </CardHeader>
 
-          <CardContent className="space-y-6 pt-6">
+          <CardContent className="space-y-6 px-3 pt-6 sm:px-6">
             {draft.invalid && (
               <p role="alert" className="text-sm text-amber-300">
                 The saved draft could not be verified against the current pool. Reload before
@@ -265,7 +254,7 @@ function OnboardingChemistryPage() {
               {SKILL_GROUPS.map((group) => (
                 <div
                   key={group.category}
-                  className="space-y-4 rounded-lg border border-slate-800 bg-slate-950/40 p-4"
+                  className="min-w-0 space-y-4 rounded-lg border border-slate-800 bg-slate-950/40 p-4"
                 >
                   <h3 className="text-sm font-semibold uppercase tracking-wider text-sky-400">
                     {group.category}
@@ -285,7 +274,7 @@ function OnboardingChemistryPage() {
                           key={key}
                           className="space-y-1.5 border-b border-slate-800/70 pb-3 last:border-none last:pb-0"
                         >
-                          <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <div>
                               <div className="text-sm font-medium text-slate-100">{rule.label}</div>
                               <div className="text-[11px] text-amber-400">

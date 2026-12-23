@@ -129,7 +129,10 @@ export function prepareSquad(profile: Row, revision: unknown, players: Array<Pla
         M: Object.fromEntries(Object.entries(links).map(([id, n]) => [id, valueOf(n)])),
       },
       lastTrainedAttributes: { M: timestamps },
-      lastTrainedSynergies: { M: {} },
+      // Missing timestamps count as neglected, even on the squad's first day.
+      lastTrainedSynergies: {
+        M: Object.fromEntries(Object.keys(links).map((id) => [id, { S: now }])),
+      },
       updatedAt: { S: now },
     });
     return {

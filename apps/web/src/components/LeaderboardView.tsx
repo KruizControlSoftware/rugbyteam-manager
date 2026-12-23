@@ -25,23 +25,29 @@ export function LeaderboardView(props: LeaderboardViewProps) {
       </header>
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="grid h-auto w-full grid-cols-3 sm:w-fit">
-          <TabsTrigger className="min-h-10 px-3" value="standings">
+          <TabsTrigger className="min-h-11 px-1 text-xs sm:px-3 sm:text-sm" value="standings">
             Standings
           </TabsTrigger>
-          <TabsTrigger className="min-h-10 px-3" value="ranking">
+          <TabsTrigger className="min-h-11 px-1 text-xs sm:px-3 sm:text-sm" value="ranking">
             Ranking
           </TabsTrigger>
-          <TabsTrigger className="min-h-10 px-3" value="recent-matches">
+          <TabsTrigger className="min-h-11 px-1 text-xs sm:px-3 sm:text-sm" value="recent-matches">
             Recent matches
           </TabsTrigger>
         </TabsList>
         <TabsContent value="standings" className="mt-5">
           <SeasonScheduleView {...props} displayMode="leaderboard" />
         </TabsContent>
-        <TabsContent value="ranking" className="mt-5">
+        <TabsContent
+          value="ranking"
+          className="mt-5 rounded-xl border border-slate-800 bg-slate-900 p-4 text-slate-100 sm:p-6"
+        >
           <GlobalRankingView />
         </TabsContent>
-        <TabsContent value="recent-matches" className="mt-5">
+        <TabsContent
+          value="recent-matches"
+          className="mt-5 rounded-xl border border-slate-800 bg-slate-900 p-4 text-slate-100 sm:p-6"
+        >
           <RecentMatchesView managerProfileId={props.myTeamId} />
         </TabsContent>
       </Tabs>

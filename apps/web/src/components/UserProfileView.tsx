@@ -1,13 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { fetchAuthSession, getCurrentUser } from "aws-amplify/auth";
 import { uploadData } from "aws-amplify/storage";
 import { X } from "lucide-react";
 import { normalizeKitColor, SupportedLanguageSchema } from "@rugbyteam-manager/schemas";
 import type { SupportedLanguage } from "@rugbyteam-manager/schemas";
-import jerseyArtwork from "@/assets/rugby-jersey.svg?raw";
-import shortsArtwork from "@/assets/rugby-shorts.svg?raw";
+import { TeamKitPicker } from "./TeamKitPicker";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
-import { resizeImageTo128Jpeg } from "@/lib/avatar";
+import { resizeImageTo128Jpeg, useAvatarPreview } from "@/lib/avatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -75,23 +74,16 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
   const [shortsColor, setShortsColor] = useState(() => normalizeKitColor(profile.shortsColor));
   const [nationality, setNationality] = useState(profile.nationality);
   const [preferredLanguage, setPreferredLanguage] = useState(profile.preferredLanguage);
-  const [avatarPreviewUrl, setAvatarPreviewUrl] = useState(profile.avatarUrl);
+  const [avatarBlob, setAvatarBlob] = useState<Blob | null>(null);
+  const avatarPreviewRef = useAvatarPreview(avatarBlob, profile.avatarUrl);
   const [isSaving, setIsSaving] = useState(false);
   const [isSavingAvatar, setIsSavingAvatar] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const [isSchedulingDeletion, setIsSchedulingDeletion] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const objectUrlRef = useRef<string | null>(null);
-  const avatarOperationInFlightRef = useRef(false);
 
-  useEffect(() => {
-    return () => {
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current);
-      }
-    };
-  }, []);
+  const avatarOperationInFlightRef = useRef(false);
 
   const isDirty = useMemo(
     () =>
@@ -125,22 +117,21 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
       return;
     }
     if (!file.type.startsWith("image/")) {
-      setError("We are sorry, but this opertion failed. Please, try again later");
+      setError("Please select a valid image file.");
       return;
     }
     avatarOperationInFlightRef.current = true;
     setIsSavingAvatar(true);
     setError(null);
     let uploadedAvatarKey: string | undefined;
-    let previewUrl: string | undefined;
+    let resizedAvatar: Blob | undefined;
     try {
       const currentUser = await getCurrentUser();
       const session = await fetchAuthSession();
       if (!session.identityId) {
         throw new Error("Could not determine the authenticated storage identity.");
       }
-      const resizedAvatar = await resizeImageTo128Jpeg(file);
-      previewUrl = URL.createObjectURL(resizedAvatar);
+      resizedAvatar = await resizeImageTo128Jpeg(file);
       uploadedAvatarKey = `avatar-staging/${session.identityId}/${currentUser.userId}/avatar-${crypto.randomUUID()}.jpg`;
       await uploadData({
         path: uploadedAvatarKey,
@@ -155,12 +146,7 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
       if (errors?.length || data !== true) {
         throw new Error(errors?.[0]?.message ?? "Avatar save failed.");
       }
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current);
-      }
-      objectUrlRef.current = previewUrl;
-      setAvatarPreviewUrl(previewUrl);
-      previewUrl = undefined;
+      setAvatarBlob(resizedAvatar);
       window.dispatchEvent(new Event("profile-avatar-updated"));
     } catch {
       let avatarWasPersisted = false;
@@ -172,27 +158,17 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
           });
           const permanentAvatarKey = uploadedAvatarKey.replace(/^avatar-staging\//, "avatars/");
           avatarWasPersisted = !errors?.length && currentProfile?.avatarKey === permanentAvatarKey;
-          if (!avatarWasPersisted) {
-            const { remove } = await import("aws-amplify/storage");
-            await remove({ path: uploadedAvatarKey });
-          }
+          // A lost reply can race the copy. Let staging expire instead of removing its source.
         } catch {
           // Retain an uncertain object rather than risk deleting the active avatar.
         }
       }
-      if (avatarWasPersisted && previewUrl) {
-        if (objectUrlRef.current) {
-          URL.revokeObjectURL(objectUrlRef.current);
-        }
-        objectUrlRef.current = previewUrl;
-        setAvatarPreviewUrl(previewUrl);
-        previewUrl = undefined;
+      if (avatarWasPersisted && resizedAvatar) {
+        setAvatarBlob(resizedAvatar);
+        window.dispatchEvent(new Event("profile-avatar-updated"));
       }
-      setError("We are sorry, but this opertion failed. Please, try again later");
+      setError("We could not finish updating your avatar. Please try again later.");
     } finally {
-      if (previewUrl) {
-        URL.revokeObjectURL(previewUrl);
-      }
       avatarOperationInFlightRef.current = false;
       setIsSavingAvatar(false);
       if (fileInputRef.current) {
@@ -364,68 +340,18 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
                   Choose the jersey and shorts colors shown for your team.
                 </p>
               </div>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="flex min-w-0 items-center gap-4 rounded-md border border-slate-800 bg-slate-950/60 p-3">
-                  <div
-                    role="img"
-                    aria-label={`Rugby jersey preview in ${jerseyColor}`}
-                    className="shrink-0 drop-shadow-[0_6px_7px_rgba(0,0,0,0.65)]"
-                    dangerouslySetInnerHTML={{
-                      __html: jerseyArtwork.replaceAll(
-                        "__KIT_COLOR__",
-                        normalizeKitColor(jerseyColor),
-                      ),
-                    }}
-                  />
-                  <div className="min-w-0 space-y-2">
-                    <Label htmlFor="user-profile-jersey-color">Jersey</Label>
-                    <Input
-                      id="user-profile-jersey-color"
-                      type="color"
-                      value={jerseyColor}
-                      disabled={isSaving || isSavingAvatar}
-                      onChange={(event) =>
-                        setJerseyColor(normalizeKitColor(event.currentTarget.value))
-                      }
-                      className="h-11 w-24 cursor-pointer p-1"
-                      aria-label="Choose jersey color"
-                    />
-                    <p className="text-xs font-mono text-slate-400">{jerseyColor}</p>
-                  </div>
-                </div>
-                <div className="flex min-w-0 items-center gap-4 rounded-md border border-slate-800 bg-slate-950/60 p-3">
-                  <div
-                    role="img"
-                    aria-label={`Rugby shorts preview in ${shortsColor}`}
-                    className="shrink-0 drop-shadow-[0_6px_7px_rgba(0,0,0,0.65)]"
-                    dangerouslySetInnerHTML={{
-                      __html: shortsArtwork.replaceAll(
-                        "__KIT_COLOR__",
-                        normalizeKitColor(shortsColor),
-                      ),
-                    }}
-                  />
-                  <div className="min-w-0 space-y-2">
-                    <Label htmlFor="user-profile-shorts-color">Shorts</Label>
-                    <Input
-                      id="user-profile-shorts-color"
-                      type="color"
-                      value={shortsColor}
-                      disabled={isSaving || isSavingAvatar}
-                      onChange={(event) =>
-                        setShortsColor(normalizeKitColor(event.currentTarget.value))
-                      }
-                      className="h-11 w-24 cursor-pointer p-1"
-                      aria-label="Choose shorts color"
-                    />
-                    <p className="text-xs font-mono text-slate-400">{shortsColor}</p>
-                  </div>
-                </div>
-              </div>
+              <TeamKitPicker
+                jerseyColor={jerseyColor}
+                shortsColor={shortsColor}
+                onJerseyChange={setJerseyColor}
+                onShortsChange={setShortsColor}
+                disabled={isSaving || isSavingAvatar}
+              />
             </section>
             <div className="flex items-center gap-4 rounded-lg border border-slate-800 bg-slate-900 p-4 sm:col-span-2">
               <img
-                src={avatarPreviewUrl}
+                ref={avatarPreviewRef}
+                src={profile.avatarUrl}
                 alt="Profile avatar preview"
                 width={128}
                 height={128}

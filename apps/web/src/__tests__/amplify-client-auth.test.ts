@@ -5,12 +5,16 @@ const mocks = vi.hoisted(() => ({
   loadAmplifyDataClient: vi.fn(),
 }));
 
-vi.mock("aws-amplify/auth", () => ({ getCurrentUser: mocks.getCurrentUser }));
+vi.mock("aws-amplify/auth", () => ({
+  getCurrentUser: mocks.getCurrentUser,
+  fetchAuthSession: async () => ({}),
+}));
 vi.mock("@/lib/load-amplify-data-client", () => ({
   loadAmplifyDataClient: mocks.loadAmplifyDataClient,
 }));
 
-import { checkManagerStep, loadOnboardingPlayers } from "../routes/-onboarding";
+import { GENERATE_SQUAD_DRAFT } from "@rugbyteam-manager/schemas";
+import { checkManagerStep, loadOnboardingPlayers, loadSquadEditor } from "../routes/-onboarding";
 import { Route as AuthRoute } from "../routes/auth";
 import {
   loadAuthenticatedUserContext,
@@ -197,4 +201,60 @@ describe("client-side Amplify auth route flow", () => {
     });
     expect(JSON.stringify(dashboard)).not.toContain("profile-other");
   });
+});
+
+test("auto registration waits for all 35 players and only retries the index read", async () => {
+  const generateInitialSquad = vi.fn().mockResolvedValue({ data: true });
+  const players = Array.from({ length: 35 }, (_, i) => ({
+    id: String(i),
+    managerProfileId: "club",
+  }));
+  const listPlayersByManagerProfileId = vi
+    .fn()
+    .mockResolvedValueOnce({ data: players.slice(0, 8) })
+    .mockResolvedValue({ data: players });
+  mocks.loadAmplifyDataClient.mockResolvedValue({
+    models: { Player: { listPlayersByManagerProfileId } },
+    mutations: { generateInitialSquad },
+  });
+  const pending = { id: "club", onboardingPlayerDraft: GENERATE_SQUAD_DRAFT };
+  await expect(loadSquadEditor(pending)).resolves.toEqual({ players, savedDraft: null });
+  expect(generateInitialSquad).toHaveBeenCalledExactlyOnceWith({
+    managerProfileId: "club",
+    expectedDraft: GENERATE_SQUAD_DRAFT,
+  });
+  expect(listPlayersByManagerProfileId).toHaveBeenCalledTimes(2);
+  const edit = { id: "club", rosterCount: 35, onboardingPlayerDraft: "unfinished edit" };
+  await expect(loadSquadEditor(edit)).resolves.toEqual({ players, savedDraft: "unfinished edit" });
+  expect(generateInitialSquad).toHaveBeenCalledTimes(1);
+});
+
+test("a failed request never opens an empty generated squad or consumes a manual draft", async () => {
+  const generateInitialSquad = vi
+    .fn()
+    .mockResolvedValue({ data: null, errors: [{ message: "offline" }] });
+  const listPlayersByManagerProfileId = vi.fn().mockResolvedValue({ data: [] });
+  mocks.loadAmplifyDataClient.mockResolvedValue({
+    models: { Player: { listPlayersByManagerProfileId } },
+    mutations: { generateInitialSquad },
+  });
+  await expect(
+    loadSquadEditor({ id: "club", onboardingPlayerDraft: GENERATE_SQUAD_DRAFT }),
+  ).rejects.toThrow("generation");
+  expect(listPlayersByManagerProfileId).not.toHaveBeenCalled();
+  await expect(loadSquadEditor({ id: "club", onboardingPlayerDraft: "draft" })).resolves.toEqual({
+    players: [],
+    savedDraft: "draft",
+  });
+  expect(generateInitialSquad).toHaveBeenCalledTimes(1);
+});
+
+test("repeated profile and player continuation tokens stop instead of looping", async () => {
+  const list = vi.fn().mockResolvedValue({ data: [], nextToken: "again" });
+  mocks.loadAmplifyDataClient.mockResolvedValue({
+    models: { ManagerProfile: { list }, Player: { listPlayersByManagerProfileId: list } },
+  });
+  await expect(checkManagerStep("me", "/")).rejects.toThrow("incomplete");
+  await expect(loadOnboardingPlayers("me")).rejects.toThrow("incomplete");
+  expect(list).toHaveBeenCalledTimes(4);
 });

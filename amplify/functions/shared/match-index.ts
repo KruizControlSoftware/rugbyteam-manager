@@ -18,3 +18,10 @@ export function matchIndexLevel(match: { competitionType?: unknown; leagueLevel?
   }
   return match.leagueLevel;
 }
+
+// Leave a full week for the month boundary archive and its retries. Explicit cleanup
+// removes old fixtures earlier when rollover succeeds.
+export function fixtureExpiryEpoch(month: string) {
+  const [year, number] = month.split("-").map(Number);
+  return Math.floor(Date.UTC(year, number, 8) / 1000);
+}

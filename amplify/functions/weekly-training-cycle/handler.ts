@@ -16,7 +16,7 @@ const WeeklyCyclePlanSchema = z.object({
   weekStartGmt: z.string(),
   nextWeek: z.number().int().min(1),
   scheduleCreates: z.array(
-    TrainingScheduleEntrySchema.extend({ sourceScheduleId: z.string().optional() }),
+    TrainingScheduleEntrySchema.safeExtend({ sourceScheduleId: z.string().optional() }),
   ),
 });
 
