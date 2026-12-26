@@ -1,0 +1,51 @@
+// Version one. Keep this order stable for retries of partially seeded seasons.
+// See BOT-CLUBS.md for the rugby clubs and provincial teams behind the names.
+export const BOT_CLUBS = {
+  Scotland: ["Glasgow Wardens", "Edinburgh Thistles"],
+  Wales: ["Cardiff Blueshirts", "Newport Drakes", "Swansea Sea Hawks", "Llanelli Scarabs"],
+  England: [
+    "Bath Springs",
+    "Bristol Grizzlies",
+    "Exeter Chieftains",
+    "Harlequills",
+    "Leicester Tigres",
+    "Northampton Halos",
+    "Sale Makos",
+    "Sarracens",
+  ],
+  Ireland: ["Connacht Clovers", "Leinster Bolts", "Munster Stags", "Ulster Flames"],
+  France: [
+    "Stade Toulousien",
+    "Bordeaux Béliers",
+    "Toulon Rouge",
+    "Clermont Volcans",
+    "La Rochelle Marins",
+    "Paris Racing 93",
+    "Castres Olympiens",
+    "Bayonne Avirons",
+  ],
+  Italy: ["Treviso Benetti", "Zebre di Parma"],
+  "South Africa": [
+    "Pretoria Blue Horns",
+    "Durban Reef Sharks",
+    "Cape Stormriders",
+    "Joburg Golden Pride",
+  ],
+  Australia: ["Canberra Brumbys", "Queensland Redsails", "Sydney Waratahs", "Western Fury"],
+  "New Zealand": [
+    "Auckland Blue Tide",
+    "Waikato Chiefsmen",
+    "Canterbury Crusade",
+    "Otago Highland XV",
+    "Wellington Cyclones",
+  ],
+  Argentina: ["Hindú Toros", "San Isidro Centauros", "Rosario Duendecillos", "Tala Robles"],
+  Japan: [
+    "Saitama Wild Lances",
+    "Tokyo Black Rams XV",
+    "Musashi Brave Wolves",
+    "Kobe Steelhawks",
+    "Tokyo Sun Titans",
+  ],
+  Fiji: ["Fiji Drua Waves", "Nadroga Chargers", "Nadi Flyboys", "Suva Capitals"],
+} as const;

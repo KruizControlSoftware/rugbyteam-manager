@@ -23,7 +23,7 @@ export const handler = (async (event: {
   ) {
     throw new Error("Unauthorized");
   }
-  const { managerProfileId, seasonMonth, leagueLevel, archiveSeasonMonth } = event.arguments;
+  const { managerProfileId, seasonMonth, division, archiveSeasonMonth } = event.arguments;
   const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
     id: String(managerProfileId),
   });
@@ -36,11 +36,11 @@ export const handler = (async (event: {
   ) {
     throw new Error("Not authorized to view this manager's season.");
   }
-  const archiveLeagueLevel = archiveSeasonMonth
-    ? profile.previousLeagueLevelSeasonMonth === seasonMonth
-      ? Number(profile.previousLeagueLevel ?? profile.leagueLevel ?? leagueLevel)
-      : Number(profile.leagueLevel ?? leagueLevel)
-    : leagueLevel;
+  const archiveDivision = archiveSeasonMonth
+    ? profile.previousDivisionSeasonMonth === seasonMonth
+      ? Number(profile.previousDivision ?? profile.division ?? division)
+      : Number(profile.division ?? division)
+    : division;
 
   const [home, away, standingRows, archiveRows] = await Promise.all([
     listAllPages(
@@ -63,17 +63,17 @@ export const handler = (async (event: {
     ),
     listAllPages(
       (nextToken) =>
-        client.models.LeagueStanding.listStandingsBySeasonAndLeague({
+        client.models.LeagueStanding.listStandingsBySeasonAndDivision({
           seasonMonth,
-          leagueLevel: { eq: leagueLevel },
+          division: { eq: division },
           nextToken,
         }),
       "Could not load standings.",
     ),
     listAllPages(
       (nextToken) =>
-        client.models.SeasonArchive.listArchivesByLeagueAndSeason({
-          leagueLevel: archiveLeagueLevel,
+        client.models.SeasonArchive.listArchivesByDivisionAndSeason({
+          division: archiveDivision,
           seasonMonth: archiveSeasonMonth ? { eq: archiveSeasonMonth } : { le: seasonMonth },
           nextToken,
         }),
@@ -90,7 +90,7 @@ export const handler = (async (event: {
     teamId: row.teamId,
     teamName: row.teamName,
     isBot: row.isBot,
-    leagueLevel: row.leagueLevel,
+    division: row.division,
     rank: row.rank,
     played: row.played,
     won: row.won,
@@ -104,7 +104,7 @@ export const handler = (async (event: {
   const archives = archiveRows.map((archive) => ({
     id: String(archive.id),
     seasonMonth: archive.seasonMonth,
-    leagueLevel: archive.leagueLevel,
+    division: archive.division,
     standings: archive.standings,
   }));
   return {
@@ -112,7 +112,7 @@ export const handler = (async (event: {
       id: String(match.id),
       seasonMonth: match.seasonMonth,
       competitionType: match.competitionType,
-      leagueLevel: match.competitionType === "league" ? match.leagueLevel : null,
+      division: match.competitionType === "league" ? match.division : null,
       cupLevel: match.cupLevel,
       cupRound: match.cupRound,
       matchDateGmt: match.matchDateGmt,

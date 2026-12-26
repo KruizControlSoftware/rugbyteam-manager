@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { KitColorSchema } from "./kit.ts";
+import { MatchTimeGmtSchema } from "./season.ts";
 
 export const LoginSchema = z.object({
   email: z.string().email("Enter a valid email address"),
@@ -27,6 +29,22 @@ export const ResetPasswordSchema = z.object({
 });
 
 export const SupportedLanguageSchema = z.enum(["en", "fr", "de", "es", "it", "nl"]);
+// Keep incomplete edits (including spaces) verbatim. Registration validates final names separately.
+export const ClubDraftValuesSchema = z.strictObject({
+  alias: z.string().max(30),
+  teamName: z.string().max(32),
+  nationality: z.string().regex(/^[A-Z]{2}$/),
+  preferredLanguage: SupportedLanguageSchema,
+  kickoff: MatchTimeGmtSchema.removeDefault(),
+  jerseyColor: KitColorSchema,
+  shortsColor: KitColorSchema,
+});
+export type ClubDraftValues = z.infer<typeof ClubDraftValuesSchema>;
+export const ClubDraftSchema = z.strictObject({
+  revision: z.string().min(1).max(128),
+  values: ClubDraftValuesSchema,
+});
+
 export const TeamOnboardingSchema = z.object({
   alias: z
     .string()

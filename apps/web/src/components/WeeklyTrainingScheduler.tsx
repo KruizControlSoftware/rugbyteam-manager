@@ -1,3 +1,6 @@
+import { assertServiceResult } from "@/lib/manager-data";
+import { useDashboardWrite } from "./DashboardRefresh";
+import { useRecovery } from "@/components/RecoveryProvider";
 import { useState } from "react";
 import {
   DAYS_PER_TRAINING_WEEK,
@@ -17,6 +20,7 @@ import type {
 } from "@rugbyteam-manager/schemas";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { TrainingDrillIcon } from "@/components/TrainingDrillIcon";
+import { RatingValue, playerRatingStyle } from "@/components/ui/rating";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -69,7 +73,7 @@ function buildPlayerPreviewBars(
   targetEntry: TrainingScheduleEntry,
   allEntries: ReadonlyArray<TrainingScheduleEntry>,
   optionMap: ReadonlyMap<string, TrainingOption>,
-): Array<AttributePreviewBar> {
+): Array<AttributePreviewBar & { key: NumericAttrKey }> {
   const targetOption = optionMap.get(targetEntry.trainingOptionId);
   if (!targetOption) {
     return [];
@@ -135,6 +139,8 @@ export function WeeklyTrainingScheduler({
   } | null>(null);
   const [addingPlayerToEntryId, setAddingPlayerToEntryId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const recover = useRecovery();
+  useDashboardWrite(busyId !== null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const optionMap = new Map(trainingOptions.map((o) => [o.id, o]));
@@ -175,13 +181,14 @@ export function WeeklyTrainingScheduler({
         participantIds: JSON.stringify([]),
       });
 
-      if (errors?.length || data !== true) {
-        throw new Error(errors?.[0]?.message ?? "Could not place drill.");
-      }
+      assertServiceResult(errors, "Could not place drill.", data === true);
 
       setSelectedCell(null);
       onRefresh();
     } catch (error) {
+      if (recover(error)) {
+        return;
+      }
       setErrorMsg(error instanceof Error ? error.message : "Failed to assign exercise.");
     } finally {
       setBusyId(null);
@@ -201,14 +208,15 @@ export function WeeklyTrainingScheduler({
         managerProfileId,
         trainingScheduleId: entry.id,
       });
-      if (errors?.length || data !== true) {
-        throw new Error(errors?.[0]?.message ?? "Could not delete drill.");
-      }
+      assertServiceResult(errors, "Could not delete drill.", data === true);
 
       setSelectedCell({ day: entry.startDay, lane: entry.laneIndex });
       setAddingPlayerToEntryId(null);
       onRefresh();
     } catch (error) {
+      if (recover(error)) {
+        return;
+      }
       setErrorMsg(error instanceof Error ? error.message : "Failed to remove exercise.");
     } finally {
       setBusyId(null);
@@ -233,11 +241,12 @@ export function WeeklyTrainingScheduler({
         trainingScheduleId: entry.id,
         participantIds: JSON.stringify(nextIds),
       });
-      if (errors?.length || data !== true) {
-        throw new Error(errors?.[0]?.message ?? "Could not add player.");
-      }
+      assertServiceResult(errors, "Could not add player.", data === true);
       onRefresh();
     } catch (error) {
+      if (recover(error)) {
+        return;
+      }
       setErrorMsg(error instanceof Error ? error.message : "Failed to add player.");
     } finally {
       setBusyId(null);
@@ -259,11 +268,12 @@ export function WeeklyTrainingScheduler({
         trainingScheduleId: entry.id,
         participantIds: JSON.stringify(nextIds),
       });
-      if (errors?.length || data !== true) {
-        throw new Error(errors?.[0]?.message ?? "Could not remove player.");
-      }
+      assertServiceResult(errors, "Could not remove player.", data === true);
       onRefresh();
     } catch (error) {
+      if (recover(error)) {
+        return;
+      }
       setErrorMsg(error instanceof Error ? error.message : "Failed to remove player.");
     } finally {
       setBusyId(null);
@@ -291,15 +301,12 @@ export function WeeklyTrainingScheduler({
       if (option.eligible === "active" && p.status !== "active") {
         return false;
       }
-      if (busyPlayerIds.has(p.id)) {
-        return false;
-      }
-      return true;
+      return !busyPlayerIds.has(p.id);
     });
   }
   return (
-    <Card className="border-slate-800 bg-slate-900 text-slate-100">
-      <CardHeader className="border-b border-slate-800 pb-4">
+    <Card className="border-slate-800">
+      <CardHeader className="border-b border-slate-800">
         <CardTitle className="text-xl font-bold">
           Weekly Training Planner — Week {displayWeek}
         </CardTitle>
@@ -310,7 +317,7 @@ export function WeeklyTrainingScheduler({
         </CardDescription>
       </CardHeader>
 
-      <CardContent className="space-y-5 pt-6">
+      <CardContent className="space-y-5">
         {errorMsg && (
           <div className="rounded-md border border-red-500/40 bg-red-950/50 p-3 text-xs text-red-300">
             {errorMsg}
@@ -319,7 +326,7 @@ export function WeeklyTrainingScheduler({
 
         {/* Filtered Drill Picker when an Empty Container is Selected */}
         {selectedCell && (
-          <div className="rounded-xl border border-sky-500/50 bg-slate-950/90 p-4">
+          <div className="rounded-xl border border-sky-500/50 bg-card-deep p-4">
             <div className="mb-3 flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-bold text-sky-300">
@@ -351,7 +358,7 @@ export function WeeklyTrainingScheduler({
                         onClick={() => {
                           void handleSelectDrillForCell(opt);
                         }}
-                        className="flex items-center gap-3 rounded-lg border border-slate-800 bg-slate-900 p-2.5 text-left transition hover:border-sky-500 hover:bg-slate-800/80"
+                        className="flex items-center gap-3 rounded-lg border border-slate-800 bg-card p-2.5 text-left transition hover:border-sky-500 hover:bg-card-raised"
                       >
                         <TrainingDrillIcon
                           name={opt.name}
@@ -425,7 +432,7 @@ export function WeeklyTrainingScheduler({
                 className={`flex flex-col rounded-xl border p-2.5 ${
                   isTodayLocked
                     ? "border-amber-500/50 bg-amber-950/10"
-                    : "border-slate-800 bg-slate-950/60"
+                    : "border-slate-800 bg-card-deep"
                 }`}
               >
                 <div className="mb-2 border-b border-slate-800 pb-2">
@@ -509,7 +516,7 @@ export function WeeklyTrainingScheduler({
                     return (
                       <div
                         key={lane}
-                        className="rounded-lg border border-slate-700 bg-slate-900 p-2 text-[11px]"
+                        className="rounded-lg border border-slate-700 bg-card p-2 text-[11px]"
                       >
                         {/* Top Row: SVG Icon + Hover Info + Delete Icon */}
                         <div className="flex items-start justify-between gap-1.5">
@@ -517,7 +524,7 @@ export function WeeklyTrainingScheduler({
                             <TooltipTrigger asChild>
                               <button
                                 type="button"
-                                className="flex min-w-0 cursor-help items-center gap-1.5 text-left"
+                                className="flex min-w-0 items-center gap-1.5 text-left"
                               >
                                 <TrainingDrillIcon
                                   name={occupant.exerciseName}
@@ -605,7 +612,7 @@ export function WeeklyTrainingScheduler({
                             </button>
 
                             {addingPlayerToEntryId === occupant.id && (
-                              <div className="mt-1.5 max-h-32 overflow-y-auto rounded border border-slate-700 bg-slate-950 p-1">
+                              <div className="mt-1.5 max-h-32 overflow-y-auto rounded border border-slate-700 bg-card-deep p-1">
                                 {availablePlayers.length === 0 ? (
                                   <div className="p-1 text-[10px] text-slate-500">
                                     No eligible free players left.
@@ -628,7 +635,7 @@ export function WeeklyTrainingScheduler({
                             )}
                           </div>
                         )}
-                        {/* Assigned Players List with '-' Icon & Green/Blue/Yellow Hover Bars */}
+                        {/* Current ratings and the two separate projected training gains. */}
                         {occupant.participantIds.length > 0 && (
                           <ul className="mt-2 space-y-1 border-t border-slate-800 pt-1.5">
                             {occupant.participantIds.map((pid) => {
@@ -653,7 +660,7 @@ export function WeeklyTrainingScheduler({
                                     <TooltipTrigger asChild>
                                       <button
                                         type="button"
-                                        className="cursor-help truncate text-left text-[10px] text-slate-200 underline decoration-slate-700 decoration-dotted"
+                                        className="truncate text-left text-[10px] text-slate-200 underline decoration-slate-700 decoration-dotted"
                                       >
                                         {player.name}
                                       </button>
@@ -665,16 +672,16 @@ export function WeeklyTrainingScheduler({
                                       </div>
                                       <div className="space-y-1">
                                         {bars.map((b) => {
-                                          const greenPct = Math.min(
+                                          const currentPct = Math.min(
                                             100,
                                             (b.currentValue / b.max) * 100,
                                           );
                                           const bluePct = Math.min(
-                                            100 - greenPct,
+                                            100 - currentPct,
                                             (Math.max(0, b.priorUnappliedGain) / b.max) * 100,
                                           );
                                           const yellowPct = Math.min(
-                                            100 - greenPct - bluePct,
+                                            100 - currentPct - bluePct,
                                             (Math.max(0, b.thisExerciseDelta) / b.max) * 100,
                                           );
 
@@ -683,7 +690,12 @@ export function WeeklyTrainingScheduler({
                                               <div className="flex justify-between text-[10px]">
                                                 <span>{b.label}</span>
                                                 <span className="tabular-nums">
-                                                  {b.currentValue}
+                                                  <RatingValue
+                                                    inTooltip
+                                                    player={player}
+                                                    value={b.currentValue}
+                                                    attribute={b.key}
+                                                  />
                                                   {b.priorUnappliedGain > 0 && (
                                                     <span className="text-sky-400">
                                                       +{b.priorUnappliedGain}
@@ -701,9 +713,9 @@ export function WeeklyTrainingScheduler({
                                               <div className="flex h-1.5 w-full overflow-hidden rounded bg-slate-800">
                                                 <div
                                                   style={{
-                                                    width: `${greenPct}%`,
+                                                    width: `${currentPct}%`,
                                                   }}
-                                                  className="bg-emerald-500"
+                                                  className={`bg-current ${playerRatingStyle(player, b.key, b.currentValue)}`}
                                                 />
                                                 <div
                                                   style={{

@@ -1,55 +1,34 @@
+import { assertServiceResult } from "@/lib/manager-data";
+import { useRecovery } from "@/components/RecoveryProvider";
 import { localDateTime } from "@/lib/local-time";
 import { useEffect, useState } from "react";
-import { getCurrentUser } from "aws-amplify/auth";
+import { useDashboardWrite } from "./DashboardRefresh";
+import { useRouter } from "@tanstack/react-router";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Button } from "@/components/ui/button";
 
-const DELETION_DATE_EVENT = "rugbyteam:profile-deletion-date";
-
-export function MarkedForDeletionOverlay() {
-  const [profileId, setProfileId] = useState<string | null>(null);
-  const [deletionDate, setDeletionDate] = useState<string | null>(null);
+export function MarkedForDeletionOverlay({
+  profileId,
+  savedDate,
+}: {
+  profileId: string;
+  savedDate: string | null;
+}) {
+  const recover = useRecovery();
+  const router = useRouter();
+  const [deletionDate, setDeletionDate] = useState(savedDate);
   const [isUndoing, setIsUndoing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useDashboardWrite(isUndoing);
 
   useEffect(() => {
-    let mounted = true;
     const onScheduled = (event: Event) => {
-      if (!("detail" in event)) {
-        return;
-      }
-      const date: unknown = event.detail;
-      if (typeof date === "string" && mounted) {
-        setDeletionDate(date);
+      if ("detail" in event && typeof event.detail === "string") {
+        setDeletionDate(event.detail);
       }
     };
-    window.addEventListener(DELETION_DATE_EVENT, onScheduled);
-    void (async () => {
-      try {
-        const user = await getCurrentUser();
-        const client = await loadAmplifyDataClient();
-        const { data, errors } = await client.models.ManagerProfile.list();
-        if (errors?.length) {
-          throw new Error(errors[0]?.message ?? "Could not load profile status.");
-        }
-        const profile = data.find(
-          (item) =>
-            item.owner === user.userId || String(item.owner ?? "").startsWith(`${user.userId}::`),
-        );
-        if (mounted && profile) {
-          setProfileId(String(profile.id));
-          setDeletionDate(typeof profile.deletionDate === "string" ? profile.deletionDate : null);
-        }
-      } catch {
-        if (mounted) {
-          setError("Could not load the profile deletion status.");
-        }
-      }
-    })();
-    return () => {
-      mounted = false;
-      window.removeEventListener(DELETION_DATE_EVENT, onScheduled);
-    };
+    window.addEventListener("rugbyteam:profile-deletion-date", onScheduled);
+    return () => window.removeEventListener("rugbyteam:profile-deletion-date", onScheduled);
   }, []);
 
   async function undo() {
@@ -63,11 +42,13 @@ export function MarkedForDeletionOverlay() {
       const { data, errors } = await client.mutations.cancelProfileDeletion({
         managerProfileId: profileId,
       });
-      if (errors?.length || data !== true) {
-        throw new Error(errors?.[0]?.message ?? "Could not cancel profile deletion.");
-      }
+      assertServiceResult(errors, "Could not cancel profile deletion.", data === true);
       setDeletionDate(null);
+      void router.invalidate();
     } catch (error_) {
+      if (recover(error_)) {
+        return;
+      }
       setError(error_ instanceof Error ? error_.message : "Could not cancel profile deletion.");
     } finally {
       setIsUndoing(false);

@@ -5,6 +5,7 @@ import type { CreatePlayerInput } from "@rugbyteam-manager/schemas";
 import type { Schema } from "../../data/resource";
 import {
   CreatePlayerInputSchema,
+  INITIAL_PLAYER_MORALE,
   MAX_ACTIVE_PLAYERS,
   TOTAL_INITIAL_SQUAD_SIZE,
   calculateInitialPointsSpent,
@@ -131,7 +132,7 @@ export async function handler(event: {
           playerPartition: { S: "GLOBAL" },
           aggression: { N: "75" },
           energy: { N: "100" },
-          morale: { N: "0" },
+          morale: { N: String(INITIAL_PLAYER_MORALE) },
           managerAttunement: { N: "50" },
           playerSynergies: { M: {} },
           createdAt: now,

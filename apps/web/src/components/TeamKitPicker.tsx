@@ -1,4 +1,5 @@
 import { normalizeKitColor } from "@rugbyteam-manager/schemas";
+import { useId, useRef } from "react";
 import jerseyArtwork from "@/assets/rugby-jersey.svg?raw";
 import shortsArtwork from "@/assets/rugby-shorts.svg?raw";
 import { Input } from "@/components/ui/input";
@@ -12,6 +13,61 @@ type TeamKitPickerProps = {
   disabled?: boolean;
 };
 
+function KitColorControl({
+  name,
+  color,
+  change,
+  disabled,
+}: {
+  name: string;
+  color: string;
+  change: (color: string) => void;
+  disabled?: boolean;
+}) {
+  const id = useId();
+  const picker = useRef<HTMLInputElement>(null);
+
+  function openPicker() {
+    const input = picker.current;
+    if (input?.showPicker) {
+      input.showPicker();
+    } else {
+      input?.click();
+    }
+  }
+
+  return (
+    <div className="min-w-0 flex-1 space-y-1">
+      <Label htmlFor={id}>{name}</Label>
+      <div className="relative w-full max-w-32">
+        {/* Keep the native swatch. Use a single button as the tab stop even when Safari skips color inputs. */}
+        <Input
+          ref={picker}
+          type="color"
+          tabIndex={-1}
+          aria-hidden="true"
+          value={color}
+          disabled={disabled}
+          onChange={(event) => change(normalizeKitColor(event.currentTarget.value))}
+          className="pointer-events-none block h-10 w-full p-1"
+        />
+        <button
+          id={id}
+          type="button"
+          disabled={disabled}
+          aria-label={`Choose ${name.toLowerCase()} color`}
+          aria-describedby={`${id}-value`}
+          onClick={openPicker}
+          className="absolute inset-0 cursor-pointer rounded-md bg-transparent hover:ring-2 hover:ring-sky-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-300 disabled:cursor-not-allowed"
+        />
+      </div>
+      <p id={`${id}-value`} className="text-[11px] font-mono text-slate-400 sm:text-xs">
+        {color}
+      </p>
+    </div>
+  );
+}
+
 export function TeamKitPicker({
   jerseyColor,
   shortsColor,
@@ -24,15 +80,14 @@ export function TeamKitPicker({
     { name: "Shorts", artwork: shortsArtwork, value: shortsColor, change: onShortsChange },
   ];
   return (
-    <div className="grid grid-cols-2 gap-2 sm:gap-4">
+    <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,7.875rem),1fr))] gap-2 sm:gap-4">
       {items.map(({ name, artwork, value, change }) => {
         const color = normalizeKitColor(value);
         const item = name.toLowerCase();
-        const id = "user-profile-" + item + "-color";
         return (
           <div
             key={item}
-            className="flex min-w-0 items-center justify-between gap-1.5 rounded-lg border border-slate-700 bg-slate-950/60 p-2 sm:justify-start sm:gap-5 sm:px-4"
+            className="flex min-w-0 items-center justify-between gap-1.5 rounded-lg border border-slate-700 bg-card-deep p-2 sm:justify-start sm:gap-5 sm:px-4"
           >
             <img
               src={
@@ -40,21 +95,11 @@ export function TeamKitPicker({
                 encodeURIComponent(artwork.replaceAll("__KIT_COLOR__", color))
               }
               alt={`Rugby ${item} preview in ${color}`}
-              className="w-[30%] max-w-12 shrink-0 drop-shadow-[0_6px_7px_rgba(0,0,0,0.65)]"
+              width={64}
+              height={64}
+              className="aspect-square h-auto w-2/5 max-w-16 shrink-0 object-contain drop-shadow-[0_3px_3px_rgba(0,0,0,0.55)]"
             />
-            <div className="min-w-0 flex-1 space-y-1">
-              <Label htmlFor={id}>{name}</Label>
-              <Input
-                id={id}
-                type="color"
-                value={color}
-                disabled={disabled}
-                onChange={(event) => change(normalizeKitColor(event.currentTarget.value))}
-                className="h-10 w-full max-w-32 cursor-pointer p-1"
-                aria-label={`Choose ${item} color`}
-              />
-              <p className="text-[11px] font-mono text-slate-400 sm:text-xs">{color}</p>
-            </div>
+            <KitColorControl name={name} color={color} change={change} disabled={disabled} />
           </div>
         );
       })}

@@ -1,15 +1,32 @@
 import * as React from "react";
 import { cn } from "cn";
 
+function TableContainer({ className, children }: React.PropsWithChildren<{ className?: string }>) {
+  return (
+    <div
+      data-slot="table-container"
+      className={cn(
+        "relative isolate @container w-full min-w-0 overflow-x-auto scroll-ps-[50%]",
+        className,
+      )}
+      onScroll={({ currentTarget }) => {
+        currentTarget.toggleAttribute("data-scrolled", Math.abs(currentTarget.scrollLeft) > 0);
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
 function Table({ className, ...props }: React.ComponentProps<"table">) {
   return (
-    <div data-slot="table-container" className="relative w-full overflow-x-auto">
+    <TableContainer>
       <table
         data-slot="table"
         className={cn("w-full caption-bottom text-sm", className)}
         {...props}
       />
-    </div>
+    </TableContainer>
   );
 }
 
@@ -86,4 +103,14 @@ function TableCaption({ className, ...props }: React.ComponentProps<"caption">) 
   );
 }
 
-export { Table, TableHeader, TableBody, TableFooter, TableHead, TableRow, TableCell, TableCaption };
+export {
+  Table,
+  TableContainer,
+  TableHeader,
+  TableBody,
+  TableFooter,
+  TableHead,
+  TableRow,
+  TableCell,
+  TableCaption,
+};

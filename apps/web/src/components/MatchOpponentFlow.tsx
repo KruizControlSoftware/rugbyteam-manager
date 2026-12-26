@@ -1,4 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { assertServiceResult } from "@/lib/manager-data";
+import { useDashboardRevision, useDashboardWrite } from "./DashboardRefresh";
+import { useRecovery } from "@/components/RecoveryProvider";
+import { BotAvatar, TeamName } from "./BotAvatar";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Button } from "@/components/ui/button";
@@ -38,13 +42,21 @@ const claimPayloadSchema = previewPayloadSchema.extend({
   status: z.enum(["claimed", "played"]).optional(),
   matchesRemaining: z.number().int().min(0).max(5).optional(),
 });
-const teamsResponseSchema = z.union([
-  z.object({ kind: z.literal("none") }),
-  z.object({ kind: z.literal("completed"), challengeDateGmt: z.string() }),
-  z.object({ kind: z.literal("expired"), challengeDateGmt: z.string() }),
-  teamsPayloadSchema,
-  previewPayloadSchema,
-  claimPayloadSchema,
+const recoveredChallengeSchema = claimPayloadSchema
+  .required({ ranking: true, seed: true, status: true })
+  .extend({ challengeDateGmt: z.string().min(1) });
+const recoverySchema = z.union([z.object({ kind: z.literal("none") }), recoveredChallengeSchema]);
+const challengeSchema = recoveredChallengeSchema.required({ matchId: true, opponentTeamId: true });
+const friendlySchema = z.union([
+  claimPayloadSchema.required({
+    ranking: true,
+    slot: true,
+    seed: true,
+    matchId: true,
+    opponentTeamId: true,
+    matchesRemaining: true,
+    status: true,
+  }),
   z.object({ kind: z.literal("limit"), matchesRemaining: z.literal(0) }),
   z.object({ kind: z.literal("stale"), expectedSlot: z.number().int().min(1).max(6) }),
 ]);
@@ -52,7 +64,10 @@ type TeamOption = z.infer<typeof teamsPayloadSchema>["teams"][number];
 type TeamPreview = z.infer<typeof previewPayloadSchema>;
 type SortMode = "name" | "ranking";
 const PAGE_SIZE = 25;
-const friendlyAvailabilitySchema = z.object({
+const availabilitySchema = z.object({
+  hasOtherHumans: z.boolean(),
+  hasChallengeClaimToday: z.boolean(),
+  hasChallengePlayedToday: z.boolean(),
   friendlyMatchesRemaining: z.number().int().min(0).max(5),
 });
 
@@ -66,17 +81,36 @@ export type OpponentPreview = TeamPreview & {
 };
 export type OpponentMode = "friendly" | "challenge";
 
-function parseResponse(value: unknown) {
+function parseResponse<T>(value: unknown, schema: z.ZodType<T>, message: string): T {
   let payload = value;
   if (typeof payload === "string") {
     try {
       payload = JSON.parse(payload);
-    } catch {
-      return null;
+    } catch (error) {
+      throw new Error(message, { cause: error });
     }
   }
-  const parsed = teamsResponseSchema.safeParse(payload);
-  return parsed.success ? parsed.data : null;
+  const parsed = schema.safeParse(payload);
+  if (!parsed.success) {
+    throw new Error(message, { cause: parsed.error });
+  }
+  return parsed.data;
+}
+
+function challengePreview(claim: z.infer<typeof recoveredChallengeSchema>): OpponentPreview {
+  return {
+    kind: "preview",
+    teamName: claim.teamName,
+    division: claim.division,
+    ranking: claim.ranking,
+    botControlled: claim.botControlled,
+    lineup: claim.lineup,
+    challengeDateGmt: claim.challengeDateGmt,
+    challengeSeed: claim.seed,
+    challengeStatus: claim.status,
+    matchId: claim.matchId,
+    opponentTeamId: claim.opponentTeamId,
+  };
 }
 
 export interface MatchOpponentFlowProps {
@@ -84,6 +118,23 @@ export interface MatchOpponentFlowProps {
   mode: OpponentMode;
   onCancel: () => void;
   onChallenge: (team: OpponentPreview) => void;
+}
+
+async function readPreview(managerProfileId: string, mode: OpponentMode, team: TeamOption) {
+  const client = await loadAmplifyDataClient();
+  const { data, errors } = await client.queries.getFriendlyMatchOptions({
+    managerProfileId,
+    mode,
+    ranking: team.ranking,
+    expectedTeamName: team.teamName,
+  });
+  assertServiceResult(errors, "Could not load team details.", !!data);
+  const parsed = parseResponse(
+    data,
+    previewPayloadSchema,
+    "The selected team details were invalid.",
+  );
+  return { ...parsed, ranking: team.ranking };
 }
 
 export function MatchOpponentFlow({
@@ -100,6 +151,11 @@ export function MatchOpponentFlow({
   const [loadingRanking, setLoadingRanking] = useState<number | null>(null);
   const [preview, setPreview] = useState<OpponentPreview | null>(null);
   const [startingMatch, setStartingMatch] = useState(false);
+  const revision = useDashboardRevision();
+  const [openedAt] = useState(revision);
+  useDashboardWrite(startingMatch || loadingRanking !== null);
+  const currentPreview = useEffectEvent(() => preview);
+  const recover = useRecovery();
   const [error, setError] = useState<string | null>(null);
   const startInProgressRef = useRef(false);
   const isActiveRef = useRef(true);
@@ -114,78 +170,75 @@ export function MatchOpponentFlow({
 
   useEffect(() => {
     let active = true;
+    const resuming = revision !== openedAt;
     const cachePrefix = `rugbyteam:${mode}-opponents:${managerProfileId}:`;
     async function loadTeams() {
       setLoadingTeams(true);
       setError(null);
       try {
-        if (mode === "friendly") {
+        const selected = currentPreview();
+        if (mode === "friendly" || resuming) {
           const client = await loadAmplifyDataClient();
           const { data, errors } = await client.queries.getMatchMenuAvailability({
             managerProfileId,
           });
-          if (errors?.length || !data) {
-            throw new Error(errors?.[0]?.message ?? "Could not check the friendly-match limit.");
-          }
-          let availabilityValue: unknown = data;
-          if (typeof availabilityValue === "string") {
-            try {
-              availabilityValue = JSON.parse(availabilityValue) as unknown;
-            } catch {
-              throw new Error("Friendly-match availability response was invalid.");
-            }
-          }
-          const availability = friendlyAvailabilitySchema.safeParse(availabilityValue);
-          if (!availability.success) {
-            throw new Error("Friendly-match availability response was invalid.");
-          }
-          const nextSlot = 6 - availability.data.friendlyMatchesRemaining;
-          if (active) {
-            setFriendlyNextSlot(nextSlot);
-          }
-          if (availability.data.friendlyMatchesRemaining === 0) {
-            if (active) {
-              setError("You have played all five friendly matches available this week.");
-            }
+          assertServiceResult(errors, "Could not check match availability.", !!data);
+          const state = parseResponse(
+            data,
+            availabilitySchema,
+            "Match availability response was invalid.",
+          );
+          if (!active) {
             return;
           }
+          if (mode === "challenge") {
+            if (state.hasChallengePlayedToday || state.hasChallengeClaimToday) {
+              if (
+                selected?.challengeStatus &&
+                selected.challengeDateGmt === new Date().toISOString().slice(0, 10)
+              ) {
+                if (state.hasChallengePlayedToday) {
+                  setPreview({ ...selected, challengeStatus: "played" });
+                }
+                return;
+              }
+              recover(new Error("Today's challenge was updated elsewhere."));
+              return;
+            }
+          } else {
+            if (!state.hasOtherHumans || state.friendlyMatchesRemaining === 0) {
+              setTeams([]);
+              setFriendlyNextSlot(null);
+              setPreview(null);
+              setError(
+                !state.hasOtherHumans
+                  ? "No friendly match is available for your team right now."
+                  : "You have played all five friendly matches available this week.",
+              );
+              return;
+            }
+            setFriendlyNextSlot(6 - state.friendlyMatchesRemaining);
+          }
         }
-        if (mode === "challenge") {
+        // Recovering a claim can launch a match. Only do that on explicit entry.
+        if (mode === "challenge" && !resuming) {
           const client = await loadAmplifyDataClient();
           const { data, errors } = await client.mutations.claimDailyChallenge({
             managerProfileId,
             action: "recover",
           });
-          if (errors?.length || !data) {
-            throw new Error(errors?.[0]?.message ?? "Could not check today's challenge.");
-          }
-          const recovered = parseResponse(data);
-          if (recovered?.kind === "claim") {
-            if (
-              typeof recovered.ranking !== "number" ||
-              !recovered.challengeDateGmt ||
-              typeof recovered.seed !== "number" ||
-              !recovered.status
-            ) {
-              throw new Error("Today's challenge claim response was invalid.");
-            }
-            if (active) {
-              setPreview({
-                kind: "preview",
-                teamName: recovered.teamName,
-                division: recovered.division,
-                ranking: recovered.ranking,
-                botControlled: recovered.botControlled,
-                lineup: recovered.lineup,
-                challengeDateGmt: recovered.challengeDateGmt,
-                challengeSeed: recovered.seed,
-                challengeStatus: recovered.status,
-              });
-            }
+          assertServiceResult(errors, "Could not check today's challenge.", !!data);
+          if (!active) {
             return;
           }
-          if (!recovered || recovered.kind !== "none") {
-            throw new Error("Today's challenge claim response was invalid.");
+          const recovered = parseResponse(
+            data,
+            recoverySchema,
+            "Today's challenge claim response was invalid.",
+          );
+          if (recovered.kind === "claim") {
+            setPreview(challengePreview(recovered));
+            return;
           }
         }
         try {
@@ -204,18 +257,37 @@ export function MatchOpponentFlow({
           managerProfileId,
           mode,
         });
-        if (errors?.length || !data) {
-          throw new Error(errors?.[0]?.message ?? "Could not load teams.");
-        }
-        const parsed = parseResponse(data);
-        if (!parsed || parsed.kind !== "teams") {
-          throw new Error("The opponent list response was invalid.");
-        }
+        assertServiceResult(errors, "Could not load teams.", !!data);
+        const parsed = parseResponse(
+          data,
+          teamsPayloadSchema,
+          "The opponent list response was invalid.",
+        );
         if (active) {
           setTeams(parsed.teams);
+          if (selected && currentPreview() === selected) {
+            if (
+              selected.challengeStatus ||
+              !parsed.teams.some(
+                (team) => team.teamName === selected.teamName && team.ranking === selected.ranking,
+              )
+            ) {
+              setPreview(null);
+              return;
+            }
+            const updated = await readPreview(managerProfileId, mode, selected);
+            if (active && currentPreview() === selected) {
+              setPreview(updated);
+            }
+          }
         }
       } catch (error_) {
         if (active) {
+          if (recover(error_, loadTeams)) {
+            return;
+          }
+          setPreview(null);
+          setTeams([]);
           setError(error_ instanceof Error ? error_.message : "Could not load teams.");
         }
       } finally {
@@ -228,7 +300,7 @@ export function MatchOpponentFlow({
     return () => {
       active = false;
     };
-  }, [managerProfileId, mode]);
+  }, [managerProfileId, mode, recover, revision, openedAt]);
 
   const visibleTeams = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -241,6 +313,9 @@ export function MatchOpponentFlow({
       );
   }, [search, sortMode, teams]);
   const pageCount = Math.max(1, Math.ceil(visibleTeams.length / PAGE_SIZE));
+  if (page >= pageCount) {
+    setPage(pageCount - 1);
+  }
   const pageTeams = visibleTeams.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
 
   async function selectTeam(team: TeamOption) {
@@ -248,22 +323,11 @@ export function MatchOpponentFlow({
     setError(null);
     setPreview(null);
     try {
-      const client = await loadAmplifyDataClient();
-      const { data, errors } = await client.queries.getFriendlyMatchOptions({
-        managerProfileId,
-        mode,
-        ranking: team.ranking,
-        expectedTeamName: team.teamName,
-      });
-      if (errors?.length || !data) {
-        throw new Error(errors?.[0]?.message ?? "Could not load team details.");
-      }
-      const parsed = parseResponse(data);
-      if (!parsed || parsed.kind !== "preview") {
-        throw new Error("The selected team details were invalid.");
-      }
-      setPreview({ ...parsed, ranking: team.ranking });
+      setPreview(await readPreview(managerProfileId, mode, team));
     } catch (error_) {
+      if (recover(error_, () => selectTeam(team))) {
+        return;
+      }
       setError(error_ instanceof Error ? error_.message : "Could not load team details.");
     } finally {
       setLoadingRanking(null);
@@ -296,42 +360,19 @@ export function MatchOpponentFlow({
               ranking: preview.ranking,
               expectedTeamName: preview.teamName,
             });
-      if (errors?.length || !data) {
-        throw new Error(errors?.[0]?.message ?? "Could not verify this team. Please try again.");
-      }
+      assertServiceResult(errors, "Could not verify this team. Please try again.", !!data);
       if (!isActiveRef.current) {
         return;
       }
-      const parsed = parseResponse(data);
-      if (!parsed) {
-        throw new Error("The selected team details were invalid. Please try again.");
-      }
       if (mode === "challenge") {
-        if (
-          parsed.kind !== "claim" ||
-          typeof parsed.ranking !== "number" ||
-          !parsed.challengeDateGmt ||
-          typeof parsed.seed !== "number" ||
-          typeof parsed.matchId !== "string" ||
-          typeof parsed.opponentTeamId !== "string" ||
-          !parsed.status
-        ) {
-          throw new Error("The daily challenge claim response was invalid. Please try again.");
-        }
+        const parsed = parseResponse(
+          data,
+          challengeSchema,
+          "The daily challenge claim response was invalid. Please try again.",
+        );
+        const opponent = challengePreview(parsed);
         if (parsed.ranking !== preview.ranking || parsed.teamName !== preview.teamName) {
-          setPreview({
-            kind: "preview",
-            teamName: parsed.teamName,
-            division: parsed.division,
-            ranking: parsed.ranking,
-            botControlled: parsed.botControlled,
-            lineup: parsed.lineup,
-            challengeDateGmt: parsed.challengeDateGmt,
-            challengeSeed: parsed.seed,
-            challengeStatus: parsed.status,
-            matchId: parsed.matchId,
-            opponentTeamId: parsed.opponentTeamId,
-          });
+          setPreview(opponent);
           setError(
             parsed.status === "played"
               ? `Today's challenge was already played against ${parsed.teamName}.`
@@ -340,67 +381,42 @@ export function MatchOpponentFlow({
           return;
         }
         if (parsed.status === "played") {
-          setPreview({
-            kind: "preview",
-            teamName: parsed.teamName,
-            division: parsed.division,
-            ranking: parsed.ranking,
-            botControlled: parsed.botControlled,
-            lineup: parsed.lineup,
-            challengeDateGmt: parsed.challengeDateGmt,
-            challengeSeed: parsed.seed,
-            challengeStatus: parsed.status,
-            matchId: parsed.matchId,
-            opponentTeamId: parsed.opponentTeamId,
-          });
+          setPreview(opponent);
           setError("Today's challenge has already been played.");
           return;
         }
-        onChallenge({
-          kind: "preview",
-          teamName: parsed.teamName,
-          division: parsed.division,
-          ranking: parsed.ranking,
-          botControlled: parsed.botControlled,
-          lineup: parsed.lineup,
-          challengeDateGmt: parsed.challengeDateGmt,
-          challengeSeed: parsed.seed,
-          challengeStatus: parsed.status,
-          matchId: parsed.matchId,
-          opponentTeamId: parsed.opponentTeamId,
-        });
+        onChallenge(opponent);
       } else {
+        const parsed = parseResponse(
+          data,
+          friendlySchema,
+          "The selected team details were invalid. Please try again.",
+        );
         if (parsed.kind === "limit") {
           setFriendlyNextSlot(6);
-          throw new Error("You have played all five friendly matches available this week.");
+          setError("You have played all five friendly matches available this week.");
+          return;
         }
         if (parsed.kind === "stale") {
           setFriendlyNextSlot(parsed.expectedSlot);
-          throw new Error("Your weekly friendly-match list changed. Please select the team again.");
-        }
-        if (
-          parsed.kind !== "claim" ||
-          typeof parsed.ranking !== "number" ||
-          typeof parsed.slot !== "number" ||
-          typeof parsed.seed !== "number" ||
-          typeof parsed.matchId !== "string" ||
-          typeof parsed.opponentTeamId !== "string" ||
-          typeof parsed.matchesRemaining !== "number" ||
-          !parsed.status
-        ) {
-          throw new Error("The selected team details were invalid. Please try again.");
+          recover(
+            new Error("Your weekly friendly-match list changed. Please select the team again."),
+          );
+          return;
         }
         setFriendlyNextSlot(6 - parsed.matchesRemaining);
         if (parsed.ranking !== preview.ranking || parsed.teamName !== preview.teamName) {
           setPreview({ ...parsed, kind: "preview", ranking: parsed.ranking });
-          throw new Error(
+          setError(
             "The friendly-match retry returned a different opponent. Review it and try again.",
           );
+          return;
         }
         if (parsed.status === "played") {
-          throw new Error(
+          setError(
             "This weekly friendly-match slot was already played. Select the next available slot.",
           );
+          return;
         }
         onChallenge({
           ...parsed,
@@ -415,6 +431,9 @@ export function MatchOpponentFlow({
       }
     } catch (error_) {
       if (isActiveRef.current) {
+        if (recover(error_)) {
+          return;
+        }
         setError(error_ instanceof Error ? error_.message : "Could not verify this team.");
       }
     } finally {
@@ -439,7 +458,10 @@ export function MatchOpponentFlow({
         {preview ? (
           <>
             <DialogHeader className="shrink-0 border-b border-slate-800 p-4 pr-14 sm:p-6">
-              <DialogTitle className="text-xl">{preview.teamName}</DialogTitle>
+              <DialogTitle className="text-xl">
+                <TeamName name={preview.teamName} bot={preview.botControlled} />
+                {preview.botControlled && <BotAvatar />}
+              </DialogTitle>
               <DialogDescription className="text-slate-400">
                 Division {preview.division}
                 {preview.botControlled && " · Bot-controlled while deletion is pending"}
@@ -447,7 +469,7 @@ export function MatchOpponentFlow({
                 {preview.challengeStatus === "played" && " · Challenge completed today"}
               </DialogDescription>
             </DialogHeader>
-            <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 pt-section pb-4 sm:px-6 sm:pb-6">
               <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
                 <h3 className="font-semibold">Team lineup</h3>
                 <p className="text-xs text-slate-400">15 starters · 10 replacements</p>
@@ -483,7 +505,7 @@ export function MatchOpponentFlow({
                 Cancel
               </Button>
               <Button
-                disabled={startingMatch || preview.challengeStatus === "played"}
+                disabled={loadingTeams || startingMatch || preview.challengeStatus === "played"}
                 onClick={() => void confirmOpponent()}
               >
                 {startingMatch
@@ -508,7 +530,7 @@ export function MatchOpponentFlow({
                   : "Choose a human-managed team to view its profile and lineup."}
               </DialogDescription>
             </DialogHeader>
-            <div className="flex shrink-0 flex-col gap-3 p-4 sm:flex-row sm:items-center sm:p-6">
+            <div className="flex shrink-0 flex-col gap-3 px-4 pt-section pb-4 sm:flex-row sm:items-center sm:px-6 sm:pb-6">
               <Input
                 aria-label="Search team names"
                 placeholder="Search team names"

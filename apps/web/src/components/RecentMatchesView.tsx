@@ -1,3 +1,7 @@
+import { useDashboardRevision } from "./DashboardRefresh";
+import { assertServiceResult, readDailyCache, writeManagerCache } from "@/lib/manager-data";
+import { useRecovery } from "@/components/RecoveryProvider";
+import { BotAvatar, TeamName } from "./BotAvatar";
 import { localDateTime } from "@/lib/local-time";
 import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
@@ -10,7 +14,7 @@ const matchHistorySchema = z.array(
     id: z.string(),
     seasonMonth: z.string(),
     competitionType: z.string(),
-    leagueLevel: z.number().optional(),
+    division: z.number().optional(),
     cupLevel: z.number().optional(),
     cupRound: z.number().optional(),
     matchDateGmt: z.string(),
@@ -39,7 +43,7 @@ function parseHistory(value: unknown): Array<HistoryMatch> {
 
 function competitionLabel(match: HistoryMatch) {
   if (match.competitionType === "league") {
-    return `League · Division ${match.leagueLevel ?? "—"}`;
+    return `League · Division ${match.division ?? "—"}`;
   }
   if (match.competitionType === "cup") {
     return `Cup · Division ${match.cupLevel ?? "—"}${match.cupRound ? ` · Round ${match.cupRound}` : ""}`;
@@ -49,48 +53,46 @@ function competitionLabel(match: HistoryMatch) {
 
 export function RecentMatchesView({ managerProfileId }: { managerProfileId: string }) {
   const [matches, setMatches] = useState<Array<HistoryMatch>>([]);
+  const revision = useDashboardRevision();
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
+  const recover = useRecovery();
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
     const gmtDate = new Date().toISOString().slice(0, 10);
-    const cacheKey = `rugbyteam:match-history:${managerProfileId}:${gmtDate}`;
-    for (let index = localStorage.length - 1; index >= 0; index -= 1) {
-      const key = localStorage.key(index);
-      if (key?.startsWith(`rugbyteam:match-history:${managerProfileId}:`) && key !== cacheKey) {
-        localStorage.removeItem(key);
-      }
-    }
-
+    const cacheKey = `rugbyteam:match-history:${managerProfileId}:v3:${gmtDate}`;
     async function load() {
       setLoading(true);
       setError(null);
       try {
-        let nextMatches: Array<HistoryMatch>;
-        const cached = localStorage.getItem(cacheKey);
-        if (cached) {
-          nextMatches = parseHistory(cached);
-          if (!nextMatches.length && cached !== "[]") {
-            throw new Error("Cached match history was invalid.");
-          }
-        } else {
+        let nextMatches = readDailyCache(
+          `rugbyteam:match-history:${managerProfileId}:`,
+          cacheKey,
+          matchHistorySchema,
+          revision > 0,
+        );
+        if (!nextMatches) {
           const client = await loadAmplifyDataClient();
           const { data, errors } = await client.queries.getManagerMatchHistory({
             managerProfileId,
           });
-          if (errors?.length || !data) {
-            throw new Error(errors?.[0]?.message ?? "Could not load recent matches.");
-          }
+          assertServiceResult(errors, "Could not load recent matches.", !!data);
           nextMatches = parseHistory(data);
-          localStorage.setItem(cacheKey, JSON.stringify(nextMatches));
+          if (!active) {
+            return;
+          }
+          writeManagerCache(cacheKey, nextMatches);
         }
         if (active) {
           setMatches(nextMatches);
         }
       } catch (error_) {
         if (active) {
+          if (recover(error_, load)) {
+            return;
+          }
           setError(error_ instanceof Error ? error_.message : "Could not load recent matches.");
         }
       } finally {
@@ -103,7 +105,7 @@ export function RecentMatchesView({ managerProfileId }: { managerProfileId: stri
     return () => {
       active = false;
     };
-  }, [managerProfileId]);
+  }, [managerProfileId, recover, revision]);
 
   const visibleMatches = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -127,7 +129,7 @@ export function RecentMatchesView({ managerProfileId }: { managerProfileId: stri
   }, [matches, search]);
 
   return (
-    <section className="space-y-4" aria-label="Recent match results">
+    <section className="space-y-section" aria-label="Recent match results">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h2 className="text-xl font-semibold">Recent matches</h2>
@@ -146,19 +148,20 @@ export function RecentMatchesView({ managerProfileId }: { managerProfileId: stri
       {loading ? (
         <p className="py-8 text-center text-sm text-slate-300">Loading match history…</p>
       ) : error ? (
-        <Card className="border-slate-700 bg-slate-950 text-slate-100">
+        <Card className="border-slate-700 bg-card-deep text-slate-100">
           <CardContent className="p-5 text-sm text-rose-300">{error}</CardContent>
         </Card>
       ) : visibleMatches.length ? (
         <div className="grid gap-3">
           {visibleMatches.map((match) => {
             return (
-              <Card key={match.id} className="border-slate-700 bg-slate-950 text-slate-100">
-                <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0 p-4 pb-2">
+              <Card key={match.id} className="border-slate-700 bg-card-deep text-slate-100">
+                <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0 px-4 pt-4">
                   <div className="min-w-0">
                     <CardTitle className="text-base">
                       {match.teamName} <span className="font-normal text-slate-300">vs</span>{" "}
-                      {match.opponentTeamName}
+                      <TeamName name={match.opponentTeamName} bot={match.opponentIsBot} />
+                      {match.opponentIsBot && <BotAvatar />}
                     </CardTitle>
                     <p className="mt-1 text-xs text-slate-300">
                       {competitionLabel(match)} · {match.seasonMonth}

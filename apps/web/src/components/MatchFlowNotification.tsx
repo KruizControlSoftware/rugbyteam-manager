@@ -1,131 +1,75 @@
-export type MatchFlowKind =
-  | "championship"
-  | "cup"
-  | "incoming-friendly"
-  | "incoming-challenge"
-  | "outgoing-friendly"
-  | "outgoing-challenge";
+import { TeamName } from "./BotAvatar";
+import type { SeasonMatchItem } from "./SeasonScheduleView";
+import type { matchClock } from "@/lib/live-match";
 
-export type MatchNoticeState = "request" | "countdown" | "in-progress" | "completed";
+const flows = {
+  championship: ["Championship match", "border-green-500 bg-green-800"],
+  cup: ["Cup match", "border-green-500 bg-green-800"],
+  "incoming-friendly": ["Friendly match", "border-orange-500 bg-orange-700"],
+  "incoming-challenge": ["Ranking challenge", "border-red-500 bg-red-800"],
+  "outgoing-friendly": ["Friendly match", "border-blue-500 bg-blue-800"],
+  "outgoing-challenge": ["Ranking challenge", "border-blue-500 bg-blue-800"],
+} as const;
+
+export type MatchFlowKind = keyof typeof flows;
 
 interface MatchFlowNotificationProps {
   flow: MatchFlowKind;
-  state: MatchNoticeState;
-  teams: string;
-  countdown?: string;
-  score?: string;
-  kickoffLocal?: string;
-  onOpen?: () => void;
-}
-
-const flowPresentation: Record<
-  MatchFlowKind,
-  { title: string; palette: { shell: string; timer: string; border: string } }
-> = {
-  championship: {
-    title: "Championship match",
-    palette: {
-      shell: "border-green-500 bg-green-800 text-white",
-      timer: "text-white",
-      border: "border-green-500",
-    },
-  },
-  cup: {
-    title: "Cup match",
-    palette: {
-      shell: "border-green-500 bg-green-800 text-white",
-      timer: "text-white",
-      border: "border-green-500",
-    },
-  },
-  "incoming-friendly": {
-    title: "Friendly match",
-    palette: {
-      shell: "border-orange-500 bg-orange-800 text-white",
-      timer: "text-white",
-      border: "border-orange-500",
-    },
-  },
-  "incoming-challenge": {
-    title: "Ranking challenge",
-    palette: {
-      shell: "border-red-500 bg-red-800 text-white",
-      timer: "text-white",
-      border: "border-red-500",
-    },
-  },
-  "outgoing-friendly": {
-    title: "Friendly match",
-    palette: {
-      shell: "border-blue-500 bg-blue-800 text-white",
-      timer: "text-white",
-      border: "border-blue-500",
-    },
-  },
-  "outgoing-challenge": {
-    title: "Ranking challenge",
-    palette: {
-      shell: "border-blue-500 bg-blue-800 text-white",
-      timer: "text-white",
-      border: "border-blue-500",
-    },
-  },
-};
-
-function getStateLabel(state: MatchNoticeState) {
-  switch (state) {
-    case "request":
-      return "Challenge received";
-    case "countdown":
-      return "Kick-off approaching";
-    case "in-progress":
-      return "Match in progress";
-    case "completed":
-      return "Match completed";
-  }
+  match: SeasonMatchItem;
+  score: string;
+  clock: ReturnType<typeof matchClock>;
+  onWatch: () => void;
 }
 
 export function MatchFlowNotification({
   flow,
-  state,
-  teams,
-  countdown,
+  match,
   score,
-  kickoffLocal,
-  onOpen,
+  clock,
+  onWatch,
 }: MatchFlowNotificationProps) {
-  const presentation = flowPresentation[flow];
+  if (!clock.visible) {
+    return null;
+  }
+  const [title, palette] = flows[flow];
+  const teams = match.homeTeamName + " - " + match.awayTeamName;
   return (
     <section
-      aria-live="polite"
-      className={`mx-auto flex w-full max-w-xl flex-wrap items-center justify-between gap-3 rounded-xl border-2 px-4 py-3 shadow-xl ${presentation.palette.shell}`}
+      aria-label={title}
+      className={`match-notice flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-1.5 py-1 text-xs font-semibold text-white sm:gap-3 sm:px-3 sm:text-sm ${palette}`}
     >
-      <div className="min-w-0 flex-1">
-        <p className="text-xs font-bold uppercase tracking-wide">
-          {presentation.title} · {getStateLabel(state)}
-        </p>
-        <p className="mt-1 truncate text-sm font-semibold">{teams}</p>
-        {state === "countdown" && countdown && (
-          <p
-            className={`mt-1 font-mono text-3xl font-black tabular-nums ${presentation.palette.timer}`}
-          >
-            {countdown}
-          </p>
-        )}
-        {state === "countdown" && kickoffLocal && (
-          <p className="mt-1 text-xs font-medium">Kick-off at {kickoffLocal}</p>
-        )}
-        {state !== "countdown" && score && <p className="mt-1 text-sm font-bold">{score}</p>}
+      <div title={teams} className="flex min-w-0 flex-1 items-center justify-center gap-1">
+        <span className="truncate">
+          <TeamName name={match.homeTeamName} bot={match.homeIsBot} />
+        </span>
+        <span aria-hidden="true">-</span>
+        <span className="truncate">
+          <TeamName name={match.awayTeamName} bot={match.awayIsBot} />
+        </span>
       </div>
-      {onOpen ? (
-        <button
-          type="button"
-          onClick={onOpen}
-          className={`min-h-11 shrink-0 rounded-lg border px-4 py-2 text-sm font-bold transition hover:bg-white ${presentation.palette.border} bg-white text-slate-950`}
-        >
-          Open Live Match Window
-        </button>
-      ) : null}
+      <span className="shrink-0 font-bold tabular-nums" aria-live="polite" aria-atomic="true">
+        {score}
+      </span>
+      <span
+        role="timer"
+        aria-label={clock.label}
+        title={clock.label}
+        className={
+          clock.canWatch
+            ? "shrink-0 font-mono font-bold"
+            : "order-last shrink-0 font-mono font-bold"
+        }
+      >
+        {clock.time}
+      </span>
+      <button
+        type="button"
+        disabled={!clock.canWatch}
+        onClick={onWatch}
+        className="h-8 shrink-0 rounded-md border border-white bg-white px-2 font-bold text-slate-950 enabled:hover:border-sky-300 disabled:cursor-not-allowed disabled:opacity-65"
+      >
+        Watch
+      </button>
     </section>
   );
 }

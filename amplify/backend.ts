@@ -10,7 +10,7 @@ import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as logs from "aws-cdk-lib/aws-logs";
-import { Duration, RemovalPolicy, Stack } from "aws-cdk-lib";
+import { AspectPriority, Aspects, CfnResource, Duration, RemovalPolicy, Stack } from "aws-cdk-lib";
 
 import { storage } from "./storage/resource";
 import { createInitialSquad } from "./functions/create-initial-squad/resource";
@@ -135,8 +135,23 @@ const allocations = new dynamodb.Table(
     removalPolicy: RemovalPolicy.DESTROY,
   },
 );
+// A club draft precedes ManagerProfile. It must never enter standings, rollovers or profile lists.
+const clubDrafts = new dynamodb.Table(
+  Stack.of(backend.createInitialSquad.resources.lambda),
+  "ClubDrafts",
+  {
+    partitionKey: { name: "id", type: dynamodb.AttributeType.STRING },
+    billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+    removalPolicy: RemovalPolicy.DESTROY,
+  },
+);
 function onboardingAccess(fn: typeof backend.createPlayer, model: string, actions: Array<string>) {
-  const target = model === "Allocation" ? allocations : backend.data.resources.tables[model];
+  const target =
+    model === "Allocation"
+      ? allocations
+      : model === "ClubDraft"
+        ? clubDrafts
+        : backend.data.resources.tables[model];
   fn.addEnvironment("ONBOARDING_" + model, target.tableName);
   fn.resources.lambda.addToRolePolicy(
     new iam.PolicyStatement({
@@ -145,6 +160,9 @@ function onboardingAccess(fn: typeof backend.createPlayer, model: string, action
     }),
   );
 }
+onboardingAccess(backend.createInitialSquad, "ClubDraft", ["GetItem", "PutItem", "DeleteItem"]);
+onboardingAccess(backend.createInitialSquad, "ManagerProfile", ["ConditionCheckItem", "PutItem"]);
+onboardingAccess(backend.createInitialSquad, "ProfileDeletionRun", ["ConditionCheckItem"]);
 for (const fn of [backend.createPlayer, backend.initializeFirstSeason]) {
   onboardingAccess(fn, "ManagerProfile", ["GetItem", "UpdateItem"]);
   onboardingAccess(fn, "ProfileDeletionRun", ["ConditionCheckItem"]);
@@ -180,6 +198,23 @@ backend.monthlySeasonRollover.addEnvironment(
 );
 backend.deleteManagerProfile.resources.lambda.grantInvoke(
   backend.monthlySeasonRollover.resources.lambda,
+);
+
+// Amplify enables table replacement on index changes in a sandbox. Run after
+// its default aspect so index updates are iterative and primary key changes fail safely.
+Aspects.of(Stack.of(backend.data.resources.graphqlApi)).add(
+  {
+    visit(resource) {
+      if (
+        CfnResource.isCfnResource(resource) &&
+        resource.cfnResourceType === "Custom::AmplifyDynamoDBTable"
+      ) {
+        resource.addPropertyOverride("replaceTableUponGsiUpdate", false);
+        resource.addPropertyOverride("allowDestructiveGraphqlSchemaUpdates", false);
+      }
+    },
+  },
+  { priority: AspectPriority.DEFAULT + 1 },
 );
 
 // Transient records use one DynamoDB TTL attribute. Completed journals and
@@ -292,10 +327,11 @@ const midnightJobsLogGroup = new logs.LogGroup(midnightJobsStack, "MidnightJobsL
 const createMidnightTask = (
   id: string,
   lambdaFunction: typeof backend.monthlySeasonRollover.resources.lambda,
+  payload = sfn.TaskInput.fromObject({}),
 ): tasks.LambdaInvoke => {
   const task = new tasks.LambdaInvoke(midnightJobsStack, id, {
     lambdaFunction,
-    payload: sfn.TaskInput.fromObject({}),
+    payload,
     payloadResponseOnly: true,
     retryOnServiceExceptions: false,
     outputs: { scheduledTime: "{% $states.input.scheduledTime %}" },
@@ -325,6 +361,7 @@ const weeklyTrainingTask = createMidnightTask(
 const leagueStandingsTask = createMidnightTask(
   "RecomputeLeagueStandings",
   backend.recomputeLeagueStandings.resources.lambda,
+  sfn.TaskInput.fromObject({ scheduledTime: "{% $states.input.scheduledTime %}" }),
 );
 const cupDrawTask = createMidnightTask("DrawNextCupRound", backend.weeklyCupDraw.resources.lambda);
 
@@ -333,9 +370,7 @@ const isMonday = sfn.Condition.jsonata(
   "{% ($floor($toMillis($states.input.scheduledTime) / 86400000) + 4) % 7 = 1 %}",
 );
 const scheduledWeekday = "($floor($toMillis($states.input.scheduledTime) / 86400000) + 4) % 7";
-const isStandingsDay = sfn.Condition.jsonata(
-  `{% (${scheduledWeekday} >= 2) and (${scheduledWeekday} <= 6) %}`,
-);
+const isStandingsDay = sfn.Condition.jsonata(`{% ${scheduledWeekday} != 1 %}`);
 const isFirstOfMonth = sfn.Condition.jsonata(
   "{% $substring($states.input.scheduledTime, 8, 2) = '01' %}",
 );
@@ -343,7 +378,7 @@ const isFirstOfMonth = sfn.Condition.jsonata(
 const cupDrawChoice = new sfn.Choice(midnightJobsStack, "IsMondayForCupDraw")
   .when(isMonday, cupDrawTask)
   .otherwise(succeeded);
-const standingsChoice = new sfn.Choice(midnightJobsStack, "IsTuesdayThroughSaturdayForStandings")
+const standingsChoice = new sfn.Choice(midnightJobsStack, "IsTuesdayThroughSundayForStandings")
   .when(isStandingsDay, leagueStandingsTask.next(cupDrawChoice))
   .otherwise(cupDrawChoice);
 const trainingChoice = new sfn.Choice(midnightJobsStack, "IsMondayForTraining")

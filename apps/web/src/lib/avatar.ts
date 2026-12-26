@@ -1,11 +1,7 @@
 import { useCallback } from "react";
-export const DEFAULT_AVATAR_128 = `data:image/svg+xml;utf8,${encodeURIComponent(
-  `<svg xmlns="http://w3.org" width="128" height="128" viewBox="0 0 128 128">
-    <rect width="128" height="128" rx="16" fill="#1e293b"/>
-    <ellipse cx="64" cy="64" rx="34" ry="20" transform="rotate(-35 64 64)" fill="none" stroke="#38bdf8" stroke-width="5"/>
-    <line x1="52" y1="72" x2="76" y2="56" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/>
-  </svg>`,
-)}`;
+import robotHead from "@/assets/robot-head.svg?raw";
+
+export const DEFAULT_AVATAR_128 = `data:image/svg+xml;utf8,${encodeURIComponent(robotHead)}`;
 
 export async function resizeImageTo128Jpeg(file: File): Promise<Blob> {
   const bitmap = await createImageBitmap(file);

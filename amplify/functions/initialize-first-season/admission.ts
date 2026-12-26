@@ -288,7 +288,8 @@ export async function activate(
             check.ConditionExpression +
             " AND (attribute_not_exists(setupMonth) OR setupMonth < :month OR (setupMonth = :month AND setupLevel = :level))",
           UpdateExpression:
-            "SET leagueLevel = :level, lastMonthlyRolloverMonth = :month, isSquadInitialized = :yes, squadState = :active, onboardingPlayerDraft = :clear, updatedAt = :now REMOVE setupMonth, setupLevel, rosterCount",
+            "SET #division = :level, lastMonthlyRolloverMonth = :month, isSquadInitialized = :yes, squadState = :active, onboardingPlayerDraft = :clear, updatedAt = :now REMOVE setupMonth, setupLevel, rosterCount",
+          ExpressionAttributeNames: { ...check.ExpressionAttributeNames, "#division": "division" },
           ExpressionAttributeValues: {
             ...check.ExpressionAttributeValues,
             ":level": valueOf(level),

@@ -1,3 +1,4 @@
+import { signedOutOrThrow } from "@/lib/auth-guard";
 import { getCurrentUser } from "aws-amplify/auth";
 import { checkManagerStep } from "@/routes/-onboarding";
 import { createFileRoute } from "@tanstack/react-router";
@@ -5,7 +6,7 @@ import { createFileRoute } from "@tanstack/react-router";
 export const Route = createFileRoute("/about")({
   ssr: false,
   beforeLoad: async () => {
-    const user = await getCurrentUser().catch(() => null);
+    const user = await getCurrentUser().catch(signedOutOrThrow);
     if (user) {
       await checkManagerStep(user.userId, "/about");
     }

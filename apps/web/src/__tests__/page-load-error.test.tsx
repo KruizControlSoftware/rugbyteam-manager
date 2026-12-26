@@ -12,11 +12,11 @@ test("the root route offers a reload after a dashboard read fails", () => {
   );
   expect(html).toContain('role="alert"');
   expect(html).toContain("weekly training schedule");
-  expect(html).toContain(">Reload</button>");
+  expect(html).toContain(">Reload</a>");
 });
 
 test("unhandled errors do not expose raw service or identity details", () => {
   const html = renderToStaticMarkup(<PageLoadError error={new Error("private details")} />);
   expect(html).not.toContain("private details");
-  expect(html).toContain(">Reload</button>");
+  expect(html).toContain(">Reload</a>");
 });

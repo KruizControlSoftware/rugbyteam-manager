@@ -1,3 +1,6 @@
+import { useDashboardRevision } from "./DashboardRefresh";
+import { BotAvatar, TeamName } from "./BotAvatar";
+import { TableContainer } from "./ui/table";
 import { useEffect, useState } from "react";
 import { z } from "zod";
 import { LeagueStandingRowSchema } from "@rugbyteam-manager/schemas";
@@ -18,7 +21,7 @@ const seasonReviewPayloadSchema = z.object({
     .array(
       z.object({
         seasonMonth: z.string(),
-        leagueLevel: z.number(),
+        division: z.number(),
         standings: z.unknown(),
       }),
     )
@@ -28,7 +31,7 @@ const seasonReviewPayloadSchema = z.object({
 interface SeasonReviewModalProps {
   currentMonth: string;
   managerProfileId: string;
-  previousLeagueLevel: number;
+  previousDivision: number;
   onEnterNewSeason: () => void;
   onClose: () => void;
 }
@@ -49,13 +52,14 @@ export function hasSeasonResults(
 export function SeasonReviewModal({
   currentMonth,
   managerProfileId,
-  previousLeagueLevel,
+  previousDivision,
   onEnterNewSeason,
   onClose,
 }: SeasonReviewModalProps) {
+  const revision = useDashboardRevision();
   const previousMonth = previousMonthOf(currentMonth);
   const [standings, setStandings] = useState<ReadonlyArray<LeagueStandingRow>>([]);
-  const [standingsLeagueLevel, setStandingsLeagueLevel] = useState(previousLeagueLevel);
+  const [standingsDivision, setStandingsDivision] = useState(previousDivision);
   useEffect(() => {
     let active = true;
     async function loadReview() {
@@ -63,7 +67,7 @@ export function SeasonReviewModal({
       const { data, errors } = await client.queries.getManagerSeasonView({
         managerProfileId,
         seasonMonth: currentMonth,
-        leagueLevel: previousLeagueLevel,
+        division: previousDivision,
         archiveSeasonMonth: previousMonth,
       });
       if (!active || errors?.length || !data) {
@@ -74,6 +78,7 @@ export function SeasonReviewModal({
       );
       const archive = payload.archives?.find((item) => item.seasonMonth === previousMonth);
       if (!archive) {
+        setStandings([]);
         return;
       }
       const rows = z
@@ -82,9 +87,10 @@ export function SeasonReviewModal({
           typeof archive.standings === "string" ? JSON.parse(archive.standings) : archive.standings,
         );
       if (!hasSeasonResults(rows, managerProfileId)) {
+        setStandings([]);
         return;
       }
-      setStandingsLeagueLevel(archive.leagueLevel);
+      setStandingsDivision(archive.division);
       setStandings(rows.sort((a, b) => a.rank - b.rank));
     }
     // A background archive lookup should never interrupt the current season.
@@ -92,7 +98,7 @@ export function SeasonReviewModal({
     return () => {
       active = false;
     };
-  }, [currentMonth, managerProfileId, previousLeagueLevel, previousMonth]);
+  }, [currentMonth, managerProfileId, previousDivision, previousMonth, revision]);
 
   if (!standings.length) {
     return null;
@@ -106,12 +112,12 @@ export function SeasonReviewModal({
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-h-[90dvh] w-[calc(100%-1rem)] max-w-5xl gap-5 overflow-y-auto border-slate-700 bg-slate-950 text-slate-100 sm:w-full sm:max-w-5xl">
+      <DialogContent className="max-h-[90dvh] w-[calc(100%-1rem)] max-w-5xl overflow-y-auto border-slate-700 bg-slate-950 text-slate-100 sm:w-full sm:max-w-5xl">
         <DialogHeader className="pr-8 text-left">
           <DialogTitle className="text-xl sm:text-2xl">Review Last Season</DialogTitle>
           <DialogDescription className="text-slate-400">
             {previousMonthLabel} · Final standings from your previous season in Division{" "}
-            {standingsLeagueLevel}.
+            {standingsDivision}.
           </DialogDescription>
         </DialogHeader>
 
@@ -119,13 +125,13 @@ export function SeasonReviewModal({
           {standings.map((row) => (
             <article
               key={`${row.rank}-${row.teamName}`}
-              className="rounded-lg border border-slate-800 bg-slate-900/70 p-3"
+              className="rounded-lg border border-slate-800 bg-card p-3"
             >
               <div className="flex items-start justify-between gap-3">
                 <h2 className="min-w-0 break-words font-semibold">
                   <span className="mr-2 text-slate-400">#{row.rank}</span>
-                  {row.teamName}
-                  {row.isBot && <span className="ml-2 text-xs text-slate-500">Bot</span>}
+                  <TeamName name={row.teamName} bot={row.isBot} />
+                  {row.isBot && <BotAvatar />}
                 </h2>
                 <p className="shrink-0 text-right text-sm font-bold">
                   {row.tablePoints} <span className="font-normal text-slate-400">Pts</span>
@@ -156,7 +162,7 @@ export function SeasonReviewModal({
             </article>
           ))}
         </div>
-        <div className="hidden overflow-x-auto rounded-lg border border-slate-800 lg:block">
+        <TableContainer className="hidden rounded-lg border border-slate-800 lg:block">
           <table className="w-full min-w-[760px] border-collapse text-left text-sm">
             <caption className="sr-only">Final league standings for {previousMonthLabel}</caption>
             <thead className="sticky top-0 bg-slate-900 text-xs uppercase tracking-wide text-slate-400">
@@ -201,8 +207,10 @@ export function SeasonReviewModal({
                 >
                   <td className="px-3 py-3 font-semibold">{row.rank}</td>
                   <th scope="row" className="px-3 py-3 font-medium">
-                    <span>{row.teamName}</span>
-                    {row.isBot && <span className="ml-2 text-xs text-slate-500">Bot</span>}
+                    <span>
+                      <TeamName name={row.teamName} bot={row.isBot} />
+                    </span>
+                    {row.isBot && <BotAvatar />}
                   </th>
                   <td className="px-3 py-3">{row.played}</td>
                   <td className="px-3 py-3">{row.won}</td>
@@ -216,7 +224,7 @@ export function SeasonReviewModal({
               ))}
             </tbody>
           </table>
-        </div>
+        </TableContainer>
 
         <DialogFooter className="sticky bottom-0 z-10 border-t border-slate-800 bg-slate-950 pt-3">
           <Button className="min-h-11" onClick={onEnterNewSeason}>

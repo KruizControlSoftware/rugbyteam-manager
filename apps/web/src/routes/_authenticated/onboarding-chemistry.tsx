@@ -1,3 +1,7 @@
+import { assertServiceResult } from "@/lib/manager-data";
+import { useOnboardingGuard } from "@/lib/use-onboarding-guard";
+import { RatingValue } from "@/components/ui/rating";
+import { useRecovery } from "@/components/RecoveryProvider";
 import type { GraphQLQuery } from "aws-amplify/api";
 import { OnboardingLogout } from "@/components/OnboardingLogout";
 import { OnboardingLockDialog } from "@/components/OnboardingLockDialog";
@@ -25,14 +29,7 @@ import type { TeamChemistryInput, TeamSkillKey } from "@rugbyteam-manager/schema
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { RecoveryDialog } from "@/components/RecoveryDialog";
 
 const SKILL_GROUPS: ReadonlyArray<{
   category: "Connection & Chemistry" | "Tactical Routine Mastery";
@@ -87,6 +84,7 @@ function OnboardingChemistryPage() {
   const [draft] = useState(() =>
     createChemistryDraft(profile.id, profile.savedDraft, pooledPoints),
   );
+  const recover = useRecovery();
   const [skills, setSkills] = useState(draft.skills);
   const [submitted, setSubmitted] = useState(draft.submitted);
   const [sync, setSync] = useState<
@@ -97,9 +95,15 @@ function OnboardingChemistryPage() {
   const isConfirming = setupStage !== null;
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const blocked = sync === "conflict" || sync === "connection";
-  const readOnly = draft.invalid || submitted || isConfirming || blocked;
-  const canConfirm = !draft.invalid && !isConfirming && !blocked && sync !== "failed";
+  const blocked =
+    sync === "conflict" || sync === "connection" || sync === "reload" || sync === "failed";
+  const guard = useOnboardingGuard(
+    profile.id,
+    "/onboarding-chemistry",
+    blocked || isConfirming || draft.invalid,
+  );
+  const readOnly = guard.stale || draft.invalid || submitted || isConfirming || blocked;
+  const canConfirm = !draft.invalid && !isConfirming && !blocked;
   useEffect(() => {
     if (sync !== "saving" || readOnly) {
       return;
@@ -172,6 +176,9 @@ function OnboardingChemistryPage() {
 
     setSetupStage("team");
     try {
+      if (!(await guard.check())) {
+        return;
+      }
       const client = await loadAmplifyDataClient();
       const submittedRevision = await draft.submit(parsed.data);
       setSubmitted(true);
@@ -184,20 +191,16 @@ function OnboardingChemistryPage() {
         }`,
         variables: { id: profile.id, revision: submittedRevision },
       });
-      if (
-        !("data" in result) ||
-        result.errors?.length ||
-        result.data?.initializeFirstSeason !== true
-      ) {
-        throw new Error(result.errors?.[0]?.message ?? "Failed to initialize the season.");
-      }
+      assertServiceResult(
+        result.errors,
+        "Failed to initialize the season.",
+        "data" in result && (result.data?.initializeFirstSeason ?? false),
+      );
       draft.clearLocalAfterActivation();
       setSetupStage("dashboard");
       await navigate({ replace: true, to: "/" });
     } catch (error) {
-      if (chemistryDraftFailure(error) === "conflict") {
-        setSync("conflict");
-      } else {
+      if (!recover(error)) {
         setErrorMsg(error instanceof Error ? error.message : "Could not finalize setup.");
       }
     } finally {
@@ -205,11 +208,14 @@ function OnboardingChemistryPage() {
     }
   }
 
+  if (guard.stale) {
+    return <RecoveryDialog sync="conflict" />;
+  }
   return (
-    <div className="min-h-screen px-4 py-8 text-slate-100">
+    <div {...guard.events} className="min-h-screen px-4 py-8 text-slate-100">
       <div className="mx-auto max-w-5xl space-y-6">
-        <Card className="border-slate-800 bg-slate-900 text-slate-100">
-          <CardHeader className="flex flex-col gap-4 border-b border-slate-800 pb-4 md:flex-row md:items-center md:justify-between">
+        <Card className="border-slate-800">
+          <CardHeader className="flex flex-col gap-4 border-b border-slate-800 md:flex-row md:items-center md:justify-between">
             <div>
               <CardTitle className="wrap-anywhere text-2xl font-bold">
                 {profile.teamName} — Team Skills
@@ -222,7 +228,7 @@ function OnboardingChemistryPage() {
             </div>
 
             <div className="flex w-full shrink-0 items-center justify-end gap-3 md:w-auto">
-              <div className="flex flex-col justify-center self-stretch whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-3 text-right">
+              <div className="flex flex-col justify-center self-stretch whitespace-nowrap rounded-lg border border-slate-700 bg-card-deep px-3 text-right">
                 <div className="text-[11px] leading-3 uppercase tracking-wider text-slate-400">
                   Savings Pool
                 </div>
@@ -234,12 +240,12 @@ function OnboardingChemistryPage() {
             </div>
           </CardHeader>
 
-          <CardContent className="space-y-6 px-3 pt-6 sm:px-6">
+          <CardContent className="space-y-6 px-3 sm:px-6">
             {draft.invalid && (
-              <p role="alert" className="text-sm text-amber-300">
-                The saved draft could not be verified against the current pool. Reload before
-                continuing.
-              </p>
+              <RecoveryDialog
+                sync="reload"
+                message="The saved draft could not be verified against the current pool. Please reload this window before continuing."
+              />
             )}
             {errorMsg && (
               <div
@@ -254,7 +260,7 @@ function OnboardingChemistryPage() {
               {SKILL_GROUPS.map((group) => (
                 <div
                   key={group.category}
-                  className="min-w-0 space-y-4 rounded-lg border border-slate-800 bg-slate-950/40 p-4"
+                  className="min-w-0 space-y-4 rounded-lg border border-slate-800 bg-card-deep p-4"
                 >
                   <h3 className="text-sm font-semibold uppercase tracking-wider text-sky-400">
                     {group.category}
@@ -293,9 +299,11 @@ function OnboardingChemistryPage() {
                               >
                                 -
                               </Button>
-                              <span className="w-8 text-center text-sm font-bold tabular-nums">
-                                {current}
-                              </span>
+                              <RatingValue
+                                value={current}
+                                attribute={key}
+                                className="w-8 text-center text-sm font-bold tabular-nums"
+                              />
                               <Button
                                 type="button"
                                 variant="outline"
@@ -348,14 +356,6 @@ function OnboardingChemistryPage() {
                     Draft saved
                   </span>
                 )}
-                {!readOnly && sync === "failed" && (
-                  <span className="text-amber-300">
-                    Draft not synced.{" "}
-                    <button type="button" className="underline" onClick={() => setSync("saving")}>
-                      Retry
-                    </button>
-                  </span>
-                )}
               </div>
 
               {submitted ? (
@@ -397,37 +397,11 @@ function OnboardingChemistryPage() {
       </div>
       {setupStage && <TeamSetupDialog stage={setupStage} />}
       {blocked && (
-        <Dialog open>
-          <DialogContent
-            showCloseButton={false}
-            className="max-h-[90dvh] overflow-y-auto border-slate-700 bg-slate-900 p-5 text-slate-100 sm:max-w-md"
-            onEscapeKeyDown={(event) => event.preventDefault()}
-            onInteractOutside={(event) => event.preventDefault()}
-          >
-            <DialogHeader className="text-left">
-              <DialogTitle>
-                {sync === "conflict" ? "Please Reload" : "Connection Error"}
-              </DialogTitle>
-              <DialogDescription className="whitespace-pre-line leading-relaxed text-slate-300">
-                {sync === "conflict"
-                  ? "Your window showed incorrect data, because some values had already been updated elsewhere.\n\nBefore making any changes, please refresh the data in this window with the button underneath first."
-                  : "Due to a problem with the internet connection, it was not possible to save your data.\n\nPlease retry after the connection appears to be restored by clicking on the button underneath."}
-              </DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button
-                type="button"
-                className="bg-sky-600 text-white hover:bg-sky-600"
-                disabled={retrying}
-                onClick={
-                  sync === "conflict" ? () => window.location.reload() : () => void retryDraft()
-                }
-              >
-                {sync === "conflict" ? "Reload" : "Retry"}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        <RecoveryDialog
+          sync={sync === "failed" ? "reload" : sync}
+          retrying={retrying}
+          onRetry={retryDraft}
+        />
       )}
     </div>
   );

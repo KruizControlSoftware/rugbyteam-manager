@@ -1,10 +1,5 @@
 import { describe, expect, test } from "vite-plus/test";
-import {
-  CONTRAST_KIT_COLOR,
-  DEFAULT_KIT_COLOR,
-  getBotKitColor,
-  normalizeKitColor,
-} from "../src/index.ts";
+import { DEFAULT_KIT_COLOR, matchKit, normalizeKitColor } from "../src/index.ts";
 
 describe("team kit colors", () => {
   test("normalizes valid hex colors and defaults invalid values to white", () => {
@@ -13,10 +8,15 @@ describe("team kit colors", () => {
     expect(normalizeKitColor(undefined)).toBe(DEFAULT_KIT_COLOR);
   });
 
-  test("uses white bot kits except where a human opponent also wears white", () => {
-    expect(getBotKitColor("#FFFFFF", false)).toBe(DEFAULT_KIT_COLOR);
-    expect(getBotKitColor("#FFFFFF", true)).toBe(CONTRAST_KIT_COLOR);
-    expect(getBotKitColor("#FF0000", true)).toBe(DEFAULT_KIT_COLOR);
-    expect(getBotKitColor(undefined, true)).toBe(CONTRAST_KIT_COLOR);
+  test("robot control always uses silver, including teams with saved human colors", () => {
+    const silver = { jerseyColor: "#C0C0C0", shortsColor: "#C0C0C0" };
+    expect(matchKit(true)).toEqual(silver);
+    const human = { jerseyColor: "#FFFFFF", shortsColor: "#123456" };
+    expect(matchKit(true, human)).toEqual(silver);
+    expect(matchKit(false, human)).toEqual(human);
+    expect(matchKit(false, { jerseyColor: "#ABCdef" })).toEqual({
+      jerseyColor: "#ABCDEF",
+      shortsColor: "#FFFFFF",
+    });
   });
 });

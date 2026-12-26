@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Silver robot with yellow eyes</title>
+  <defs>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset=".18" stop-color="#a7b3bf"/>
+      <stop offset=".48" stop-color="#4f5d6e"/>
+      <stop offset=".62" stop-color="#f8fcff"/>
+      <stop offset=".92" stop-color="#687786"/>
+      <stop offset="1" stop-color="#ccd5df"/>
+    </linearGradient>
+    <linearGradient id="silver" x1="0" y1=".1" x2=".95" y2=".6">
+      <stop offset="0" stop-color="#8593a2"/>
+      <stop offset=".15" stop-color="#e1e9ee"/>
+      <stop offset=".29" stop-color="#fff"/>
+      <stop offset=".49" stop-color="#b3c0cc"/>
+      <stop offset=".65" stop-color="#818e9e"/>
+      <stop offset=".88" stop-color="#eef3f8"/>
+      <stop offset="1" stop-color="#a0acba"/>
+    </linearGradient>
+    <linearGradient id="glass" x2="0" y2="1">
+      <stop offset="0" stop-color="#060b14"/>
+      <stop offset=".55" stop-color="#202e3b"/>
+      <stop offset="1" stop-color="#080e17"/>
+    </linearGradient>
+    <radialGradient id="eye">
+      <stop offset="0" stop-color="#ffff9a"/>
+      <stop offset=".7" stop-color="#fff500"/>
+      <stop offset="1" stop-color="#ffc400"/>
+    </radialGradient>
+    <g id="lens">
+      <circle r="18" fill="#060911" stroke="#516171" stroke-width="2"/>
+      <circle r="14" fill="url(#eye)"/>
+      <path d="M-9-5Q-6-10 0-10" fill="none" stroke="#ffffdc" stroke-width="3" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <g stroke="#101b2c" stroke-width="3">
+    <rect x="2" y="41" width="124" height="42" rx="7" fill="url(#rim)"/>
+    <rect x="9" y="8" width="110" height="112" rx="17" fill="url(#rim)"/>
+  </g>
+  <rect x="14" y="12" width="100" height="101" rx="13" fill="url(#silver)" stroke="#eef5fb" stroke-width="1.5"/>
+  <path d="M18 29Q18 16 30 16H99Q108 16 110 24Q57 19 18 29" fill="white" opacity=".8"/>
+  <rect x="16" y="32" width="96" height="56" rx="15" fill="url(#glass)" stroke="url(#rim)" stroke-width="3"/>
+  <use href="#lens" x="41" y="60"/>
+  <use href="#lens" x="87" y="60"/>
+  <path d="M22 40Q25 36 32 36H98Q106 36 107 45Q69 37 22 48" fill="#fff" opacity=".13"/>
+  <path d="M16 88L31 95L38 112M112 88L97 95L90 112" fill="none" stroke="#526071" stroke-width="2"/>
+  <rect x="43" y="94" width="42" height="11" rx="5.5" fill="#101a27" stroke="#ecf1f5" stroke-width="1.5"/>
+  <path d="M53 95V104M60 95V104M68 95V104M75 95V104" stroke="#86929e" stroke-width="3"/>
+</svg>

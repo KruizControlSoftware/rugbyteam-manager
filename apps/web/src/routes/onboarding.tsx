@@ -1,21 +1,23 @@
+import { assertServiceResult } from "@/lib/manager-data";
+import { useOnboardingGuard } from "@/lib/use-onboarding-guard";
+import { signedOutOrThrow } from "@/lib/auth-guard";
+import { useRecovery } from "@/components/RecoveryProvider";
+import { aliasTakenMessage, clubFormSchema } from "@/lib/club-validation";
+import { ValidatedField } from "@/components/ui/validated-field";
 import { kickoffOptions } from "@/lib/local-time";
 import { TeamKitPicker } from "@/components/TeamKitPicker";
 import { OnboardingLogout } from "@/components/OnboardingLogout";
-import { z } from "zod";
-import { readDraft, saveDraft } from "@/lib/onboarding-draft";
+import { createClubDraft, fetchClubDraft } from "@/lib/club-draft";
+import { draftFailure } from "@/lib/onboarding-draft";
+import { RecoveryDialog } from "@/components/RecoveryDialog";
+import type { ChangeEvent } from "react";
 import { useEffect, useState } from "react";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
-import { useForm } from "@tanstack/react-form";
+import { revalidateLogic, useForm, useSelector } from "@tanstack/react-form";
 import { checkManagerStep } from "@/routes/-onboarding";
 import { getCurrentUser } from "aws-amplify/auth";
 import { uploadData } from "aws-amplify/storage";
-import {
-  TeamOnboardingSchema,
-  SupportedLanguageSchema,
-  MatchTimeGmtSchema,
-  normalizeKitColor,
-  KitColorSchema,
-} from "@rugbyteam-manager/schemas";
+import { ClubDraftValuesSchema } from "@rugbyteam-manager/schemas";
 import type { SupportedLanguage } from "@rugbyteam-manager/schemas";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { DEFAULT_AVATAR_128, resizeImageTo128Jpeg, useAvatarPreview } from "@/lib/avatar";
@@ -30,6 +32,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+
+const registrationSchema = ClubDraftValuesSchema.extend({
+  alias: clubFormSchema.shape.alias,
+  teamName: clubFormSchema.shape.teamName,
+});
 
 const UI_LANGUAGES: ReadonlyArray<{ code: SupportedLanguage; label: string }> = [
   { code: "en", label: "English" },
@@ -64,77 +71,96 @@ export const Route = createFileRoute("/onboarding")({
     try {
       const user = await getCurrentUser();
       userId = user.userId;
-    } catch {
+    } catch (error) {
+      signedOutOrThrow(error);
       throw redirect({ to: "/auth" });
     }
 
     await checkManagerStep(userId, "/onboarding");
-    return { userId };
+    const savedDraft = await fetchClubDraft(userId).catch(() => undefined);
+    return { userId, savedDraft };
   },
   component: OnboardingPage,
 });
 
-const clubDraft = z.object({
-  alias: z.string(),
-  teamName: z.string(),
-  nationality: z.string(),
-  preferredLanguage: SupportedLanguageSchema,
-  kickoff: MatchTimeGmtSchema,
-  jerseyColor: KitColorSchema.optional(),
-  shortsColor: KitColorSchema.optional(),
-});
 function OnboardingPage() {
-  const { userId } = Route.useRouteContext();
-  const draftKey = "rugby:club:" + userId;
-  const [draft] = useState(() => readDraft(draftKey, clubDraft));
+  const { userId, savedDraft } = Route.useRouteContext();
+  // Never treat a failed read as permission to publish a blank or stale local form.
+  if (savedDraft === undefined) {
+    return (
+      <RecoveryDialog
+        sync="reload"
+        message="Your club draft could not be loaded. Check your connection and reload this window to restore your saved details."
+      />
+    );
+  }
+  return <ClubForm key={userId} userId={userId} savedDraft={savedDraft} />;
+}
+
+function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string | null }) {
+  const recover = useRecovery();
+  const [draft] = useState(() => createClubDraft(userId, savedDraft));
+  const [sync, setSync] = useState<"idle" | "saving" | "saved" | ReturnType<typeof draftFailure>>(
+    draft.resume ? "saving" : draft.saved ? "saved" : "idle",
+  );
+  const [retrying, setRetrying] = useState(false);
+  const blocked =
+    sync === "conflict" || sync === "connection" || sync === "reload" || sync === "failed";
   const navigate = useNavigate();
+  const [avatarError, setAvatarError] = useState<string>();
+  const [aliasError, setAliasError] = useState<string>();
+  const [avatarAttempt, setAvatarAttempt] = useState(0);
   const [avatarWarning, setAvatarWarning] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
   const [avatarBlob, setAvatarBlob] = useState<Blob | null>(null);
   const avatarPreviewRef = useAvatarPreview(avatarBlob, DEFAULT_AVATAR_128);
-  const [preferredMatchTimeGmt, setPreferredMatchTimeGmt] = useState(
-    MatchTimeGmtSchema.parse(draft?.kickoff),
-  );
-  const [jerseyColor, setJerseyColor] = useState(() => normalizeKitColor(draft?.jerseyColor));
-  const [shortsColor, setShortsColor] = useState(() => normalizeKitColor(draft?.shortsColor));
   const [processingAvatar, setProcessingAvatar] = useState(false);
 
   const form = useForm({
-    defaultValues: {
-      alias: draft?.alias ?? "",
-      teamName: draft?.teamName ?? "",
-      nationality: draft?.nationality ?? "NL",
-      preferredLanguage: draft?.preferredLanguage ?? "en",
-    },
-    validators: {
-      onSubmit: TeamOnboardingSchema,
-    },
+    defaultValues: draft.values,
+    validationLogic: revalidateLogic(),
+    validators: { onDynamic: registrationSchema },
     onSubmitMeta: { autoGenerateSquad: false },
     onSubmit: async ({ value, meta }) => {
+      if (blocked || processingAvatar) {
+        return;
+      }
       setServerError(null);
+      setAliasError(undefined);
 
       try {
         const user = await getCurrentUser();
         if (user.userId !== userId) {
-          throw new Error("Your session changed. Reload before continuing.");
+          recover(new Error("Your session changed. Reload before continuing."));
+          return;
+        }
+        let expectedDraft;
+        try {
+          if (!(await guard.check())) {
+            return;
+          }
+          expectedDraft = await draft.beforeRegistration(value);
+        } catch (error) {
+          setSync(draftFailure(error));
+          return;
         }
         const client = await loadAmplifyDataClient();
         const { data: initializedClub, errors } = await client.mutations.registerTeam({
+          managerProfileId: userId,
+          expectedDraft,
           alias: value.alias.trim(),
           teamName: value.teamName.trim(),
           nationality: value.nationality,
           preferredLanguage: value.preferredLanguage,
-          preferredMatchTimeGmt,
-          jerseyColor,
-          shortsColor,
+          preferredMatchTimeGmt: value.kickoff,
+          jerseyColor: value.jerseyColor,
+          shortsColor: value.shortsColor,
           autoGenerateSquad: meta.autoGenerateSquad,
         });
 
-        if (errors?.length || !initializedClub) {
-          throw new Error(errors?.[0]?.message ?? "Failed to initialize rugby club.");
-        }
+        assertServiceResult(errors, "Failed to initialize rugby club.", !!initializedClub);
 
-        saveDraft(draftKey, null);
+        draft.finish();
         // Link optional media only after the club exists. Unclaimed uploads expire in staging.
         if (avatarBlob) {
           try {
@@ -149,7 +175,8 @@ function OnboardingPage() {
               avatarKey: upload.path,
             });
             if (saved.errors?.length || !saved.data) {
-              throw new Error("Could not confirm avatar.");
+              setAvatarWarning(true);
+              return;
             }
           } catch {
             setAvatarWarning(true);
@@ -158,39 +185,101 @@ function OnboardingPage() {
         }
         await navigate({ replace: true, to: "/onboarding-squad" });
       } catch (error) {
-        setServerError(error instanceof Error ? error.message : "Something went wrong.");
+        if (recover(error)) {
+          return;
+        }
+        if (error instanceof Error && error.message.includes(aliasTakenMessage)) {
+          setAliasError(aliasTakenMessage);
+        } else {
+          setServerError(error instanceof Error ? error.message : "Something went wrong.");
+        }
       }
     },
   });
 
+  const submitting = useSelector(form.store, (state) => state.isSubmitting);
+  const guard = useOnboardingGuard(userId, "/onboarding", blocked || submitting || avatarWarning);
+  const attempt = useSelector(form.store, (state) => state.submissionAttempts);
+
+  const values = useSelector(form.store, (state) => state.values);
   useEffect(() => {
-    function persist() {
-      saveDraft(draftKey, {
-        ...form.state.values,
-        kickoff: preferredMatchTimeGmt,
-        jerseyColor,
-        shortsColor,
-      });
+    if (blocked || guard.stale) {
+      return;
     }
-    persist();
-    let previous = form.state.values;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    let generation = 0;
+    function flush() {
+      clearTimeout(timer);
+      const current = generation;
+      void draft.flush().then(
+        () => {
+          if (active && generation === current) {
+            setSync("saved");
+          }
+        },
+        (error: unknown) => {
+          if (active) {
+            clearTimeout(timer);
+            setSync(draftFailure(error));
+          }
+        },
+      );
+    }
+    function schedule() {
+      generation++;
+      setSync("saving");
+      clearTimeout(timer);
+      timer = setTimeout(flush, 400);
+    }
+    if (draft.resume) {
+      schedule();
+    }
     const subscription = form.store.subscribe(({ values }) => {
-      if (values !== previous) {
-        previous = values;
-        persist();
+      if (draft.stage(values)) {
+        schedule();
       }
     });
-    return () => subscription.unsubscribe();
-  }, [form, draftKey, preferredMatchTimeGmt, jerseyColor, shortsColor]);
+    function flushPending() {
+      if (generation && document.hidden) {
+        flush();
+      }
+    }
+    document.addEventListener("visibilitychange", flushPending);
+    window.addEventListener("pagehide", flushPending);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      subscription.unsubscribe();
+      document.removeEventListener("visibilitychange", flushPending);
+      window.removeEventListener("pagehide", flushPending);
+    };
+  }, [draft, form, blocked, guard.stale]);
 
-  async function handleAvatarFileChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
+  async function retryDraft() {
+    setRetrying(true);
+    try {
+      await draft.flush();
+      setSync("saved");
+    } catch (error) {
+      setSync(draftFailure(error));
+    } finally {
+      setRetrying(false);
+    }
+  }
+
+  async function handleAvatarFileChange(e: ChangeEvent<HTMLInputElement>) {
+    const input = e.currentTarget;
+    const file = input.files?.[0];
     if (!file) {
       return;
     }
 
+    setAvatarAttempt((count) => count + 1);
+    setAvatarError(undefined);
     if (!file.type.startsWith("image/")) {
-      setServerError("Please select a valid image file (JPG/PNG/WebP).");
+      input.value = "";
+      setAvatarError("Please select a valid image file (JPG/PNG/WebP).");
       return;
     }
 
@@ -199,16 +288,20 @@ function OnboardingPage() {
       setProcessingAvatar(true);
       const resized = await resizeImageTo128Jpeg(file);
       setAvatarBlob(resized);
-    } catch (error) {
-      setServerError(error instanceof Error ? error.message : "Could not process avatar image.");
+    } catch {
+      input.value = "";
+      setAvatarError("Could not read the avatar. Please choose another image.");
     } finally {
       setProcessingAvatar(false);
     }
   }
 
+  if (guard.stale) {
+    return <RecoveryDialog sync="conflict" />;
+  }
   if (avatarWarning) {
     return (
-      <div className="mx-auto max-w-md space-y-4 rounded-lg bg-slate-900 p-6 text-white">
+      <div className="mx-auto max-w-md space-y-4 rounded-lg bg-card p-6 text-white">
         <p role="alert">
           Your club was saved. We could not confirm your avatar upload. You can check or replace it
           in Profile after onboarding.
@@ -220,12 +313,14 @@ function OnboardingPage() {
     );
   }
   return (
-    <div className="flex min-h-dvh items-center justify-center px-3 py-4 sm:px-5">
-      <Card className="w-full min-w-0 max-w-2xl gap-4 border-slate-800 py-4 bg-slate-900 text-slate-100">
+    <div {...guard.events} className="flex min-h-dvh items-center justify-center px-3 py-4 sm:px-5">
+      <Card className="w-full min-w-0 max-w-2xl border-slate-800 py-4">
         <CardHeader className="px-4 sm:px-6">
           <div className="flex items-center justify-between gap-3">
-            <CardTitle className="text-xl font-bold sm:text-2xl">Found Your Rugby Club</CardTitle>
-            <OnboardingLogout />
+            <CardTitle className="text-xl leading-tight font-bold sm:text-2xl">
+              Found your <span className="inline-block">Robo-Rugby Club</span>
+            </CardTitle>
+            <OnboardingLogout beforeLogout={draft.flush} />
           </div>
           <CardDescription className="text-slate-400">
             Choose your club details, home kick-off time and team kit.
@@ -243,6 +338,7 @@ function OnboardingPage() {
           )}
 
           <form
+            noValidate
             onSubmit={(e) => {
               e.preventDefault();
               if (!processingAvatar && !form.state.isSubmitting) {
@@ -252,28 +348,34 @@ function OnboardingPage() {
           >
             <form.Subscribe selector={(s) => s.isSubmitting}>
               {(isSubmitting) => (
-                <fieldset disabled={isSubmitting} className="grid min-w-0 gap-4 sm:grid-cols-2">
+                <fieldset
+                  disabled={isSubmitting || blocked}
+                  className="grid min-w-0 gap-4 sm:grid-cols-2"
+                >
                   {/* 128x128 Avatar Upload + Live Preview */}
-                  <div className="flex min-w-0 items-center gap-4 sm:col-span-2">
+                  <div className="flex min-w-0 items-center gap-2 sm:col-span-2 sm:gap-4">
                     <img
                       ref={avatarPreviewRef}
                       src={DEFAULT_AVATAR_128}
                       alt="Manager avatar preview"
                       width={128}
                       height={128}
-                      className="hidden size-16 shrink-0 rounded-xl border border-slate-700 object-cover sm:block"
+                      className="size-12 shrink-0 rounded-xl border border-slate-700 object-cover sm:size-16"
                     />
                     <div className="min-w-0 space-y-1.5">
                       <Label htmlFor="avatar-upload">Manager Avatar (Optional, 128×128 JPG)</Label>
-                      <Input
-                        id="avatar-upload"
-                        disabled={processingAvatar}
-                        type="file"
-                        accept="image/jpeg,image/png,image/webp"
-                        onChange={(e) => {
-                          void handleAvatarFileChange(e);
-                        }}
-                      />
+                      <ValidatedField message={avatarError} attempt={avatarAttempt}>
+                        <Input
+                          id="avatar-upload"
+                          className="max-sm:px-2 max-sm:text-sm"
+                          disabled={processingAvatar}
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          onChange={(e) => {
+                            void handleAvatarFileChange(e);
+                          }}
+                        />
+                      </ValidatedField>
                     </div>
                   </div>
 
@@ -282,24 +384,25 @@ function OnboardingPage() {
                     {(field) => (
                       <div className="min-w-0 space-y-1.5">
                         <Label htmlFor="manager-alias">Manager Alias</Label>
-                        <Input
-                          id="manager-alias"
-                          maxLength={30}
-                          placeholder="e.g., ScrumMaster_NL"
-                          value={field.state.value}
-                          onBlur={field.handleBlur}
-                          onChange={(e) => field.handleChange(e.target.value)}
-                        />
+                        <ValidatedField
+                          message={field.state.meta.errors[0]?.message ?? aliasError}
+                          attempt={attempt}
+                        >
+                          <Input
+                            id="manager-alias"
+                            maxLength={30}
+                            placeholder="e.g., ScrumMaster_NL"
+                            value={field.state.value}
+                            onBlur={field.handleBlur}
+                            onChange={(e) => {
+                              setAliasError(undefined);
+                              field.handleChange(e.target.value);
+                            }}
+                          />
+                        </ValidatedField>
                         <p className="text-xs text-slate-400">
                           Max 30 chars. Letters, numbers, - and _ only.
                         </p>
-                        {field.state.meta.errors[0] && (
-                          <p className="text-xs text-red-400">
-                            {String(
-                              field.state.meta.errors[0].message ?? field.state.meta.errors[0],
-                            )}
-                          </p>
-                        )}
                       </div>
                     )}
                   </form.Field>
@@ -309,21 +412,19 @@ function OnboardingPage() {
                     {(field) => (
                       <div className="min-w-0 space-y-1.5">
                         <Label htmlFor="team-name">Team Name</Label>
-                        <Input
-                          id="team-name"
-                          maxLength={32}
-                          placeholder="e.g., Haagsche Rugby Club"
-                          value={field.state.value}
-                          onBlur={field.handleBlur}
-                          onChange={(e) => field.handleChange(e.target.value)}
-                        />
-                        {field.state.meta.errors[0] && (
-                          <p className="text-xs text-red-400">
-                            {String(
-                              field.state.meta.errors[0].message ?? field.state.meta.errors[0],
-                            )}
-                          </p>
-                        )}
+                        <ValidatedField
+                          message={field.state.meta.errors[0]?.message}
+                          attempt={attempt}
+                        >
+                          <Input
+                            id="team-name"
+                            maxLength={32}
+                            placeholder="e.g., Haagsche Rugby Club"
+                            value={field.state.value}
+                            onBlur={field.handleBlur}
+                            onChange={(e) => field.handleChange(e.target.value)}
+                          />
+                        </ValidatedField>
                       </div>
                     )}
                   </form.Field>
@@ -337,9 +438,14 @@ function OnboardingPage() {
                           value={field.state.value}
                           onValueChange={(val) => field.handleChange(val)}
                         >
-                          <SelectTrigger id="nationality" className="w-full">
-                            <SelectValue placeholder="Select a nation" />
-                          </SelectTrigger>
+                          <ValidatedField
+                            message={field.state.meta.errors[0]?.message}
+                            attempt={attempt}
+                          >
+                            <SelectTrigger id="nationality" className="w-full">
+                              <SelectValue placeholder="Select a nation" />
+                            </SelectTrigger>
+                          </ValidatedField>
                           <SelectContent>
                             {RUGBY_NATIONS.map((nation) => (
                               <SelectItem key={nation.code} value={nation.code}>
@@ -348,13 +454,6 @@ function OnboardingPage() {
                             ))}
                           </SelectContent>
                         </Select>
-                        {field.state.meta.errors[0] && (
-                          <p className="text-xs text-red-400">
-                            {String(
-                              field.state.meta.errors[0].message ?? field.state.meta.errors[0],
-                            )}
-                          </p>
-                        )}
                       </div>
                     )}
                   </form.Field>
@@ -379,9 +478,14 @@ function OnboardingPage() {
                             }
                           }}
                         >
-                          <SelectTrigger id="preferred-language" className="w-full">
-                            <SelectValue placeholder="Select language" />
-                          </SelectTrigger>
+                          <ValidatedField
+                            message={field.state.meta.errors[0]?.message}
+                            attempt={attempt}
+                          >
+                            <SelectTrigger id="preferred-language" className="w-full">
+                              <SelectValue placeholder="Select language" />
+                            </SelectTrigger>
+                          </ValidatedField>
                           <SelectContent>
                             {UI_LANGUAGES.map((lang) => (
                               <SelectItem key={lang.code} value={lang.code}>
@@ -394,11 +498,9 @@ function OnboardingPage() {
                     )}
                   </form.Field>
 
-                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-700 bg-slate-950/60 p-3 sm:col-span-2">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-700 bg-card-deep p-3 sm:col-span-2">
                     <div className="min-w-0 flex-1 basis-60 space-y-1">
-                      <Label htmlFor="preferredMatchTimeGmt">
-                        Preferred Home Kick-Off Time (local)
-                      </Label>
+                      <Label htmlFor="preferredMatchTimeGmt">Preferred Home Kick-Off Time</Label>
                       <p id="kickoff-help" className="text-xs text-slate-400">
                         Applies to home matches and away matches against computer-controlled clubs.
                       </p>
@@ -406,8 +508,8 @@ function OnboardingPage() {
                     <select
                       id="preferredMatchTimeGmt"
                       aria-describedby="kickoff-help"
-                      value={preferredMatchTimeGmt}
-                      onChange={(e) => setPreferredMatchTimeGmt(e.target.value)}
+                      value={values.kickoff}
+                      onChange={(e) => form.setFieldValue("kickoff", e.target.value)}
                       className="h-10 w-full rounded-md border border-slate-600 bg-slate-900 px-2 text-sm text-slate-100 focus-visible:outline-sky-300 sm:w-auto"
                     >
                       {kickoffOptions().map(({ value: slot, label }) => (
@@ -421,10 +523,10 @@ function OnboardingPage() {
                   <fieldset className="min-w-0 sm:col-span-2">
                     <legend className="mb-2 text-sm font-medium">Team kit colors</legend>
                     <TeamKitPicker
-                      jerseyColor={jerseyColor}
-                      shortsColor={shortsColor}
-                      onJerseyChange={setJerseyColor}
-                      onShortsChange={setShortsColor}
+                      jerseyColor={values.jerseyColor}
+                      shortsColor={values.shortsColor}
+                      onJerseyChange={(color) => form.setFieldValue("jerseyColor", color)}
+                      onShortsChange={(color) => form.setFieldValue("shortsColor", color)}
                     />
                   </fieldset>
 
@@ -434,6 +536,16 @@ function OnboardingPage() {
                         ? "Preparing your club…"
                         : "Build your squad manually or generate 35 players to review and edit before locking."}
                     </p>
+                    <div role="status" className="min-h-5 text-center text-sm text-slate-400">
+                      {sync === "saving" && (
+                        <span className="text-sky-300 italic">Saving draft…</span>
+                      )}
+                      {sync === "saved" && (
+                        <span className="draft-status-message font-semibold text-green-400">
+                          Draft saved
+                        </span>
+                      )}
+                    </div>
                     <div className="grid gap-2 sm:grid-cols-2">
                       <Button
                         type="submit"
@@ -448,7 +560,7 @@ function OnboardingPage() {
                         disabled={processingAvatar || isSubmitting}
                         onClick={() => void form.handleSubmit({ autoGenerateSquad: true })}
                       >
-                        Proceed and Auto-Generate Squad
+                        Establish Club &amp; Generate Squad
                       </Button>
                     </div>
                   </div>
@@ -458,6 +570,13 @@ function OnboardingPage() {
           </form>
         </CardContent>
       </Card>
+      {blocked && (
+        <RecoveryDialog
+          sync={sync === "failed" ? "reload" : sync}
+          retrying={retrying}
+          onRetry={retryDraft}
+        />
+      )}
     </div>
   );
 }

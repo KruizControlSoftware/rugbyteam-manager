@@ -1,3 +1,6 @@
+import { useDashboardRevision } from "./DashboardRefresh";
+import { assertServiceResult, readDailyCache, writeManagerCache } from "@/lib/manager-data";
+import { useRecovery } from "@/components/RecoveryProvider";
 import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
@@ -35,52 +38,47 @@ function parseRankingPayload(value: unknown): Array<RankingRow> {
 
 export function GlobalRankingView() {
   const [rows, setRows] = useState<Array<RankingRow>>([]);
+  const revision = useDashboardRevision();
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<SortKey>("ranking");
   const [sortAscending, setSortAscending] = useState(true);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
+  const recover = useRecovery();
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
     const gmtDate = new Date().toISOString().slice(0, 10);
     const cacheKey = `rugbyteam:global-ranking:${gmtDate}`;
-    for (let index = localStorage.length - 1; index >= 0; index -= 1) {
-      const key = localStorage.key(index);
-      if (key?.startsWith("rugbyteam:global-ranking:") && key !== cacheKey) {
-        localStorage.removeItem(key);
-      }
-    }
-
     async function load() {
       setLoading(true);
       setError(null);
       try {
-        const cached = localStorage.getItem(cacheKey);
-        let nextRows: Array<RankingRow>;
-        if (cached) {
-          nextRows = parseRankingPayload(cached);
-          if (!nextRows.length && cached !== "[]") {
-            throw new Error("Cached ranking data was invalid.");
-          }
-        } else {
+        let nextRows = readDailyCache(
+          "rugbyteam:global-ranking:",
+          cacheKey,
+          rankingListSchema,
+          revision > 0,
+        );
+        if (!nextRows) {
           const client = await loadAmplifyDataClient();
           const { data, errors } = await client.queries.getOrderedGlobalRanking();
-          if (errors?.length || !data) {
-            throw new Error(errors?.[0]?.message ?? "Could not load team rankings.");
-          }
+          assertServiceResult(errors, "Could not load team rankings.", !!data);
           nextRows = parseRankingPayload(data);
-          if (!Array.isArray(nextRows)) {
-            throw new Error("Ranking data was invalid.");
+          if (!active) {
+            return;
           }
-          localStorage.setItem(cacheKey, JSON.stringify(nextRows));
+          writeManagerCache(cacheKey, nextRows);
         }
         if (active) {
           setRows(nextRows);
         }
       } catch (error_) {
         if (active) {
+          if (recover(error_, load)) {
+            return;
+          }
           setError(error_ instanceof Error ? error_.message : "Could not load team rankings.");
         }
       } finally {
@@ -93,7 +91,7 @@ export function GlobalRankingView() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [recover, revision]);
 
   const filteredRows = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -118,6 +116,9 @@ export function GlobalRankingView() {
   const podium = rows.filter((row) => row.ranking <= 3).sort((a, b) => a.ranking - b.ranking);
   const pageRows = filteredRows.filter((row) => row.ranking > 3);
   const pageCount = Math.max(1, Math.ceil(pageRows.length / (PAGE_SIZE - podium.length)));
+  if (page >= pageCount) {
+    setPage(pageCount - 1);
+  }
   const visibleRows = pageRows.slice(
     page * (PAGE_SIZE - podium.length),
     (page + 1) * (PAGE_SIZE - podium.length),
@@ -134,7 +135,7 @@ export function GlobalRankingView() {
   }
 
   return (
-    <section className="space-y-4" aria-label="Global team ranking">
+    <section className="space-y-section" aria-label="Global team ranking">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h2 className="text-xl font-semibold">Global ranking</h2>
@@ -159,8 +160,8 @@ export function GlobalRankingView() {
               key={row.ranking}
               className={
                 row.ranking === 1
-                  ? "border-amber-400 bg-slate-950 text-slate-100"
-                  : "border-slate-700 bg-slate-950 text-slate-100"
+                  ? "border-amber-400 bg-card-deep text-slate-100"
+                  : "border-slate-700 bg-card-deep text-slate-100"
               }
             >
               <CardContent className="flex min-h-24 items-center justify-between gap-3 p-4">
@@ -184,12 +185,12 @@ export function GlobalRankingView() {
       {loading ? (
         <p className="py-8 text-center text-sm text-slate-300">Loading rankings…</p>
       ) : error ? (
-        <Card className="border-slate-700 bg-slate-950 text-slate-100">
+        <Card className="border-slate-700 bg-card-deep text-slate-100">
           <CardContent className="p-5 text-sm text-rose-300">{error}</CardContent>
         </Card>
       ) : (
         <>
-          <div className="overflow-x-auto rounded-md border">
+          <div className="min-w-0 rounded-md border">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -211,7 +212,11 @@ export function GlobalRankingView() {
                 {visibleRows.length ? (
                   visibleRows.map((row) => (
                     <TableRow key={`${row.ranking}:${row.teamName}`}>
-                      <TableCell className="font-medium">{row.teamName}</TableCell>
+                      <TableCell className="font-medium">
+                        <span className="block max-w-[calc(50cqi-1rem)] wrap-anywhere whitespace-normal">
+                          {row.teamName}
+                        </span>
+                      </TableCell>
                       <TableCell className="tabular-nums">{row.ranking}</TableCell>
                       <TableCell
                         className={`font-semibold tabular-nums ${row.delta > 0 ? "text-green-400" : row.delta < 0 ? "text-red-400" : "text-slate-300"}`}

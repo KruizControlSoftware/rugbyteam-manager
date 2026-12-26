@@ -8,6 +8,7 @@ import {
   VirtualPlayerSchema,
   calculateInitialPointsSpent,
   generateRandomPlayerAge,
+  generateBotRosterFromHumanBounds,
   getInitialTrainingPointsPool,
 } from "../src/index.ts";
 
@@ -77,7 +78,7 @@ describe("Virtual Rugby Player Schema", () => {
       aggression: 75,
       // Dynamic Skill (17–18)
       energy: 100,
-      morale: 0,
+      morale: 75,
       managerAttunement: 50,
       playerSynergies: {},
       // Skill Improve (19)
@@ -274,4 +275,16 @@ test("a saved template must be a valid position in the player's group", () => {
   for (const templatePosition of [0, 4, 16, 2.5]) {
     expect(CreatePlayerInputSchema.safeParse({ ...input, templatePosition }).success).toBe(false);
   }
+});
+
+test("new players and robot squads start at 75 morale and saved zero remains valid", () => {
+  expect(PLAYER_ATTRIBUTE_RULES.morale.initialValue).toBe(75);
+  for (const status of ["active", "youth"]) {
+    const player = { id: "test", name: "Test Player", status };
+    expect(VirtualPlayerSchema.parse(player).morale).toBe(75);
+    expect(VirtualPlayerSchema.parse({ ...player, morale: 0 }).morale).toBe(0);
+  }
+  expect(generateBotRosterFromHumanBounds([], 1).map((player) => player.morale)).toEqual(
+    Array(25).fill(75),
+  );
 });

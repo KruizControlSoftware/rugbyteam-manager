@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export const DEFAULT_KIT_COLOR = "#FFFFFF";
-export const CONTRAST_KIT_COLOR = "#000000";
+export const ROBOT_KIT_COLOR = "#C0C0C0";
 
 export const KitColorSchema = z.string().regex(/^#[0-9A-Fa-f]{6}$/, "Select a valid kit color.");
 export type KitColor = z.infer<typeof KitColorSchema>;
@@ -12,11 +12,12 @@ export function normalizeKitColor(value: unknown): KitColor {
     : DEFAULT_KIT_COLOR;
 }
 
-export function getBotKitColor(opponentColor: unknown, hasHumanOpponent: boolean): KitColor {
-  if (!hasHumanOpponent) {
-    return DEFAULT_KIT_COLOR;
-  }
-  return normalizeKitColor(opponentColor) === DEFAULT_KIT_COLOR
-    ? CONTRAST_KIT_COLOR
-    : DEFAULT_KIT_COLOR;
+export function matchKit(
+  botControlled: boolean,
+  profile?: { jerseyColor?: unknown; shortsColor?: unknown },
+) {
+  return {
+    jerseyColor: botControlled ? ROBOT_KIT_COLOR : normalizeKitColor(profile?.jerseyColor),
+    shortsColor: botControlled ? ROBOT_KIT_COLOR : normalizeKitColor(profile?.shortsColor),
+  };
 }

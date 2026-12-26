@@ -1,7 +1,7 @@
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
-import { getBotKitColor, normalizeKitColor } from "@rugbyteam-manager/schemas";
+import { matchKit, normalizeKitColor } from "@rugbyteam-manager/schemas";
 import { z } from "zod";
 import { env } from "$amplify/env/get-match-session";
 import type { Schema } from "../../data/resource";
@@ -102,28 +102,10 @@ export const handler: Schema["getActiveMatchSession"]["functionHandler"] = async
     );
     const homeProfile = profileById.get(String(match.homeTeamId));
     const awayProfile = profileById.get(String(match.awayTeamId));
-    const humanHomeJersey = normalizeKitColor(homeProfile?.jerseyColor);
-    const humanHomeShorts = normalizeKitColor(homeProfile?.shortsColor);
-    const humanAwayJersey = normalizeKitColor(awayProfile?.jerseyColor);
-    const humanAwayShorts = normalizeKitColor(awayProfile?.shortsColor);
     const homeBotControlled = Boolean(match.homeIsBot || !homeProfile || homeProfile.deletionDate);
     const awayBotControlled = Boolean(match.awayIsBot || !awayProfile || awayProfile.deletionDate);
-    homeKit ??= {
-      jerseyColor: homeBotControlled
-        ? getBotKitColor(humanAwayJersey, !awayBotControlled)
-        : humanHomeJersey,
-      shortsColor: homeBotControlled
-        ? getBotKitColor(humanAwayShorts, !awayBotControlled)
-        : humanHomeShorts,
-    };
-    awayKit ??= {
-      jerseyColor: awayBotControlled
-        ? getBotKitColor(humanHomeJersey, !homeBotControlled)
-        : humanAwayJersey,
-      shortsColor: awayBotControlled
-        ? getBotKitColor(humanHomeShorts, !homeBotControlled)
-        : humanAwayShorts,
-    };
+    homeKit ??= matchKit(homeBotControlled, homeProfile);
+    awayKit ??= matchKit(awayBotControlled, awayProfile);
   }
   return {
     matchId,

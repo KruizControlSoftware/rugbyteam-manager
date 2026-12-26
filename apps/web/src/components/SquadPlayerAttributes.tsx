@@ -2,6 +2,7 @@ import {
   HEIGHT_LABELS,
   PLAYER_ATTRIBUTE_RULES,
   PLAYER_STATUS_LABELS,
+  getRating,
 } from "@rugbyteam-manager/schemas";
 import type { TrainableAttributeKey, VirtualPlayer } from "@rugbyteam-manager/schemas";
 import {
@@ -23,6 +24,8 @@ import {
   createLucideIcon,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { playerRatingStyle, PriorityLabel } from "@/components/ui/rating";
+import { playerAttributePriority } from "@/lib/roster";
 
 type Attribute = TrainableAttributeKey | "name" | "status" | "age" | "availableTrainingPoints";
 
@@ -74,17 +77,40 @@ export function SquadPlayerAttributes({ player }: { player: VirtualPlayer }) {
       value = HEIGHT_LABELS[player.height];
     }
 
+    const ratingKey =
+      key === "name" ||
+      key === "status" ||
+      key === "age" ||
+      key === "height" ||
+      key === "availableTrainingPoints"
+        ? null
+        : key;
+    const color = ratingKey
+      ? playerRatingStyle(player, ratingKey, player[ratingKey])
+      : "font-semibold";
+    const priority = ratingKey ? playerAttributePriority(player, ratingKey) : undefined;
     return (
-      <span className="flex min-w-0 items-center gap-1" title={label}>
-        <Icon aria-hidden="true" className={`size-4 shrink-0 ${iconColors[category]}`} />
-        <span className="sr-only">{label} </span>
-        <span className="wrap-anywhere">{value}</span>
+      <span className="flex min-w-0 flex-col" title={label}>
+        <span className="flex min-w-0 items-center gap-1">
+          <Icon aria-hidden="true" className={`size-4 shrink-0 ${iconColors[category]}`} />
+          <span className="sr-only">{label} </span>
+          <span className={`wrap-anywhere ${color}`}>{value}</span>
+        </span>
+        {ratingKey && priority === undefined ? (
+          <span className={`text-[10px] leading-tight ${color}`}>
+            {getRating(player[ratingKey], ratingKey).label}
+          </span>
+        ) : priority ? (
+          <span className="text-[10px] leading-tight">
+            <PriorityLabel priority={priority} />
+          </span>
+        ) : null}
       </span>
     );
   }
 
   return (
-    <div className="space-y-1.5 font-semibold tabular-nums">
+    <div className="space-y-1.5 font-normal tabular-nums">
       <div className="flex items-center justify-between gap-2 border-b border-slate-700 pb-1.5">
         {attribute("name")}
         <span className="shrink-0">{attribute("status")}</span>

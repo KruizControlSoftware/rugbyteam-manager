@@ -1,3 +1,8 @@
+import { assertServiceResult } from "@/lib/manager-data";
+import type { SetStateAction } from "react";
+import { useDashboardDraft } from "@/lib/use-dashboard-draft";
+import { useDashboardWrite } from "./DashboardRefresh";
+import { useRecovery } from "@/components/RecoveryProvider";
 import { orderedRoster } from "@/lib/roster";
 import { useMemo, useState } from "react";
 import {
@@ -26,31 +31,43 @@ export function MatchdayLineupPitch({
     [players],
   );
 
-  const [starters, setStarters] = useState<Record<number, string | null>>(() => {
-    const map: Record<number, string | null> = {};
+  const savedLineup = useMemo(() => {
+    const slots: Record<number, string | null> = {};
     for (const pos of STARTING_POSITIONS) {
-      map[pos.number] = null;
+      slots[pos.number] = null;
     }
-    for (const p of activePlayers) {
-      if (p.lineupSlot && p.lineupSlot >= 1 && p.lineupSlot <= 15) {
-        map[p.lineupSlot] = p.id;
+    for (const player of activePlayers) {
+      if (player.lineupSlot && player.lineupSlot >= 1 && player.lineupSlot <= 15) {
+        slots[player.lineupSlot] = player.id;
       }
     }
-    return map;
-  });
-
-  const [replacementIds, setReplacementIds] = useState<Array<string>>(() => {
-    const assignedStarterIds = new Set(
-      Object.values(starters).filter((id): id is string => id !== null),
-    );
-    const remaining = activePlayers.filter((p) => !assignedStarterIds.has(p.id));
-    return remaining.sort((a, b) => (a.lineupSlot ?? 99) - (b.lineupSlot ?? 99)).map((p) => p.id);
-  });
+    const assigned = new Set(Object.values(slots));
+    const bench = activePlayers
+      .filter((player) => !assigned.has(player.id))
+      .sort((a, b) => (a.lineupSlot ?? 99) - (b.lineupSlot ?? 99))
+      .map((player) => player.id);
+    return { starters: slots, replacementIds: bench };
+  }, [activePlayers]);
+  const [{ starters, replacementIds }, setLineup] = useDashboardDraft(savedLineup);
+  function setStarters(update: SetStateAction<typeof starters>) {
+    setLineup((previous) => ({
+      ...previous,
+      starters: typeof update === "function" ? update(previous.starters) : update,
+    }));
+  }
+  function setReplacementIds(update: SetStateAction<typeof replacementIds>) {
+    setLineup((previous) => ({
+      ...previous,
+      replacementIds: typeof update === "function" ? update(previous.replacementIds) : update,
+    }));
+  }
 
   const [draggedPlayerId, setDraggedPlayerId] = useState<string | null>(null);
   const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
   const [dragOverBenchIndex, setDragOverBenchIndex] = useState<number | null>(null);
+  const recover = useRecovery();
   const [isSaving, setIsSaving] = useState(false);
+  useDashboardWrite(isSaving);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const playerById = useMemo(() => {
@@ -223,13 +240,14 @@ export function MatchdayLineupPitch({
         managerProfileId,
         assignments: JSON.stringify(updates),
       });
-      if (errors?.length) {
-        throw new Error(errors[0]?.message ?? "Could not save every lineup position.");
-      }
+      assertServiceResult(errors, "Could not save every lineup position.");
 
       setStatusMessage("Matchday lineup & replacement order saved!");
       onSaved?.();
     } catch (error) {
+      if (recover(error, handleSaveLineup)) {
+        return;
+      }
       setStatusMessage(error instanceof Error ? error.message : "Failed to save lineup.");
     } finally {
       setIsSaving(false);
@@ -249,8 +267,8 @@ export function MatchdayLineupPitch({
     </Button>
   );
   return (
-    <Card className="min-w-0 border-slate-800 bg-slate-900 text-slate-100">
-      <CardHeader className="flex flex-col gap-4 border-b border-slate-800 pb-4 md:flex-row md:items-center md:justify-between">
+    <Card className="min-w-0 border-slate-800">
+      <CardHeader className="flex flex-col gap-4 border-b border-slate-800 md:flex-row md:items-center md:justify-between">
         <div>
           <CardTitle className="text-xl font-bold">
             Matchday Lineup ({assignedStarterCount}/15 Starters • {replacementIds.length}{" "}
@@ -277,7 +295,7 @@ export function MatchdayLineupPitch({
         </div>
       </CardHeader>
 
-      <CardContent className="px-3 pt-6 sm:px-6">
+      <CardContent className="px-3 sm:px-6">
         {statusMessage && (
           <div className="mb-4 rounded-md border border-sky-500/40 bg-sky-950/50 p-3 text-xs text-sky-300">
             {statusMessage}
@@ -385,9 +403,9 @@ export function MatchdayLineupPitch({
               } else if (isOver && !isSuitable) {
                 borderClass = "scale-105 border-rose-500 bg-rose-950/90 ring-2 ring-rose-500";
               } else if (isSuitable) {
-                borderClass = "border-emerald-400/75 bg-slate-900/90 ring-1 ring-emerald-400/40";
+                borderClass = "border-emerald-400/75 bg-card ring-1 ring-emerald-400/40";
               } else if (assignedPlayer) {
-                borderClass = "border-slate-700 bg-slate-900/95 hover:border-sky-400";
+                borderClass = "border-slate-700 bg-card hover:border-sky-400";
               }
 
               return (
@@ -458,7 +476,7 @@ export function MatchdayLineupPitch({
               {STARTING_POSITIONS.map((position) => (
                 <label
                   key={position.number}
-                  className="flex min-w-0 items-center gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3"
+                  className="flex min-w-0 items-center gap-3 rounded-lg border border-slate-800 bg-card-deep p-3"
                 >
                   <span className="w-20 shrink-0 text-xs font-semibold text-sky-300">
                     #{position.number} {position.code}
@@ -498,7 +516,7 @@ export function MatchdayLineupPitch({
                 return (
                   <div
                     key={playerId}
-                    className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3"
+                    className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-800 bg-card-deep p-3"
                   >
                     <span className="w-8 shrink-0 text-xs font-bold text-amber-300">
                       {assignedStarterCount === 15 ? "#" + (16 + index) : "—"}
@@ -540,7 +558,7 @@ export function MatchdayLineupPitch({
               e.preventDefault();
               handleDropOnBench();
             }}
-            className="hidden flex-col rounded-xl border border-slate-800 bg-slate-950/60 p-4 lg:flex"
+            className="hidden flex-col rounded-xl border border-slate-800 bg-card-deep p-4 lg:flex"
           >
             <div className="mb-3">
               <h3 className="text-sm font-bold text-slate-100">
@@ -583,7 +601,7 @@ export function MatchdayLineupPitch({
                     className={`flex h-[56px] cursor-grab items-center justify-between rounded-lg border px-3 transition-all active:cursor-grabbing ${
                       isOverRow
                         ? "border-amber-400 bg-amber-950/40"
-                        : "border-slate-800 bg-slate-900 hover:border-slate-600"
+                        : "border-slate-800 bg-card hover:border-slate-600"
                     }`}
                   >
                     <div className="min-w-0">

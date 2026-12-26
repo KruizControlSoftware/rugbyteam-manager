@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Robo-Rugby robot</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop offset="0" stop-color="#237bd1"/>
+      <stop offset="1" stop-color="#102c60"/>
+    </linearGradient>
+    <linearGradient id="shell" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".68" stop-color="#e0f3ff"/>
+      <stop offset="1" stop-color="#88b8ea"/>
+    </linearGradient>
+    <linearGradient id="visor" x2="0" y2="1">
+      <stop offset="0" stop-color="#193966"/>
+      <stop offset="1" stop-color="#071831"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="20" fill="url(#sky)"/>
+  <circle cx="64" cy="68" r="52" fill="#68d5ff" opacity=".18"/>
+  <g stroke="#081e40" stroke-width="4" stroke-linejoin="round">
+    <path d="M64 34V18" stroke-width="7"/>
+    <circle cx="64" cy="17" r="8" fill="#ff9b35"/>
+    <rect x="7" y="55" width="114" height="33" rx="11" fill="#ff9b35"/>
+    <rect x="17" y="30" width="94" height="81" rx="28" fill="url(#shell)"/>
+    <rect x="25" y="45" width="78" height="53" rx="21" fill="url(#visor)"/>
+  </g>
+  <path d="M35 55Q40 50 49 50H79" fill="none" stroke="#719ccc" stroke-width="3" stroke-linecap="round" opacity=".55"/>
+  <g fill="#49f2ff">
+    <rect x="40" y="57" width="12" height="19" rx="6"/>
+    <rect x="76" y="57" width="12" height="19" rx="6"/>
+  </g>
+  <g fill="#fff">
+    <circle cx="62" cy="14" r="2.6"/>
+    <circle cx="45" cy="62" r="3"/>
+    <circle cx="81" cy="62" r="3"/>
+  </g>
+  <path d="M55 81Q64 91 73 81" fill="none" stroke="#6af5ff" stroke-width="5" stroke-linecap="round"/>
+  <path d="M35 81h7m44 0h7" stroke="#ff9177" stroke-width="4" stroke-linecap="round"/>
+</svg>

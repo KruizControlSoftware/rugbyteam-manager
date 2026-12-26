@@ -1,3 +1,4 @@
+import { getSeasonCalendarDates } from "@rugbyteam-manager/schemas";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -16,7 +17,7 @@ function monthExpiryEpoch(month: string): number {
 type Standing = {
   id: string;
   seasonMonth: string;
-  leagueLevel: number;
+  division: number;
   teamId: string;
   teamName: string;
   isBot: boolean;
@@ -47,11 +48,25 @@ async function upsertStanding(standing: Standing): Promise<void> {
   }
 }
 
-export const handler = async (): Promise<{ seasonMonth: string; standingsSaved: number }> => {
-  const seasonMonth = new Date().toISOString().slice(0, 7);
+export const handler = async (event?: {
+  scheduledTime?: string;
+}): Promise<{ seasonMonth: string; standingsSaved: number }> => {
+  const scheduled = event?.scheduledTime ? new Date(event.scheduledTime) : new Date();
+  const seasonMonth = scheduled.toISOString().slice(0, 7);
+  // Only short months have a championship result to process on Sunday.
+  if (event?.scheduledTime && scheduled.getUTCDay() === 0) {
+    const yesterday = new Date(scheduled.getTime() - 86_400_000).toISOString().slice(0, 10);
+    const calendar = getSeasonCalendarDates(
+      scheduled.getUTCFullYear(),
+      scheduled.getUTCMonth() + 1,
+    );
+    if (!calendar.championshipDates.includes(yesterday)) {
+      return { seasonMonth, standingsSaved: 0 };
+    }
+  }
   const firstPage = await client.models.Match.listMatchesBySeasonAndCompetition({
     seasonMonth,
-    competitionType: "league",
+    competitionType: { eq: "league" },
   });
   if (firstPage.errors?.length) {
     throw new Error(firstPage.errors[0]?.message ?? "Could not load current league fixtures.");
@@ -61,7 +76,7 @@ export const handler = async (): Promise<{ seasonMonth: string; standingsSaved: 
   while (nextToken) {
     const page = await client.models.Match.listMatchesBySeasonAndCompetition({
       seasonMonth,
-      competitionType: "league",
+      competitionType: { eq: "league" },
       nextToken,
     });
     if (page.errors?.length) {
@@ -73,14 +88,14 @@ export const handler = async (): Promise<{ seasonMonth: string; standingsSaved: 
 
   const byDivision = new Map<number, Array<(typeof matches)[number]>>();
   for (const match of matches) {
-    const level = Number(match.leagueLevel ?? 1);
+    const level = Number(match.division ?? 1);
     const rows = byDivision.get(level) ?? [];
     rows.push(match);
     byDivision.set(level, rows);
   }
 
   const standings: Array<Standing> = [];
-  for (const [leagueLevel, divisionMatches] of byDivision) {
+  for (const [division, divisionMatches] of byDivision) {
     const table = new Map<string, Omit<Standing, "id" | "seasonMonth" | "rank" | "expiresAt">>();
     for (const match of divisionMatches) {
       for (const [teamId, teamName, isBot] of [
@@ -89,7 +104,7 @@ export const handler = async (): Promise<{ seasonMonth: string; standingsSaved: 
       ] as const) {
         if (!table.has(teamId)) {
           table.set(teamId, {
-            leagueLevel,
+            division,
             teamId,
             teamName,
             isBot,
@@ -160,7 +175,7 @@ export const handler = async (): Promise<{ seasonMonth: string; standingsSaved: 
     sorted.forEach((row, index) => {
       standings.push({
         ...row,
-        id: `${seasonMonth}-${leagueLevel}-${row.teamId}`,
+        id: `${seasonMonth}-${division}-${row.teamId}`,
         seasonMonth,
         expiresAt: monthExpiryEpoch(seasonMonth),
         rank: index + 1,

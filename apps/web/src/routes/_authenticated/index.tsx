@@ -1,11 +1,24 @@
 import { fetchAuthSession } from "aws-amplify/auth";
-import { localDateTime, seasonWeek } from "@/lib/local-time";
+import { localDateTime, matchInstant, seasonWeek } from "@/lib/local-time";
+import { projectPendingKickoff } from "@/lib/fixture-kickoff";
 import { listManagerRows, readManagerCache, writeManagerCache } from "@/lib/manager-data";
 import { byCreationOrder } from "@/lib/roster";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { z } from "zod";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
+import { DashboardRefresh, useDashboardRevision } from "@/components/DashboardRefresh";
+import { ViewTitle } from "@/components/ui/view-title";
 import Header from "@/components/Header";
+import { AppMenu, AppMenuItem } from "@/components/ui/app-menu";
 import { MarkedForDeletionOverlay } from "@/components/MarkedForDeletionOverlay";
 import type { checkManagerStep } from "@/routes/-onboarding";
 import { getUrl } from "aws-amplify/storage";
@@ -23,11 +36,13 @@ import {
   SupportedLanguageSchema,
   TeamChemistryInputSchema,
   VirtualPlayerSchema,
+  INITIAL_PLAYER_MORALE,
   getInitialTrainingPointsPool,
   normalizeKitColor,
   normalizeAttunementScore,
   normalizePlayerSynergyMap,
   projectDailyDisplay,
+  SUNDAY_CUP_BUFFER_MS,
 } from "@rugbyteam-manager/schemas";
 import type {
   TrainingScheduleEntry,
@@ -190,12 +205,28 @@ export async function loadDashboardData(
     return parsed.success ? parsed.data : [];
   }
 
-  const rawPlayers = await listManagerRows(String(rawProfile.id), "squad", (nextToken) =>
-    client.models.Player.listPlayersByManagerProfileId({
-      managerProfileId: String(rawProfile.id),
-      nextToken,
-    }),
-  );
+  const currentWeek = Number(rawProfile.currentWeek ?? 1);
+  const [rawPlayers, rawTrainingOptions, rawSchedules] = await Promise.all([
+    listManagerRows(String(rawProfile.id), "squad", (nextToken) =>
+      client.models.Player.listPlayersByManagerProfileId({
+        managerProfileId: String(rawProfile.id),
+        nextToken,
+      }),
+    ),
+    listManagerRows(String(rawProfile.id), "training options", (nextToken) =>
+      client.models.TrainingOption.listTrainingOptionsByManagerProfileId({
+        managerProfileId: String(rawProfile.id),
+        nextToken,
+      }),
+    ),
+    listManagerRows(String(rawProfile.id), "weekly training schedule", (nextToken) =>
+      client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({
+        managerProfileId: String(rawProfile.id),
+        weekNumber: { eq: currentWeek },
+        nextToken,
+      }),
+    ),
+  ]);
   rawPlayers.sort(byCreationOrder);
   const players: Array<VirtualPlayer> = rawPlayers.map((p) => {
     const age = Number(p.age ?? 15);
@@ -228,7 +259,7 @@ export async function loadDashboardData(
       discipline: Number(p.discipline ?? 20),
       aggression: Number(p.aggression ?? 75),
       energy: Number(p.energy ?? 100),
-      morale: Number(p.morale ?? 0),
+      morale: Number(p.morale ?? INITIAL_PLAYER_MORALE),
       managerAttunement: parsedAttunement,
       playerSynergies: parsedSynergies,
       availableTrainingPoints: Number(
@@ -251,16 +282,6 @@ export async function loadDashboardData(
     setPieceRoutines: Number(rawProfile.setPieceRoutines ?? 0),
     phasePlayStructure: Number(rawProfile.phasePlayStructure ?? 0),
   });
-
-  const rawTrainingOptions = await listManagerRows(
-    String(rawProfile.id),
-    "training options",
-    (nextToken) =>
-      client.models.TrainingOption.listTrainingOptionsByManagerProfileId({
-        managerProfileId: String(rawProfile.id),
-        nextToken,
-      }),
-  );
 
   const trainingOptions: Array<TrainingOption> = rawTrainingOptions.flatMap((item) => {
     const parsedOption = TrainingOptionSchema.safeParse({
@@ -285,17 +306,6 @@ export async function loadDashboardData(
     ...trainingOptions.filter((option) => option.isActive),
     ...BUILTIN_TRAINING_OPTIONS.filter((option) => !storedNames.has(option.name)),
   ];
-  const currentWeek = Number(rawProfile.currentWeek ?? 1);
-  const rawSchedules = await listManagerRows(
-    String(rawProfile.id),
-    "weekly training schedule",
-    (nextToken) =>
-      client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({
-        managerProfileId: String(rawProfile.id),
-        weekNumber: { eq: currentWeek },
-        nextToken,
-      }),
-  );
 
   const scheduleEntries: Array<TrainingScheduleEntry> = rawSchedules.flatMap((item) => {
     const parsed = TrainingScheduleEntrySchema.safeParse({
@@ -316,7 +326,7 @@ export async function loadDashboardData(
   });
 
   const seasonMonth = new Date().toISOString().slice(0, 7);
-  const currentLeagueLevel = Number(rawProfile.leagueLevel ?? 1);
+  const currentDivision = Number(rawProfile.division ?? 1);
 
   const seasonMatches: Array<SeasonMatchItem> = [];
   const seasonArchives: Array<ArchivedSeasonItem> = [];
@@ -343,8 +353,8 @@ export async function loadDashboardData(
           ? rawProfile.preferredMatchTimeEffectiveDateGmt
           : null,
       deletionDate: typeof rawProfile.deletionDate === "string" ? rawProfile.deletionDate : null,
-      leagueLevel: Number(rawProfile.leagueLevel ?? 1),
-      previousLeagueLevel: Number(rawProfile.previousLeagueLevel ?? rawProfile.leagueLevel ?? 1),
+      division: Number(rawProfile.division ?? 1),
+      previousDivision: Number(rawProfile.previousDivision ?? rawProfile.division ?? 1),
       budget: Number(rawProfile.budget ?? 500_000),
       avatarUrl,
       lastProcessedGmtDate:
@@ -361,7 +371,7 @@ export async function loadDashboardData(
     currentWeek,
     scheduleEntries,
     seasonMonth,
-    currentLeagueLevel,
+    currentDivision,
     seasonMatches,
     seasonArchives,
   };
@@ -373,6 +383,7 @@ export const Route = createFileRoute("/_authenticated/")({
       .enum([
         "home",
         "schedule",
+        "squad",
         "planning",
         "leaderboard",
         "account",
@@ -387,24 +398,35 @@ export const Route = createFileRoute("/_authenticated/")({
   component: DashboardLayout,
 });
 
-const DevelopmentDevtools = lazy(() => import("@/components/DevelopmentDevtools"));
-
 function DashboardLayout() {
+  const baseline = Route.useLoaderData();
+  const id = baseline.profile.id;
+  const read = useCallback(async () => {
+    const client = await loadAmplifyDataClient();
+    const result = await client.models.ManagerProfile.get({ id });
+    if (result.errors?.length || result.data?.id !== id || !result.data.isSquadInitialized) {
+      throw new Error("Please reload to verify the current manager.", { cause: result });
+    }
+    return loadDashboardData(result.data);
+  }, [id]);
   return (
-    <>
-      <Header />
-      <ManagerDashboard />
-      <MarkedForDeletionOverlay />
-      {import.meta.env.DEV && (
-        <Suspense fallback={null}>
-          <DevelopmentDevtools />
-        </Suspense>
+    <DashboardRefresh key={id} baseline={baseline} read={read}>
+      {(data) => (
+        <>
+          <ManagerDashboard data={data} />
+          <MarkedForDeletionOverlay
+            key={data.profile.deletionDate ?? "active"}
+            profileId={id}
+            savedDate={data.profile.deletionDate}
+          />
+        </>
       )}
-    </>
+    </DashboardRefresh>
   );
 }
 
-function ManagerDashboard() {
+function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashboardData>> }) {
+  const revision = useDashboardRevision();
   const {
     profile,
     players,
@@ -415,20 +437,79 @@ function ManagerDashboard() {
     currentWeek,
     scheduleEntries,
     seasonMonth,
-    currentLeagueLevel,
+    currentDivision,
     seasonMatches,
     seasonArchives,
-  } = Route.useLoaderData();
+  } = data;
   const { view = "home" } = Route.useSearch();
   const navigate = useNavigate();
   const router = useRouter();
+  const refreshKickoff = useCallback(() => router.invalidate(), [router]);
   const [matchEventVersion, setMatchEventVersion] = useState(0);
+  const lastCompleted = useRef<string | null>(null);
+  const refreshAfterMatch = useCallback(
+    (match: { id: string }) => {
+      if (lastCompleted.current === match.id) {
+        return;
+      }
+      lastCompleted.current = match.id;
+      setMatchEventVersion((version) => version + 1);
+      void router.invalidate();
+    },
+    [router],
+  );
   const [manualMatch, setManualMatch] = useState<SeasonMatchItem | null>(null);
-  const [seasonViewMatches, setSeasonViewMatches] =
-    useState<ReadonlyArray<SeasonMatchItem>>(seasonMatches);
+  const [storedMatches, setStoredMatches] = useState<ReadonlyArray<SeasonMatchItem>>(seasonMatches);
+  const seasonViewMatches = useMemo(
+    () =>
+      storedMatches.map((match) =>
+        projectPendingKickoff(
+          match,
+          profile.id,
+          profile.pendingPreferredMatchTimeGmt,
+          profile.preferredMatchTimeEffectiveDateGmt,
+        ),
+      ),
+    [
+      storedMatches,
+      profile.id,
+      profile.pendingPreferredMatchTimeGmt,
+      profile.preferredMatchTimeEffectiveDateGmt,
+    ],
+  );
   const [now, setNow] = useState(() => new Date());
   const [seasonReviewMonth, setSeasonReviewMonth] = useState<string | null>(null);
   const [reviewFixturesMonth, setReviewFixturesMonth] = useState<string | null>(null);
+  const [leaderboardTab, setLeaderboardTab] = useState("standings");
+  // The match countdown is also present on screens without a calendar or standings.
+  // Reuse visible season reads when possible to avoid a second copy of the same query.
+  const showingFixtures =
+    view === "home" ||
+    view === "schedule" ||
+    (view === "leaderboard" && leaderboardTab === "standings") ||
+    reviewFixturesMonth === seasonMonth;
+  useEffect(() => {
+    if (showingFixtures) {
+      return;
+    }
+    let active = true;
+    void import("@/lib/season-view")
+      .then(async ({ readSeasonView, seasonFixtures }) => {
+        if (!active) {
+          return;
+        }
+        const record = await readSeasonView(profile.id, seasonMonth, currentDivision);
+        if (active) {
+          setStoredMatches(seasonFixtures(record));
+        }
+      })
+      .catch(() => {
+        // Keep the last known countdown on a background lookup failure.
+      });
+    return () => {
+      active = false;
+    };
+  }, [revision, showingFixtures, profile.id, seasonMonth, currentDivision, matchEventVersion]);
   const dismissedSeasonReviewMonth = useRef<string | null>(null);
   useEffect(() => {
     let interval: number | undefined;
@@ -502,10 +583,23 @@ function ManagerDashboard() {
     gmtDate: string;
     value: z.infer<typeof matchMenuAvailabilitySchema>;
   } | null>(null);
+  const cupReserved = seasonViewMatches.some((match) => {
+    if (
+      match.competitionType !== "cup" ||
+      match.status === "completed" ||
+      match.matchDateGmt < gmtDate
+    ) {
+      return false;
+    }
+    const kickoff = matchInstant(match.matchDateGmt, match.matchTimeGmt);
+    return kickoff.getUTCDay() === 0 && kickoff.getTime() <= now.getTime() + SUNDAY_CUP_BUFFER_MS;
+  });
   const matchMenuAvailability =
-    loadedMatchMenuAvailability?.gmtDate === gmtDate ? loadedMatchMenuAvailability.value : null;
+    !cupReserved && loadedMatchMenuAvailability?.gmtDate === gmtDate
+      ? loadedMatchMenuAvailability.value
+      : null;
   useEffect(() => {
-    if (!isSundayGmt) {
+    if (view !== "home") {
       return;
     }
     let active = true;
@@ -520,7 +614,9 @@ function ManagerDashboard() {
         if (errors?.length || !data || !active || requestId !== latestRequest) {
           return;
         }
-        const parsed = matchMenuAvailabilitySchema.safeParse(data);
+        const parsed = matchMenuAvailabilitySchema.safeParse(
+          typeof data === "string" ? JSON.parse(data) : data,
+        );
         if (parsed.success) {
           setLoadedMatchMenuAvailability({ gmtDate, value: parsed.data });
         }
@@ -528,20 +624,18 @@ function ManagerDashboard() {
         // The dashboard will keep challenge options hidden until the server confirms availability.
       }
     }
-    function refreshWhenVisible() {
-      if (document.visibilityState === "visible") {
-        void refreshAvailability();
-      }
-    }
     void refreshAvailability();
-    document.addEventListener("visibilitychange", refreshWhenVisible);
-    window.addEventListener("pageshow", refreshWhenVisible);
     return () => {
       active = false;
-      document.removeEventListener("visibilitychange", refreshWhenVisible);
-      window.removeEventListener("pageshow", refreshWhenVisible);
     };
-  }, [gmtDate, isSundayGmt, matchEventVersion, profile.id]);
+  }, [gmtDate, view, matchEventVersion, profile.id, revision]);
+
+  const showChallenge =
+    isSundayGmt &&
+    matchMenuAvailability &&
+    (matchMenuAvailability.hasHigherRankedHumans || matchMenuAvailability.hasChallengeClaimToday) &&
+    !matchMenuAvailability.hasChallengePlayedToday &&
+    !hasPlayedChallengeToday;
 
   // Owner-scoped AppSync realtime events are delivered over WebSockets. The
   // first event for a match refreshes the schedule so either participant sees
@@ -556,11 +650,11 @@ function ManagerDashboard() {
       subscription = client.models.MatchLiveEvent.onCreate().subscribe({
         next: (event) => {
           if (event.eventType === "started") {
-            void router.invalidate();
-          }
-          if (event.eventType === "completed") {
             setMatchEventVersion((version) => version + 1);
             void router.invalidate();
+          }
+          if (event.eventType === "completed" && typeof event.matchId === "string") {
+            refreshAfterMatch({ id: event.matchId });
           }
         },
       });
@@ -569,7 +663,7 @@ function ManagerDashboard() {
       active = false;
       subscription?.unsubscribe();
     };
-  }, [router]);
+  }, [router, refreshAfterMatch]);
   const [matchState, setMatchState] = useState<
     Array<{ status: "scheduled" | "live" | "completed" }>
   >(() => {
@@ -597,7 +691,7 @@ function ManagerDashboard() {
     } catch {
       // Continue without a persistent cache.
     }
-    if (readManagerCache(key, todayMatchStateSchema)) {
+    if (!revision && readManagerCache(key, todayMatchStateSchema)) {
       return;
     }
     let current = true;
@@ -623,7 +717,7 @@ function ManagerDashboard() {
     return () => {
       current = false;
     };
-  }, [gmtDate, profile.id]);
+  }, [gmtDate, profile.id, revision]);
   const effectiveDailyState = useMemo(
     () =>
       projectDailyDisplay({
@@ -657,13 +751,22 @@ function ManagerDashboard() {
 
   return (
     <div className="min-h-screen bg-slate-950/45 text-slate-100">
+      <Header avatarUrl={profile.avatarUrl}>
+        <LiveMatchWindow
+          myTeamId={profile.id}
+          matches={seasonViewMatches}
+          manualMatch={manualMatch}
+          onManualMatchClosed={() => setManualMatch(null)}
+          onMatchCompleted={refreshAfterMatch}
+        />
+      </Header>
       {seasonReviewMonth && (!profile.joinedMonth || profile.joinedMonth < seasonReviewMonth) && (
         <Suspense fallback={null}>
           <SeasonReviewModal
             key={seasonReviewMonth}
             currentMonth={seasonReviewMonth}
             managerProfileId={profile.id}
-            previousLeagueLevel={profile.previousLeagueLevel}
+            previousDivision={profile.previousDivision}
             onEnterNewSeason={() => {
               dismissedSeasonReviewMonth.current = seasonReviewMonth;
               try {
@@ -697,130 +800,114 @@ function ManagerDashboard() {
           <ReviewFixturesModal
             key={reviewFixturesMonth}
             managerProfileId={profile.id}
-            currentLeagueLevel={currentLeagueLevel}
+            currentDivision={currentDivision}
             seasonMonth={reviewFixturesMonth}
             preferredMatchTimeGmt={profile.preferredMatchTimeGmt}
             pendingPreferredMatchTimeGmt={profile.pendingPreferredMatchTimeGmt}
             preferredMatchTimeEffectiveDateGmt={profile.preferredMatchTimeEffectiveDateGmt}
             matches={seasonMatches}
             archives={seasonArchives}
-            onMatchesLoaded={setSeasonViewMatches}
+            onMatchesLoaded={setStoredMatches}
             onRefresh={() => void router.invalidate()}
             onClose={() => setReviewFixturesMonth(null)}
           />
         </Suspense>
       )}
-      <LiveMatchWindow
-        myTeamId={profile.id}
-        matches={seasonViewMatches}
-        manualMatch={manualMatch}
-        onManualMatchClosed={() => setManualMatch(null)}
-        onMatchCompleted={() => void router.invalidate()}
-      />
       {view === "home" ? (
         <>
-          <main className="mx-auto grid max-w-6xl gap-6 p-4 sm:p-6">
-            {isSundayGmt && matchMenuAvailability?.hasOtherHumans && (
-              <Card className="sticky top-14 z-40 self-start border-slate-800 bg-slate-900 text-slate-100">
-                <CardHeader className="flex flex-row items-center justify-between gap-4">
-                  <div className="min-w-0">
-                    <CardTitle>Match options</CardTitle>
-                    <CardDescription className="mt-1 text-slate-400">
-                      Choose a match type to continue.
-                    </CardDescription>
-                  </div>
-                  <details className="relative shrink-0">
-                    <summary className="min-h-11 cursor-pointer list-none rounded-md border border-slate-700 px-4 py-2.5 text-sm font-medium hover:bg-slate-800">
-                      New match <span aria-hidden="true">▾</span>
-                    </summary>
-                    <div className="absolute right-0 z-30 mt-2 grid min-w-36 gap-1 rounded-md border border-slate-700 bg-slate-950 p-1 shadow-xl">
-                      {(matchMenuAvailability.hasHigherRankedHumans ||
-                        matchMenuAvailability.hasChallengeClaimToday) &&
-                        !matchMenuAvailability.hasChallengePlayedToday &&
-                        !hasPlayedChallengeToday && (
-                          <Link
-                            to="/"
-                            search={{ view: "challenge" }}
-                            className="rounded px-3 py-2 text-sm hover:bg-slate-800"
-                          >
+          <main className="mx-auto grid max-w-6xl gap-section p-4 sm:p-6">
+            {matchMenuAvailability?.hasOtherHumans &&
+              (showChallenge || matchMenuAvailability.friendlyMatchesRemaining > 0) && (
+                <Card className="sticky top-14 z-40 self-start border-slate-800">
+                  <CardHeader className="flex flex-row items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <CardTitle>Match options</CardTitle>
+                      <CardDescription className="mt-1 text-slate-400">
+                        Choose a match type to continue.
+                      </CardDescription>
+                    </div>
+                    <AppMenu
+                      trigger={
+                        <button
+                          type="button"
+                          className="min-h-11 shrink-0 cursor-pointer rounded-md border border-slate-700 px-4 py-2.5 text-sm font-medium hover:bg-slate-800"
+                        >
+                          New match <span aria-hidden="true">▾</span>
+                        </button>
+                      }
+                    >
+                      {showChallenge && (
+                        <AppMenuItem>
+                          <Link to="/" search={{ view: "challenge" }}>
                             {matchMenuAvailability.hasChallengeClaimToday
                               ? "Resume Challenge Match"
                               : "Challenge Match"}
                           </Link>
-                        )}
-                      {matchMenuAvailability.friendlyMatchesRemaining > 0 && (
-                        <Link
-                          to="/"
-                          search={{ view: "friendly" }}
-                          className="rounded px-3 py-2 text-sm hover:bg-slate-800"
-                        >
-                          Friendly Match {matchMenuAvailability.friendlyMatchesRemaining}
-                        </Link>
+                        </AppMenuItem>
                       )}
-                    </div>
-                  </details>
-                </CardHeader>
-              </Card>
-            )}
-            <Card className="border-slate-800 bg-slate-900 text-slate-100">
+                      {matchMenuAvailability.friendlyMatchesRemaining > 0 && (
+                        <AppMenuItem>
+                          <Link to="/" search={{ view: "friendly" }}>
+                            Friendly Match {matchMenuAvailability.friendlyMatchesRemaining}
+                          </Link>
+                        </AppMenuItem>
+                      )}
+                    </AppMenu>
+                  </CardHeader>
+                </Card>
+              )}
+            <Card className="border-slate-800">
               <CardHeader className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
                 <CardTitle className="min-w-0 wrap-anywhere text-xl">{profile.teamName}</CardTitle>
                 <CardDescription className="shrink-0 text-slate-400">
-                  {players.length} players · Division {profile.leagueLevel}
+                  {players.length} players · Division {profile.division}
                 </CardDescription>
               </CardHeader>
             </Card>
-            <Card className="border-slate-800 bg-slate-900 text-slate-100">
+            <Card className="border-slate-800">
               <CardHeader>
                 <CardTitle>Club dashboard</CardTitle>
                 <CardDescription className="text-slate-400">
                   Your team overview and current season progress.
                 </CardDescription>
               </CardHeader>
-              <CardContent className="text-sm text-slate-300">
+              <CardContent className="px-3 text-sm text-slate-300 sm:px-6">
                 <Suspense fallback={<SectionLoading label="Match results" />}>
                   <SeasonScheduleView
-                    key={matchEventVersion}
+                    matchEventVersion={matchEventVersion}
                     displayMode="home"
                     myTeamId={profile.id}
-                    currentLeagueLevel={currentLeagueLevel}
+                    myAvatarUrl={profile.avatarUrl}
+                    currentDivision={currentDivision}
                     seasonMonth={now.toISOString().slice(0, 7)}
                     matches={seasonMatches}
                     archives={seasonArchives}
-                    onMatchesLoaded={setSeasonViewMatches}
+                    onMatchesLoaded={setStoredMatches}
                   />
                 </Suspense>
               </CardContent>
             </Card>
           </main>
         </>
+      ) : view === "squad" ? (
+        <main className="mx-auto min-h-[calc(100vh-3.5rem)] max-w-7xl p-4 sm:p-6">
+          <ViewTitle>Squad</ViewTitle>
+          <Suspense fallback={<SectionLoading label="Squad" />}>
+            <SquadRosterTable
+              players={effectiveDailyState.players}
+              possibleBoundaryHits={effectiveDailyState.possibleBoundaryHits}
+            />
+          </Suspense>
+        </main>
       ) : view === "planning" ? (
         <main className="mx-auto min-h-[calc(100vh-3.5rem)] max-w-7xl p-4 sm:p-6">
-          <h1 className="mb-5 text-2xl font-bold">Planning</h1>
-          <Tabs defaultValue="squad" className="gap-6">
-            <TabsList className="grid w-full grid-cols-2 sm:w-fit sm:grid-cols-4">
-              <TabsTrigger value="squad" className="min-h-11 px-2 text-xs sm:min-h-9 sm:text-sm">
-                Squad
-              </TabsTrigger>
-              <TabsTrigger value="lineup" className="min-h-11 px-2 text-xs sm:min-h-9 sm:text-sm">
-                Lineup
-              </TabsTrigger>
-              <TabsTrigger value="training" className="min-h-11 px-2 text-xs sm:min-h-9 sm:text-sm">
-                Training
-              </TabsTrigger>
-              <TabsTrigger value="triggers" className="min-h-11 px-2 text-xs sm:min-h-9 sm:text-sm">
-                Triggers
-              </TabsTrigger>
+          <ViewTitle>Planning</ViewTitle>
+          <Tabs defaultValue="lineup">
+            <TabsList aria-label="Planning">
+              <TabsTrigger value="lineup">Lineup</TabsTrigger>
+              <TabsTrigger value="training">Training</TabsTrigger>
+              <TabsTrigger value="triggers">Triggers</TabsTrigger>
             </TabsList>
-            <TabsContent value="squad" className="grid gap-6">
-              <Suspense fallback={<SectionLoading label="Squad" />}>
-                <SquadRosterTable
-                  players={effectiveDailyState.players}
-                  asOfDescription={projectionAsOfDescription}
-                  possibleBoundaryHits={effectiveDailyState.possibleBoundaryHits}
-                />
-              </Suspense>
-            </TabsContent>
             <TabsContent value="lineup">
               <Suspense fallback={<SectionLoading label="Matchday Lineup" />}>
                 <MatchdayLineupPitch
@@ -855,7 +942,7 @@ function ManagerDashboard() {
               </Suspense>
             </TabsContent>
             <TabsContent value="triggers">
-              <section className="rounded-xl border border-slate-800 bg-slate-900 p-6">
+              <section className="rounded-xl border border-slate-800 bg-card p-6">
                 <h2 className="text-lg font-semibold">Match Triggers</h2>
                 <p className="mt-2 text-sm text-slate-400">
                   Match trigger definitions are still to be discussed.
@@ -865,33 +952,39 @@ function ManagerDashboard() {
           </Tabs>
         </main>
       ) : view === "schedule" || view === "leaderboard" ? (
-        <main className="mx-auto min-h-[calc(100vh-3.5rem)] max-w-7xl p-4 sm:p-6">
+        <main
+          className={`mx-auto min-h-[calc(100vh-3.5rem)] p-4 sm:p-6 ${view === "schedule" ? "max-w-[112rem]" : "max-w-7xl"}`}
+        >
           {view === "schedule" ? (
             <Suspense fallback={<SectionLoading label="Schedule" />}>
               <SeasonScheduleView
                 key="schedule"
+                matchEventVersion={matchEventVersion}
                 displayMode="schedule"
                 myTeamId={profile.id}
-                currentLeagueLevel={currentLeagueLevel}
+                currentDivision={currentDivision}
                 seasonMonth={now.toISOString().slice(0, 7)}
                 preferredMatchTimeGmt={profile.preferredMatchTimeGmt}
                 pendingPreferredMatchTimeGmt={profile.pendingPreferredMatchTimeGmt}
                 preferredMatchTimeEffectiveDateGmt={profile.preferredMatchTimeEffectiveDateGmt}
                 matches={seasonMatches}
                 archives={seasonArchives}
-                onMatchesLoaded={setSeasonViewMatches}
-                onRefresh={() => void router.invalidate()}
+                onMatchesLoaded={setStoredMatches}
+                onRefresh={refreshKickoff}
               />
             </Suspense>
           ) : (
             <Suspense fallback={<SectionLoading label="Leaderboard" />}>
               <LeaderboardView
+                matchEventVersion={matchEventVersion}
+                tab={leaderboardTab}
+                setTab={setLeaderboardTab}
                 myTeamId={profile.id}
-                currentLeagueLevel={currentLeagueLevel}
+                currentDivision={currentDivision}
                 seasonMonth={seasonMonth}
                 matches={seasonMatches}
                 archives={seasonArchives}
-                onMatchesLoaded={setSeasonViewMatches}
+                onMatchesLoaded={setStoredMatches}
               />
             </Suspense>
           )}
@@ -979,7 +1072,7 @@ function ManagerDashboard() {
         </Suspense>
       ) : (
         <main className="mx-auto flex min-h-[calc(100vh-3.5rem)] max-w-7xl items-start p-4 sm:p-6">
-          <section className="w-full rounded-xl border border-slate-800 bg-slate-900 p-6">
+          <section className="w-full rounded-xl border border-slate-800 bg-card p-6">
             <h1 className="text-2xl font-bold">
               {view === "messages" ? "Message Center" : "Account"}
             </h1>
@@ -998,7 +1091,7 @@ function ManagerDashboard() {
 function SectionLoading({ label }: { label: string }) {
   return (
     <div
-      className="rounded-xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-400"
+      className="rounded-xl border border-slate-800 bg-card p-6 text-sm text-slate-400"
       role="status"
     >
       Loading {label.toLowerCase()}…

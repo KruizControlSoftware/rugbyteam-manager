@@ -1,3 +1,4 @@
+import { useRecovery } from "@/components/RecoveryProvider";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -14,6 +15,7 @@ import { signOut } from "aws-amplify/auth";
 import { LogOut } from "lucide-react";
 
 export function OnboardingLogout({ beforeLogout }: { beforeLogout?: () => Promise<void> }) {
+  const recover = useRecovery();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -32,8 +34,11 @@ export function OnboardingLogout({ beforeLogout }: { beforeLogout?: () => Promis
       }
       await signOut();
       window.location.replace("/auth");
-    } catch {
+    } catch (error) {
       setBusy(false);
+      if (recover(error, logout)) {
+        return;
+      }
       setFailed(true);
     }
   }

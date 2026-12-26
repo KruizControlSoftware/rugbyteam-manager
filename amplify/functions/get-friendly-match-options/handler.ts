@@ -1,8 +1,10 @@
+import { readOpponentLineup } from "../shared/match-availability";
+import { listGlobalRankings } from "../shared/list-global-rankings";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import { env } from "$amplify/env/get-friendly-match-options";
-import { listLiveMatchParticipantIds } from "../shared/list-live-match-participants";
+import { listUnavailableParticipants } from "../shared/list-live-match-participants";
 import type { Schema } from "../../data/resource";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
@@ -12,12 +14,6 @@ const client = generateClient<Schema>();
 interface RankedOpponent {
   teamName: string;
   ranking: number;
-}
-
-interface CompactLineupPlayer {
-  name: string;
-  position: string;
-  lineupSlot: number;
 }
 
 async function assertOwnProfile(managerProfileId: string, ownerSub: string) {
@@ -36,9 +32,18 @@ async function assertOwnProfile(managerProfileId: string, ownerSub: string) {
   return profile;
 }
 
-export const handler: Schema["getFriendlyMatchOptions"]["functionHandler"] = async (event) => {
+type Handler = Schema["getFriendlyMatchOptions"]["functionHandler"];
+export const handler = (async (event: {
+  arguments: Parameters<Handler>[0]["arguments"];
+  identity?: unknown;
+}) => {
   const identity = event.identity;
-  if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
+  if (
+    !identity ||
+    typeof identity !== "object" ||
+    !("sub" in identity) ||
+    typeof identity.sub !== "string"
+  ) {
     throw new Error("Unauthorized");
   }
   const managerProfileId = String(event.arguments.managerProfileId ?? "");
@@ -49,14 +54,26 @@ export const handler: Schema["getFriendlyMatchOptions"]["functionHandler"] = asy
   if (mode !== "friendly" && mode !== "challenge") {
     throw new Error("A valid match opponent mode is required.");
   }
-  await assertOwnProfile(managerProfileId, identity.sub);
+  const profile = await assertOwnProfile(managerProfileId, identity.sub);
+  const now = new Date();
+  if (
+    !profile.isSquadInitialized ||
+    profile.deletionDate ||
+    profile.deletionStartedAt ||
+    (mode === "challenge" && now.getUTCDay() !== 0)
+  ) {
+    throw new Error("This match type is not available today.");
+  }
 
   const { data: requesterRanking, errors: requesterRankingErrors } =
     await client.models.GlobalRanking.get({ id: managerProfileId });
   if (requesterRankingErrors?.length) {
     throw new Error(requesterRankingErrors[0]?.message ?? "Could not load your ranking.");
   }
-  const liveParticipantIds = await listLiveMatchParticipantIds(client);
+  const busy = await listUnavailableParticipants(client, now);
+  if (busy.has(managerProfileId)) {
+    throw new Error("Your team already has a match today.");
+  }
 
   const ranking = event.arguments.ranking;
   if (typeof ranking === "number") {
@@ -98,8 +115,8 @@ export const handler: Schema["getFriendlyMatchOptions"]["functionHandler"] = asy
     if (!opponent || !opponent.isSquadInitialized || opponent.deletionStartedAt) {
       throw new Error("That team is no longer available for this match.");
     }
-    if (liveParticipantIds.has(selectedTeamId)) {
-      throw new Error("this player is currently already playing another match.");
+    if (busy.has(selectedTeamId)) {
+      throw new Error("That team is unavailable today. Refresh the opponent list.");
     }
     if (
       event.arguments.expectedTeamName &&
@@ -108,32 +125,11 @@ export const handler: Schema["getFriendlyMatchOptions"]["functionHandler"] = asy
       throw new Error("The team ranking changed. Refresh the opponent list and try again.");
     }
 
-    const players = await client.models.Player.listPlayersByManagerProfileId({
-      managerProfileId: selectedTeamId,
-      limit: 100,
-    });
-    if (players.errors?.length) {
-      throw new Error(players.errors[0]?.message ?? "Could not load the selected team's lineup.");
-    }
-    const lineup: Array<CompactLineupPlayer> = players.data
-      .filter(
-        (player) =>
-          player.status === "active" &&
-          typeof player.lineupSlot === "number" &&
-          player.lineupSlot >= 1 &&
-          player.lineupSlot <= 25,
-      )
-      .map((player) => ({
-        name: String(player.name),
-        position: String(player.positionGroup),
-        lineupSlot: Number(player.lineupSlot),
-      }))
-      .sort((left, right) => left.lineupSlot - right.lineupSlot);
-
+    const lineup = await readOpponentLineup(client, selectedTeamId, "preview");
     return {
       kind: "preview",
       teamName: String(opponent.teamName),
-      division: Number(opponent.leagueLevel ?? 1),
+      division: Number(opponent.division ?? 1),
       botControlled: Boolean(opponent.deletionDate),
       lineup,
     };
@@ -162,7 +158,7 @@ export const handler: Schema["getFriendlyMatchOptions"]["functionHandler"] = asy
           if (
             !teamId ||
             teamId === managerProfileId ||
-            liveParticipantIds.has(teamId) ||
+            busy.has(teamId) ||
             !Number.isInteger(teamRanking)
           ) {
             return null;
@@ -187,31 +183,13 @@ export const handler: Schema["getFriendlyMatchOptions"]["functionHandler"] = asy
     return { kind: "teams", teams: teams.slice(0, 5) };
   }
 
-  const rankings: Array<{ teamId: string; ranking: number }> = [];
-  let nextToken: string | null | undefined;
-  do {
-    const page = await client.models.GlobalRanking.listGlobalRankingsByGlobalRankingPartition({
-      globalRankingPartition: "GLOBAL",
-      nextToken,
-    });
-    if (page.errors?.length) {
-      throw new Error(page.errors[0]?.message ?? "Could not load ranked teams.");
-    }
-    rankings.push(
-      ...page.data.flatMap((item) =>
-        typeof item.teamId === "string" && typeof item.ranking === "number"
-          ? [{ teamId: item.teamId, ranking: item.ranking }]
-          : [],
-      ),
-    );
-    nextToken = page.nextToken;
-  } while (nextToken);
+  const rankings = await listGlobalRankings(client, "Could not load ranked teams.");
 
   const teams: Array<RankedOpponent> = [];
   const otherIds = new Set<string>();
   for (const item of rankings) {
     if (item.teamId !== managerProfileId) {
-      if (!liveParticipantIds.has(item.teamId)) {
+      if (!busy.has(item.teamId)) {
         otherIds.add(item.teamId);
       }
     }
@@ -242,4 +220,4 @@ export const handler: Schema["getFriendlyMatchOptions"]["functionHandler"] = asy
   }
 
   return { kind: "teams", teams: teams.sort((left, right) => left.ranking - right.ranking) };
-};
+}) satisfies Handler;

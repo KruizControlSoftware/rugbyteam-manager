@@ -1,6 +1,13 @@
+import { assertServiceResult } from "@/lib/manager-data";
+import { useDashboardDraft } from "@/lib/use-dashboard-draft";
+import { useDashboardWrite } from "./DashboardRefresh";
+import { useRecovery } from "@/components/RecoveryProvider";
+import { aliasTakenMessage, clubFormSchema } from "@/lib/club-validation";
+import { ValidatedField } from "@/components/ui/validated-field";
 import { useMemo, useRef, useState } from "react";
 import { fetchAuthSession, getCurrentUser } from "aws-amplify/auth";
 import { uploadData } from "aws-amplify/storage";
+import { z } from "zod";
 import { X } from "lucide-react";
 import { normalizeKitColor, SupportedLanguageSchema } from "@rugbyteam-manager/schemas";
 import type { SupportedLanguage } from "@rugbyteam-manager/schemas";
@@ -68,19 +75,38 @@ interface UserProfileViewProps {
 }
 
 export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserProfileViewProps) {
-  const [alias, setAlias] = useState(profile.alias);
-  const [teamName, setTeamName] = useState(profile.teamName);
-  const [jerseyColor, setJerseyColor] = useState(() => normalizeKitColor(profile.jerseyColor));
-  const [shortsColor, setShortsColor] = useState(() => normalizeKitColor(profile.shortsColor));
-  const [nationality, setNationality] = useState(profile.nationality);
-  const [preferredLanguage, setPreferredLanguage] = useState(profile.preferredLanguage);
-  const [avatarBlob, setAvatarBlob] = useState<Blob | null>(null);
+  const [alias, setAlias] = useDashboardDraft(profile.alias);
+  const [teamName, setTeamName] = useDashboardDraft(profile.teamName);
+  const [jerseyColor, setJerseyColor] = useDashboardDraft(normalizeKitColor(profile.jerseyColor));
+  const [shortsColor, setShortsColor] = useDashboardDraft(normalizeKitColor(profile.shortsColor));
+  const [nationality, setNationality] = useDashboardDraft(profile.nationality);
+  const [preferredLanguage, setPreferredLanguage] = useDashboardDraft(profile.preferredLanguage);
+  const [avatarPreview, setAvatarPreview] = useState<{ image: Blob; previousKey?: string } | null>(
+    null,
+  );
+  const avatarBlob =
+    avatarPreview && avatarPreview.previousKey === profile.avatarKey ? avatarPreview.image : null;
   const avatarPreviewRef = useAvatarPreview(avatarBlob, profile.avatarUrl);
+  const [attempt, setAttempt] = useState(0);
+  const [aliasError, setAliasError] = useState<string>();
+  const [avatarError, setAvatarError] = useState<string>();
+  const [avatarAttempt, setAvatarAttempt] = useState(0);
+  const details = {
+    alias: alias.trim(),
+    teamName: teamName.trim(),
+    nationality,
+    preferredLanguage,
+  };
+  const validation = clubFormSchema.safeParse(details);
+  const errorsByField =
+    attempt && validation.error ? z.flattenError(validation.error).fieldErrors : undefined;
   const [isSaving, setIsSaving] = useState(false);
   const [isSavingAvatar, setIsSavingAvatar] = useState(false);
+  const recover = useRecovery();
   const [error, setError] = useState<string | null>(null);
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const [isSchedulingDeletion, setIsSchedulingDeletion] = useState(false);
+  useDashboardWrite(isSaving || isSavingAvatar || isSchedulingDeletion);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const avatarOperationInFlightRef = useRef(false);
@@ -116,8 +142,13 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
     if (avatarOperationInFlightRef.current || isSavingAvatar || isSaving) {
       return;
     }
+    setAvatarAttempt((count) => count + 1);
+    setAvatarError(undefined);
     if (!file.type.startsWith("image/")) {
-      setError("Please select a valid image file.");
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+      setAvatarError("Please select a valid image file.");
       return;
     }
     avatarOperationInFlightRef.current = true;
@@ -129,9 +160,15 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
       const currentUser = await getCurrentUser();
       const session = await fetchAuthSession();
       if (!session.identityId) {
-        throw new Error("Could not determine the authenticated storage identity.");
+        setError("We could not finish updating your avatar. Please try again later.");
+        return;
       }
-      resizedAvatar = await resizeImageTo128Jpeg(file);
+      try {
+        resizedAvatar = await resizeImageTo128Jpeg(file);
+      } catch {
+        setAvatarError("Could not read the avatar. Please choose another image.");
+        return;
+      }
       uploadedAvatarKey = `avatar-staging/${session.identityId}/${currentUser.userId}/avatar-${crypto.randomUUID()}.jpg`;
       await uploadData({
         path: uploadedAvatarKey,
@@ -143,12 +180,10 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
         managerProfileId: profile.id,
         avatarKey: uploadedAvatarKey,
       });
-      if (errors?.length || data !== true) {
-        throw new Error(errors?.[0]?.message ?? "Avatar save failed.");
-      }
-      setAvatarBlob(resizedAvatar);
+      assertServiceResult(errors, "Avatar save failed.", data === true);
+      setAvatarPreview({ image: resizedAvatar, previousKey: profile.avatarKey });
       window.dispatchEvent(new Event("profile-avatar-updated"));
-    } catch {
+    } catch (error) {
       let avatarWasPersisted = false;
       if (uploadedAvatarKey) {
         try {
@@ -164,8 +199,12 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
         }
       }
       if (avatarWasPersisted && resizedAvatar) {
-        setAvatarBlob(resizedAvatar);
+        setAvatarPreview({ image: resizedAvatar, previousKey: profile.avatarKey });
         window.dispatchEvent(new Event("profile-avatar-updated"));
+        return;
+      }
+      if (recover(error)) {
+        return;
       }
       setError("We could not finish updating your avatar. Please try again later.");
     } finally {
@@ -186,26 +225,32 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
       onClose();
       return;
     }
+    setAttempt((count) => count + 1);
+    if (!validation.success || aliasError) {
+      return;
+    }
     setIsSaving(true);
     try {
       const client = await loadAmplifyDataClient();
       const updateInput = {
         managerProfileId: profile.id,
-        alias: alias.trim(),
-        teamName: teamName.trim(),
+        ...details,
         jerseyColor,
         shortsColor,
-        nationality,
-        preferredLanguage,
       };
       const { data, errors } = await client.mutations.updateUserProfile(updateInput);
-      if (errors?.length || data !== true) {
-        throw new Error(errors?.[0]?.message ?? "Could not save your profile.");
-      }
+      assertServiceResult(errors, "Could not save your profile.", data === true);
 
       onClose();
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : "Could not save your profile.");
+      if (saveError instanceof Error && saveError.message.includes(aliasTakenMessage)) {
+        setAliasError(aliasTakenMessage);
+      } else {
+        if (recover(saveError, saveAndClose)) {
+          return;
+        }
+        setError(saveError instanceof Error ? saveError.message : "Could not save your profile.");
+      }
     } finally {
       setIsSaving(false);
     }
@@ -220,13 +265,14 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
         managerProfileId: profile.id,
         confirmationAlias: profile.alias,
       });
-      if (errors?.length || typeof data !== "string") {
-        throw new Error(errors?.[0]?.message ?? "Could not schedule account deletion.");
-      }
+      assertServiceResult(errors, "Could not schedule account deletion.", typeof data === "string");
       window.dispatchEvent(new CustomEvent("rugbyteam:profile-deletion-date", { detail: data }));
       setIsDeleteDialogOpen(false);
       onDeletionScheduled();
     } catch (scheduleError) {
+      if (recover(scheduleError)) {
+        return;
+      }
       setError(
         scheduleError instanceof Error
           ? scheduleError.message
@@ -265,25 +311,32 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto grid w-full max-w-5xl gap-6 p-4 pb-8 sm:p-8 lg:grid-cols-[minmax(0,1fr)_auto]">
+        <div className="mx-auto grid w-full max-w-5xl gap-6 px-4 pt-section pb-10 sm:px-8 lg:grid-cols-[minmax(0,1fr)_auto]">
           <div className="grid content-start gap-5 sm:grid-cols-2">
             <div className="space-y-2">
               <Label htmlFor="user-profile-alias">Alias</Label>
-              <Input
-                id="user-profile-alias"
-                value={alias}
-                disabled={isSaving || isSavingAvatar}
-                onChange={(event) => setAlias(event.currentTarget.value)}
-              />
+              <ValidatedField message={errorsByField?.alias?.[0] ?? aliasError} attempt={attempt}>
+                <Input
+                  id="user-profile-alias"
+                  value={alias}
+                  disabled={isSaving || isSavingAvatar}
+                  onChange={(event) => {
+                    setAliasError(undefined);
+                    setAlias(event.currentTarget.value);
+                  }}
+                />
+              </ValidatedField>
             </div>
             <div className="space-y-2">
               <Label htmlFor="user-profile-team">Team</Label>
-              <Input
-                id="user-profile-team"
-                value={teamName}
-                disabled={isSaving || isSavingAvatar}
-                onChange={(event) => setTeamName(event.currentTarget.value)}
-              />
+              <ValidatedField message={errorsByField?.teamName?.[0]} attempt={attempt}>
+                <Input
+                  id="user-profile-team"
+                  value={teamName}
+                  disabled={isSaving || isSavingAvatar}
+                  onChange={(event) => setTeamName(event.currentTarget.value)}
+                />
+              </ValidatedField>
             </div>
             <div className="space-y-2">
               <Label htmlFor="user-profile-nationality">Nationality</Label>
@@ -292,9 +345,11 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
                 disabled={isSaving || isSavingAvatar}
                 onValueChange={setNationality}
               >
-                <SelectTrigger id="user-profile-nationality" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
+                <ValidatedField message={errorsByField?.nationality?.[0]} attempt={attempt}>
+                  <SelectTrigger id="user-profile-nationality" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                </ValidatedField>
                 <SelectContent>
                   {NATIONALITY_OPTIONS.map((option) => (
                     <SelectItem key={option.code} value={option.code}>
@@ -316,9 +371,11 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
                   }
                 }}
               >
-                <SelectTrigger id="user-profile-language" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
+                <ValidatedField message={errorsByField?.preferredLanguage?.[0]} attempt={attempt}>
+                  <SelectTrigger id="user-profile-language" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                </ValidatedField>
                 <SelectContent>
                   {LANGUAGE_OPTIONS.map((option) => (
                     <SelectItem key={option.code} value={option.code}>
@@ -330,7 +387,7 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
             </div>
             <section
               aria-labelledby="user-profile-kit-heading"
-              className="space-y-4 rounded-lg border border-slate-800 bg-slate-900 p-4 sm:col-span-2"
+              className="space-y-4 rounded-lg border border-slate-800 bg-card p-4 sm:col-span-2"
             >
               <div>
                 <h3 id="user-profile-kit-heading" className="font-medium text-slate-100">
@@ -348,7 +405,7 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
                 disabled={isSaving || isSavingAvatar}
               />
             </section>
-            <div className="flex items-center gap-4 rounded-lg border border-slate-800 bg-slate-900 p-4 sm:col-span-2">
+            <div className="flex items-center gap-4 rounded-lg border border-slate-800 bg-card p-4 sm:col-span-2">
               <img
                 ref={avatarPreviewRef}
                 src={profile.avatarUrl}
@@ -359,15 +416,17 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
               />
               <div className="min-w-0 space-y-2">
                 <Label htmlFor="user-profile-avatar">Avatar</Label>
-                <Input
-                  ref={fileInputRef}
-                  id="user-profile-avatar"
-                  type="file"
-                  accept="image/*"
-                  className="max-w-full text-xs"
-                  disabled={isSaving || isSavingAvatar}
-                  onChange={(event) => void chooseAvatar(event.currentTarget.files?.[0])}
-                />
+                <ValidatedField message={avatarError} attempt={avatarAttempt}>
+                  <Input
+                    ref={fileInputRef}
+                    id="user-profile-avatar"
+                    type="file"
+                    accept="image/*"
+                    className="max-w-full text-xs"
+                    disabled={isSaving || isSavingAvatar}
+                    onChange={(event) => void chooseAvatar(event.currentTarget.files?.[0])}
+                  />
+                </ValidatedField>
                 <p className="text-xs text-slate-400">
                   Images are cropped to a square and saved as a small JPEG.
                 </p>
@@ -402,7 +461,7 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
           <DialogHeader>
             <DialogTitle>Please Confirm Deletion</DialogTitle>
             <DialogDescription className="text-slate-200">
-              Do you really want to delete your Rugby Team Manager account?
+              Do you really want to delete your Robo-Rugby Manager account?
             </DialogDescription>
             <p className="text-xs text-slate-400">
               You will have two finished seasons the time to cancel this decision...

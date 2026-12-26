@@ -1,10 +1,11 @@
+import { getGmtWeekStartDate } from "@rugbyteam-manager/schemas";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import { SFNClient } from "@aws-sdk/client-sfn";
 import { env } from "$amplify/env/claim-friendly-match";
 import { startAdHocMatch } from "../shared/start-ad-hoc-match";
-import { listLiveMatchParticipantIds } from "../shared/list-live-match-participants";
+import { assertFreeMatchDay, readOpponentLineup } from "../shared/match-availability";
 import type { Schema } from "../../data/resource";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
@@ -23,7 +24,7 @@ async function ensureClaimMatchStarted(
     matchPartition: "GLOBAL",
     seasonMonth: now.toISOString().slice(0, 7),
     competitionType: "friendly",
-    leagueLevel: null,
+    division: null,
     cupLevel: null,
     cupRound: null,
     matchDateGmt: now.toISOString().slice(0, 10),
@@ -67,18 +68,6 @@ interface FriendlyClaim {
   botControlled: boolean;
   seed: number;
   status: "claimed" | "played";
-}
-
-interface CompactLineupPlayer {
-  name: string;
-  position: string;
-  lineupSlot: number;
-}
-
-function currentGmtWeek(date = new Date()) {
-  const monday = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
-  monday.setUTCDate(monday.getUTCDate() - ((monday.getUTCDay() + 6) % 7));
-  return monday.toISOString().slice(0, 10);
 }
 
 function isFriendlyClaim(value: unknown): value is FriendlyClaim {
@@ -167,31 +156,7 @@ async function getClaimPreview(
   count: number,
   alreadyClaimed: boolean,
 ) {
-  let lineup: Array<CompactLineupPlayer> = [];
-  // Keep the claim recoverable if the opponent disappears or a lineup read fails.
-  const { data: opponent } = await client.models.ManagerProfile.get({ id: claim.opponentTeamId });
-  if (opponent?.isSquadInitialized && !opponent.deletionStartedAt) {
-    const players = await client.models.Player.listPlayersByManagerProfileId({
-      managerProfileId: claim.opponentTeamId,
-      limit: 100,
-    });
-    if (!players.errors?.length) {
-      lineup = players.data
-        .filter(
-          (player) =>
-            player.status === "active" &&
-            typeof player.lineupSlot === "number" &&
-            player.lineupSlot >= 1 &&
-            player.lineupSlot <= 25,
-        )
-        .map((player) => ({
-          name: String(player.name),
-          position: String(player.positionGroup),
-          lineupSlot: Number(player.lineupSlot),
-        }))
-        .sort((left, right) => left.lineupSlot - right.lineupSlot);
-    }
-  }
+  const lineup = await readOpponentLineup(client, claim.opponentTeamId, "claim");
   return {
     kind: "claim",
     matchId: `friendly-${managerProfileId}-${week}-${claim.slot}`,
@@ -249,9 +214,18 @@ function profileUpdateCondition(
   };
 }
 
-export const handler: Schema["claimFriendlyMatch"]["functionHandler"] = async (event) => {
+type Handler = Schema["claimFriendlyMatch"]["functionHandler"];
+export const handler = (async (event: {
+  arguments: Parameters<Handler>[0]["arguments"];
+  identity?: unknown;
+}) => {
   const identity = event.identity;
-  if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
+  if (
+    !identity ||
+    typeof identity !== "object" ||
+    !("sub" in identity) ||
+    typeof identity.sub !== "string"
+  ) {
     throw new Error("Unauthorized");
   }
   const managerProfileId = String(event.arguments.managerProfileId ?? "");
@@ -282,11 +256,16 @@ export const handler: Schema["claimFriendlyMatch"]["functionHandler"] = async (e
   ) {
     throw new Error("Not authorized to claim a friendly match.");
   }
-  if (profile.deletionStartedAt || (action === "claim" && profile.deletionDate)) {
+  if (
+    profile.deletionStartedAt ||
+    (action === "claim" && (profile.deletionDate || !profile.isSquadInitialized))
+  ) {
     throw new Error("This profile cannot start or resume a friendly match.");
   }
 
-  const week = currentGmtWeek();
+  const now = new Date();
+  const week = getGmtWeekStartDate(now);
+  const todayGmt = now.toISOString().slice(0, 10);
   const storedWeek = readWeekField(profile.friendlyMatchGmtWeek);
   const claims =
     storedWeek === week ? readClaims(readClaimsField(profile.friendlyMatchClaimsJson)) : [];
@@ -409,9 +388,7 @@ export const handler: Schema["claimFriendlyMatch"]["functionHandler"] = async (e
   ) {
     throw new Error("That team is no longer available. Refresh and try again.");
   }
-  if ((await listLiveMatchParticipantIds(client)).has(opponentTeamId)) {
-    throw new Error("this player is currently already playing another match.");
-  }
+  await assertFreeMatchDay(client, managerProfileId, opponentTeamId, todayGmt);
 
   const seedValues = new Uint32Array(1);
   crypto.getRandomValues(seedValues);
@@ -423,7 +400,7 @@ export const handler: Schema["claimFriendlyMatch"]["functionHandler"] = async (e
     opponentTeamId,
     teamName: String(opponent.teamName),
     ranking,
-    division: Number(opponent.leagueLevel ?? 1),
+    division: Number(opponent.division ?? 1),
     botControlled: Boolean(opponent.deletionDate),
     seed: (seedValues[0] % 2_147_483_646) + 1,
     status: "claimed",
@@ -475,4 +452,4 @@ export const handler: Schema["claimFriendlyMatch"]["functionHandler"] = async (e
     return getClaimPreview(managerProfileId, winner, week, latestClaims.length, true);
   }
   throw new Error(result.errors[0]?.message ?? "Could not claim the friendly-match slot.");
-};
+}) satisfies Handler;

@@ -831,7 +831,7 @@ export function canFitInCell(
 export interface AttributePreviewBar {
   key: string;
   label: string;
-  currentValue: number; // Green bar
+  currentValue: number; // Current rating, coloured by attribute and value
   priorUnappliedGain: number; // Blue bar (from earlier unprocessed days in the week)
   thisExerciseDelta: number; // Yellow bar (from hovered exercise)
   max: number;

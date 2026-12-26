@@ -1,3 +1,4 @@
+import { deleteMatchSessionData } from "../shared/match-cleanup";
 import { DeleteObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
@@ -273,64 +274,7 @@ async function deleteMatchAndSimulation(matchId: string): Promise<void> {
       `Match ${matchId} is still live; profile cleanup must retry after it finishes.`,
     );
   }
-  const { data: session, errors: sessionErrors } = await client.models.MatchSession.get({
-    id: matchId,
-  });
-  if (sessionErrors?.length) {
-    throw new Error(sessionErrors[0]?.message ?? `Could not read match session ${matchId}.`);
-  }
-  if (session) {
-    const deletedSession = await client.models.MatchSession.delete({ id: matchId });
-    if (deletedSession.errors?.length) {
-      throw new Error(
-        deletedSession.errors[0]?.message ?? `Could not delete match session ${matchId}.`,
-      );
-    }
-  }
-  for (const [label, fetchPage] of [
-    [
-      "live event",
-      (nextToken?: string) =>
-        client.models.MatchLiveEvent.listMatchLiveEventsByMatchAndSequence({
-          matchId,
-          limit: 100,
-          nextToken,
-        }),
-    ],
-    [
-      "command",
-      (nextToken?: string) =>
-        client.models.MatchCommand.listMatchCommandsByMatchAndTime({
-          matchId,
-          limit: 100,
-          nextToken,
-        }),
-    ],
-  ] as const) {
-    let nextToken: string | undefined;
-    const seenTokens = new Set<string>();
-    do {
-      const page = await fetchPage(nextToken);
-      if (page.errors?.length) {
-        throw new Error(page.errors[0]?.message ?? `Could not list match ${label}s ${matchId}.`);
-      }
-      for (const item of page.data) {
-        const deleted = await (label === "live event"
-          ? client.models.MatchLiveEvent.delete({ id: String(item.id) })
-          : client.models.MatchCommand.delete({ id: String(item.id) }));
-        if (deleted.errors?.length) {
-          throw new Error(deleted.errors[0]?.message ?? `Could not delete match ${label}.`);
-        }
-      }
-      nextToken = page.nextToken ?? undefined;
-      if (nextToken && seenTokens.has(nextToken)) {
-        throw new Error(`The match ${label} cleanup query repeated a continuation token.`);
-      }
-      if (nextToken) {
-        seenTokens.add(nextToken);
-      }
-    } while (nextToken);
-  }
+  await deleteMatchSessionData(client, matchId);
 
   const { data: simulation, errors: simulationErrors } = await client.models.MatchSimulation.get({
     id: matchId,
@@ -647,6 +591,65 @@ async function scrubSeasonArchives(managerProfileId: string): Promise<void> {
   );
 }
 
+async function cleanUpClaimedProfile(
+  managerProfileId: string,
+  ownerSub: string,
+  deletionRun: Schema["ProfileDeletionRun"]["type"],
+  profileExists: boolean,
+) {
+  const avatarKey = typeof deletionRun.avatarKey === "string" ? deletionRun.avatarKey : undefined;
+  const avatarCleanupKey =
+    typeof deletionRun.avatarCleanupKey === "string" ? deletionRun.avatarCleanupKey : undefined;
+  const avatarKeysToDelete = [avatarKey, avatarCleanupKey].filter(
+    (key): key is string => typeof key === "string",
+  );
+  for (const key of avatarKeysToDelete) {
+    if (!isSafeAvatarKey(key, ownerSub)) {
+      throw new Error("A saved avatar key is not owned by this manager and was not deleted.");
+    }
+  }
+
+  // Remove the profile's matches while the profile row still exists. This
+  // checks for live matches first and leaves the profile available to the
+  // running match engine if cleanup must retry after that match completes.
+  await deleteTeamMatches(managerProfileId);
+
+  // The deletionStartedAt marker already fences ad-hoc challenge mutations.
+  // The journal preserves retry authorization after this write barrier.
+  // The daily challenge idempotency claim is stored on ManagerProfile, so this
+  // deletion also removes that claim without a separate challenge-table sweep.
+  if (profileExists) {
+    const deletedProfile = await client.models.ManagerProfile.delete({ id: managerProfileId });
+    if (deletedProfile.errors?.length) {
+      throw new Error(deletedProfile.errors[0]?.message ?? "Could not delete the manager profile.");
+    }
+  }
+
+  await deleteProfileRows(managerProfileId);
+  await deleteTeamStandings(managerProfileId);
+  const deletedRanking = await client.models.GlobalRanking.delete({ id: managerProfileId });
+  if (deletedRanking.errors?.length) {
+    throw new Error(
+      deletedRanking.errors[0]?.message ?? "Could not remove the team's global ranking.",
+    );
+  }
+  await scrubChallengeReferences(managerProfileId);
+
+  for (const key of new Set(avatarKeysToDelete)) {
+    await s3Client.send(new DeleteObjectCommand({ Bucket: env.AVATAR_BUCKET_NAME, Key: key }));
+  }
+
+  // Remove archive references after the profile is gone so any archive written
+  // by a rollover already in progress is included in this cleanup pass.
+  await scrubSeasonArchives(managerProfileId);
+  const deletedRun = await client.models.ProfileDeletionRun.delete({ id: managerProfileId });
+  if (deletedRun.errors?.length) {
+    throw new Error(
+      deletedRun.errors[0]?.message ?? "Could not finish the profile deletion journal.",
+    );
+  }
+}
+
 export const handler = async (event: unknown): Promise<"completed" | "busy" | "not-due"> => {
   if (
     !event ||
@@ -742,59 +745,7 @@ export const handler = async (event: unknown): Promise<"completed" | "busy" | "n
   }
 
   try {
-    const avatarKey = typeof deletionRun.avatarKey === "string" ? deletionRun.avatarKey : undefined;
-    const avatarCleanupKey =
-      typeof deletionRun.avatarCleanupKey === "string" ? deletionRun.avatarCleanupKey : undefined;
-    const avatarKeysToDelete = [avatarKey, avatarCleanupKey].filter(
-      (key): key is string => typeof key === "string",
-    );
-    for (const key of avatarKeysToDelete) {
-      if (!isSafeAvatarKey(key, ownerSub)) {
-        throw new Error("A saved avatar key is not owned by this manager and was not deleted.");
-      }
-    }
-
-    // Remove the profile's matches while the profile row still exists. This
-    // checks for live matches first and leaves the profile available to the
-    // running match engine if cleanup must retry after that match completes.
-    await deleteTeamMatches(managerProfileId);
-
-    // The deletionStartedAt marker already fences ad-hoc challenge mutations.
-    // The journal preserves retry authorization after this write barrier.
-    // The daily challenge idempotency claim is stored on ManagerProfile, so this
-    // deletion also removes that claim without a separate challenge-table sweep.
-    if (profile) {
-      const deletedProfile = await client.models.ManagerProfile.delete({ id: managerProfileId });
-      if (deletedProfile.errors?.length) {
-        throw new Error(
-          deletedProfile.errors[0]?.message ?? "Could not delete the manager profile.",
-        );
-      }
-    }
-
-    await deleteProfileRows(managerProfileId);
-    await deleteTeamStandings(managerProfileId);
-    const deletedRanking = await client.models.GlobalRanking.delete({ id: managerProfileId });
-    if (deletedRanking.errors?.length) {
-      throw new Error(
-        deletedRanking.errors[0]?.message ?? "Could not remove the team's global ranking.",
-      );
-    }
-    await scrubChallengeReferences(managerProfileId);
-
-    for (const key of new Set(avatarKeysToDelete)) {
-      await s3Client.send(new DeleteObjectCommand({ Bucket: env.AVATAR_BUCKET_NAME, Key: key }));
-    }
-
-    // Remove archive references after the profile is gone so any archive written
-    // by a rollover already in progress is included in this cleanup pass.
-    await scrubSeasonArchives(managerProfileId);
-    const deletedRun = await client.models.ProfileDeletionRun.delete({ id: managerProfileId });
-    if (deletedRun.errors?.length) {
-      throw new Error(
-        deletedRun.errors[0]?.message ?? "Could not finish the profile deletion journal.",
-      );
-    }
+    await cleanUpClaimedProfile(managerProfileId, ownerSub, deletionRun, Boolean(profile));
     return "completed";
   } catch (error) {
     try {

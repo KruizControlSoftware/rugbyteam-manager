@@ -4,10 +4,10 @@ import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtim
 import {
   DEFAULT_MATCH_TIME_GMT,
   PositionGroupSchema,
+  botClubName,
   generateBotRosterFromHumanBounds,
   generateFirstUserCupFixtures,
   generateLeagueDoubleRoundRobin,
-  getRemainingSaturdaysInMonth,
   getSeasonCalendarDates,
   hasRemainingSeasonDates,
   pickHighestPlacedBotId,
@@ -19,7 +19,7 @@ import { listAllPages } from "../shared/list-all-pages";
 import { read } from "../shared/onboarding-store";
 import { prepareSquad, reserveDivision, activate } from "./admission";
 import { planTransfer } from "./transfer";
-import { matchIndexLevel, fixtureExpiryEpoch } from "../shared/match-index";
+import { matchIndexDivision, fixtureExpiryEpoch } from "../shared/match-index";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 
@@ -45,7 +45,7 @@ async function ensureFixture(fixture: ScheduledMatchFixture, existing: Map<strin
   const created = await client.models.Match.create({
     ...fixture,
     id,
-    leagueLevel: matchIndexLevel(fixture),
+    division: matchIndexDivision(fixture),
     expiresAt: fixtureExpiryEpoch(fixture.seasonMonth),
   });
   if (created.errors?.length || !created.data) {
@@ -106,7 +106,7 @@ export const handler = (async (event: {
 
   if (stored.lastMonthlyRolloverMonth?.S === seasonMonth) {
     // A previous client may have finished the season but lost its activation response.
-    return activate(stored, seasonMonth, Number(stored.leagueLevel.N), playerWrites);
+    return activate(stored, seasonMonth, Number(stored.division.N), playerWrites);
   }
 
   const [allProfiles, seasonBots, seasonMatches] = await Promise.all([
@@ -115,7 +115,7 @@ export const handler = (async (event: {
       "Could not load teams.",
     ),
     listAllPages(
-      (nextToken) => client.models.BotTeam.listBotsBySeasonAndLeague({ seasonMonth, nextToken }),
+      (nextToken) => client.models.BotTeam.listBotsBySeasonAndDivision({ seasonMonth, nextToken }),
       "Could not load season bots.",
     ),
     listAllPages(
@@ -135,8 +135,8 @@ export const handler = (async (event: {
   const seededBots = seasonBots.filter((bot) => bot.id.startsWith(botPrefix));
   const levels = [
     ...(stored.setupMonth?.S === seasonMonth ? [Number(stored.setupLevel.N)] : []),
-    ...managerFixtures.map((m) => (m.competitionType === "league" ? m.leagueLevel : m.cupLevel)),
-    ...seededBots.map((b) => b.leagueLevel),
+    ...managerFixtures.map((m) => (m.competitionType === "league" ? m.division : m.cupLevel)),
+    ...seededBots.map((b) => b.division),
   ];
   const resumeLevel = levels.length ? Number(levels[0]) : undefined;
   if (
@@ -164,28 +164,28 @@ export const handler = (async (event: {
     (p) => p.isSquadInitialized && String(p.id) !== managerProfileId,
   );
 
-  // Determine highest existing leagueLevel number (lowest division)
+  // Find the highest existing division number
   let maxExistingLevel = 0;
   for (const h of activeHumans) {
-    maxExistingLevel = Math.max(maxExistingLevel, Number(h.leagueLevel ?? 1));
+    maxExistingLevel = Math.max(maxExistingLevel, Number(h.division ?? 1));
   }
   for (const b of seasonBots) {
-    maxExistingLevel = Math.max(maxExistingLevel, Number(b.leagueLevel ?? 1));
+    maxExistingLevel = Math.max(maxExistingLevel, Number(b.division ?? 1));
   }
 
-  // Step 1: Search from lowest league level (highest number) up to Level 1 for a bot to replace
+  // Step 1: Search from lowest division (highest number) up to Level 1 for a bot to replace
   for (let lvl = resumeLevel ? 0 : maxExistingLevel; lvl >= 1; lvl -= 1) {
     // A legacy or newly reserved division is private until its first club activates.
-    if (!activeHumans.some((p) => p.leagueLevel === lvl)) {
+    if (!activeHumans.some((p) => p.division === lvl)) {
       continue;
     }
-    const botsInLvl = seasonBots.filter((b) => Number(b.leagueLevel ?? 1) === lvl);
+    const botsInLvl = seasonBots.filter((b) => Number(b.division ?? 1) === lvl);
     if (botsInLvl.length === 0) {
       continue;
     }
 
     const leagueMatchesInLvl = seasonMatches
-      .filter((m) => m.competitionType === "league" && Number(m.leagueLevel ?? 1) === lvl)
+      .filter((m) => m.competitionType === "league" && Number(m.division ?? 1) === lvl)
       .map((m) => ({
         homeTeamId: String(m.homeTeamId ?? ""),
         awayTeamId: String(m.awayTeamId ?? ""),
@@ -214,25 +214,24 @@ export const handler = (async (event: {
     return activate(stored, seasonMonth, lvl, playerWrites, transfer);
   }
 
-  const newLeagueLevel =
-    resumeLevel ?? (await reserveDivision(stored, seasonMonth, maxExistingLevel));
+  const newDivision = resumeLevel ?? (await reserveDivision(stored, seasonMonth, maxExistingLevel));
   if (!hasRemainingSeasonDates(year, month1To12, todayGmtDate)) {
-    return activate(stored, seasonMonth, newLeagueLevel, playerWrites);
+    return activate(stored, seasonMonth, newDivision, playerWrites);
   }
 
   // Use active (15 starters + 10 replacements) human players in this division. If
   // the division has fewer than two human clubs, extend the pool with lower divisions.
   const boundsProfiles = [
     ...activeHumans,
-    { ...profile, isSquadInitialized: true, leagueLevel: newLeagueLevel },
-  ].sort((a, b) => Number(a.leagueLevel ?? 1) - Number(b.leagueLevel ?? 1));
+    { ...profile, isSquadInitialized: true, division: newDivision },
+  ].sort((a, b) => Number(a.division ?? 1) - Number(b.division ?? 1));
   const targetDivisionHumans = boundsProfiles.filter(
-    (p) => Number(p.leagueLevel ?? 1) === newLeagueLevel,
+    (p) => Number(p.division ?? 1) === newDivision,
   );
   const selectedBoundsProfiles =
     targetDivisionHumans.length >= 2
       ? targetDivisionHumans
-      : boundsProfiles.filter((p) => Number(p.leagueLevel ?? 1) >= newLeagueLevel);
+      : boundsProfiles.filter((p) => Number(p.division ?? 1) >= newDivision);
   const allPlayers = (
     await Promise.all(
       selectedBoundsProfiles.map((p) =>
@@ -276,15 +275,17 @@ export const handler = (async (event: {
     });
 
   // Recover the original numeric seed order, independent of how pages were returned.
-  const divisionBots = seasonBots.filter((bot) => bot.leagueLevel === newLeagueLevel);
+  const divisionBots = seasonBots.filter((bot) => bot.division === newDivision);
   const byName = new Map(divisionBots.map((bot) => [bot.name, bot]));
-  const expectedNames = Array.from(
-    { length: 10 },
-    (_, i) => `Division ${newLeagueLevel} XV #${i + 1}`,
-  );
+  // Legacy fixture draws included the names in their seed. Finish interrupted
+  // legacy draws with their original names to preserve existing pairings.
+  const legacyNames = Array.from({ length: 10 }, (_, i) => `Division ${newDivision} XV #${i + 1}`);
+  const expectedNames = divisionBots.some((bot) => legacyNames.includes(String(bot.name)))
+    ? legacyNames
+    : legacyNames.map((_, i) => botClubName(seasonMonth, "league", newDivision, i + 1));
   if (
     resumeLevel &&
-    (activeHumans.some((p) => p.leagueLevel === newLeagueLevel) ||
+    (activeHumans.some((p) => p.division === newDivision) ||
       byName.size !== divisionBots.length ||
       divisionBots.some((b) => typeof b.name !== "string" || !expectedNames.includes(b.name)) ||
       (divisionBots.length !== 10 &&
@@ -307,7 +308,7 @@ export const handler = (async (event: {
     const { data: botRecord, errors: botErrors } = await client.models.BotTeam.create({
       id: botPrefix + i,
       seasonMonth,
-      leagueLevel: newLeagueLevel,
+      division: newDivision,
       name: botName,
       roster: JSON.stringify(roster),
       expiresAt: fixtureExpiryEpoch(seasonMonth),
@@ -317,7 +318,7 @@ export const handler = (async (event: {
       if (
         existing.errors?.length ||
         existing.data?.name !== botName ||
-        existing.data.leagueLevel !== newLeagueLevel
+        existing.data.division !== newDivision
       ) {
         throw new Error("Could not verify an existing bot team.");
       }
@@ -334,25 +335,25 @@ export const handler = (async (event: {
     preferredTimeGmt: humanPreferredTimeGmt,
   };
 
-  // Schedule remaining championship league workdays from todayGmtDate onward
-  const { workdays20 } = getSeasonCalendarDates(year, month1To12);
+  // Schedule only today and the remaining rounds of this division.
   const allLeagueFixtures = generateLeagueDoubleRoundRobin({
     seasonMonth,
-    leagueLevel: newLeagueLevel,
+    division: newDivision,
     teams: [humanTeam, ...createdBots],
-    workdays20,
   });
 
   const upcomingLeagueFixtures = allLeagueFixtures.filter((f) => f.matchDateGmt >= todayGmtDate);
 
-  // Schedule initial cup bracket for this new division based on remaining Saturdays
-  const remainingSaturdays = getRemainingSaturdaysInMonth(year, month1To12, todayGmtDate);
+  // Schedule initial cup bracket for this new division based on remaining cup dates
+  const remainingCupDates = getSeasonCalendarDates(year, month1To12).cupDates.filter(
+    (date) => date >= todayGmtDate,
+  );
 
   const cupFixtures = generateFirstUserCupFixtures({
     seasonMonth,
     humanTeam,
     botTeams: createdBots,
-    remainingSaturdays,
+    remainingCupDates,
   });
 
   const expected = new Set([...upcomingLeagueFixtures, ...cupFixtures].map(fixtureKey));
@@ -362,8 +363,8 @@ export const handler = (async (event: {
       continue;
     }
     const sameDivision =
-      (match.competitionType === "league" && match.leagueLevel === newLeagueLevel) ||
-      (match.competitionType === "cup" && match.cupLevel === newLeagueLevel);
+      (match.competitionType === "league" && match.division === newDivision) ||
+      (match.competitionType === "cup" && match.cupLevel === newDivision);
     if (!sameDivision) {
       continue;
     }
@@ -377,10 +378,10 @@ export const handler = (async (event: {
     await ensureFixture(fixture, existing);
   }
   for (const fixture of cupFixtures) {
-    await ensureFixture({ ...fixture, cupLevel: newLeagueLevel }, existing);
+    await ensureFixture({ ...fixture, cupLevel: newDivision }, existing);
   }
 
-  return activate(stored, seasonMonth, newLeagueLevel, playerWrites);
+  return activate(stored, seasonMonth, newDivision, playerWrites);
 }) satisfies Schema["initializeFirstSeason"]["functionHandler"];
 
 function getCallerSub(value: unknown): string | undefined {

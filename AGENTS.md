@@ -30,6 +30,45 @@ release. Add a tool name to select part of the graph. For example, run
 
 <!--VITE PLUS END-->
 
+## Navigation in every web view
+
+Tooltips must preserve the trigger's usual cursor. Never switch to a question-mark cursor for tooltip text, controls or icons.
+
+Keep all current and future views free of page footers and bottom navigation bars. Use the shared Header on the dashboard and its subviews. Keep Mail and Messages and the avatar visible alongside the hamburger on narrow screens. Keep onboarding free of dashboard navigation.
+
+Use AppMenu and AppMenuItem from components/ui/app-menu for dropdown actions and navigation. Use the shared Select or native select for field choices. Verify that clicking or tapping outside dismisses each open menu, Escape returns focus to its control, and switching menus takes one click. Keep dialog action rows usable.
+
+Use the shared Tabs, TabsList, TabsTrigger and TabsContent from components/ui/tabs for all tab bars, including nested views. Give each list an accessible name and keep the shared blue tab appearance and keyboard controls. Keep the tab bar flush against its panel with no gap or outer margin between them. Use ViewTitle from components/ui/view-title for standalone page headings. Keep the shared section spacing (0.75rem) below page titles, including above tab bars.
+
+Use Table from components/ui/table for horizontally scrollable lists, or wrap a native table in TableContainer from that module. Keep the first header and first column pinned unless the user explicitly requests otherwise. Leave room for other columns on phones, keep long names accessible and test scrolling to the far right. The match calendar pages through weekday columns and is not a list.
+
+## Ratings in every web view
+
+Use the shared RatingValue for numeric 0–100 ratings, RatingBadge for words and ratingColor for team skill bars from components/ui/rating. Pass the original attribute key so aggression uses its own thresholds. Use getRating from the shared schemas as the single source of labels and boundaries. Apply this to future views, including opponent ratings, without exposing private scores. Keep costs, gains, age, height and other non-rating quantities separate.
+
+For teammate synergy use usesSynergyColor(selected, mate) from lib/roster for both the Only Affected filter and badge colours. Use a monochrome RatingBadge for positions outside the selected player's list. Keep the same rating text and player name colours.
+
+In all current and future player views, pass the player or active draft template and attribute key to RatingValue. Use playerRatingStyle for bars and plain tooltip values. Zero stars use grey. For the bands 0–30, 31–59, 60–74 and 75–100 use rose, amber, sky blue and emerald respectively. One star uses lighter shades (200), two use regular shades (300) and three use the same shades as two with bold, underlined numbers. Use one star for every template-based attribute of a custom player without an applied template or position. Preserve the standard palette for CON, AGG, NRG and MOR. Keep roster player names free of underlines.
+
+Player attribute tooltips must include the priority word alongside the existing rating or description. Use the shared PriorityLabel from components/ui/rating for three stars (Crucial in red), two (Important in orange) and one (Niche in yellow). Omit labels for zero or unspecified priority and never render star symbols. RatingValue handles this automatically. Pass inTooltip for values inside an existing preview to avoid nested tooltips. Show a column-wide priority only if every displayed player shares it.
+
+Use RatingValue for player Constitution (CON), Aggression (AGG), Energy (NRG) and Morale (MOR) in every view. Show the coloured textual rating in the shared tooltip on the number and inline in existing previews using inTooltip. Compact icon previews can put the same getRating label below the value. These four attributes never show a template priority. Preserve the percent sign for energy and use the aggression key for its distinct scale. Training changes and costs are separate from player ratings.
+
+## Recovery in every web view
+
+Use the shared blocking recovery dialog for connection failures and stale data in all current and future views. The root route handles loader failures. For events and effects, call `const recover = useRecovery()` from `@/components/RecoveryProvider` at the component level. In the error handler, return when `recover(error, retry)` handles the failure. Preserve structured service errors in `Error.cause` so classification still works.
+
+- Use **Connection Error** with **Retry** when the user can safely repeat the interrupted operation. Preserve pending inputs and wait for an explicit click. A retry can itself encounter a conflict.
+- Use **Please Reload** with **Reload** when current data must be fetched again. Omit the retry callback for writes whose outcome is uncertain or that could duplicate an action. Never replay a destructive action automatically.
+- Use `RecoveryDialog` directly for a controlled draft flow. Keep the dialog blocking, with one action and no dismissal by Escape or outside click. Do not add independent reload buttons or inline sync warnings.
+- Keep field validation, eligibility messages and nonblocking background work separate. Test connection loss, stale data and recovery before shipping a new network-backed view.
+
+## Refresh on return to the dashboard
+
+Keep all current and future signed-in dashboard views under `DashboardRefresh`. Read saved data from the refreshed dashboard props. For independent queries, include `useDashboardRevision()` in the loading effect, bypass stale caches on return and ignore superseded responses. Use the shared activation listener without polling or relying on shared browser storage. Activation must only read data. Never replay mutations or start a match on return.
+
+Use `useDashboardWrite(busy)` during saves and `useDashboardDraft` for editable copies of saved fields. Preserve filters, tabs and unsaved edits. Use shared recovery for conflicting edits and interrupted reads. Test private windows, rapid switching, a concurrent save, and offline retry.
+
 ## Amplify sandbox validation
 
 For an explicitly authorized Frankfurt rugbytest deployment, use `vp run sandbox`.
@@ -116,6 +155,8 @@ Constraints for each level:
 <!-- END AWS Agent Toolkit rules -->
 
 ## Session checks and handoff
+
+Leave commits to the user by default. Only commit when the user explicitly requests it or when a commit is crucial to completing the requested task. Explain any such necessity first.
 
 The user requests an internet and AWS sign-in check before each new instruction or
 question. Follow the AWS skill lookup above first. Use a minimal read-only identity

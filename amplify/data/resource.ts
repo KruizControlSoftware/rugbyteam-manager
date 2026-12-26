@@ -70,8 +70,8 @@ const schema = a
         preferredLanguage: a.string().required(),
         // Chosen once during onboarding so future invitations never interrupt kickoff.
         squadState: a.string().default("inactive"),
-        previousLeagueLevel: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
-        previousLeagueLevelSeasonMonth: a
+        previousDivision: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
+        previousDivisionSeasonMonth: a
           .string()
           .authorization((allow) => [allow.owner().to(["read"])]),
         avatarKey: a.string().authorization((allow) => [allow.owner().to(["read"])]),
@@ -93,7 +93,7 @@ const schema = a
         currentTrainingDay: a.integer().default(1),
         lastProcessedGmtDate: a.string(), // e.g. '2026-12-13' (0:00 GMT daily check)
         lastDecayCheckedGmtDate: a.string(),
-        leagueLevel: a.integer().default(1), // 1 = Highest Tier
+        division: a.integer().default(1), // 1 = Highest Tier
         lastMonthlyRolloverMonth: a.string(), // e.g. '2026-12'
         preferredMatchTimeGmt: a.string().default("19:00"), // 'HH:mm' in 24h GMT
         pendingPreferredMatchTimeGmt: a
@@ -227,9 +227,29 @@ const schema = a
       ])
       .authorization((allow) => [allow.ownerDefinedIn("owner").to(["read"])]),
 
+    getClubDraft: a
+      .query()
+      .arguments({ managerProfileId: a.id().required() })
+      .returns(a.string())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(createInitialSquad)),
+
+    saveClubDraft: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+        expectedDraft: a.string().required(),
+        nextDraft: a.string().required(),
+      })
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(createInitialSquad)),
+
     registerTeam: a
       .mutation()
       .arguments({
+        managerProfileId: a.id(),
+        expectedDraft: a.string(),
         alias: a.string().required(),
         teamName: a.string().required(),
         nationality: a.string().required(),
@@ -436,7 +456,7 @@ const schema = a
       .model({
         leagueStandingPartition: a.string().default("GLOBAL"),
         seasonMonth: a.string().required(),
-        leagueLevel: a.integer().required(),
+        division: a.integer().required(),
         teamId: a.string().required(),
         teamName: a.string().required(),
         isBot: a.boolean().required(),
@@ -453,8 +473,8 @@ const schema = a
       })
       .secondaryIndexes((index) => [
         index(amplifyIndexField("seasonMonth"))
-          .sortKeys([amplifyIndexField("leagueLevel")])
-          .queryField("listStandingsBySeasonAndLeague"),
+          .sortKeys([amplifyIndexField("division")])
+          .queryField("listStandingsBySeasonAndDivision"),
         index(amplifyIndexField("teamId")).queryField("listStandingsByTeamId"),
       ])
       .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
@@ -463,15 +483,15 @@ const schema = a
       .model({
         botTeamPartition: a.string().default("GLOBAL"),
         seasonMonth: a.string().required(), // e.g. '2026-12'
-        leagueLevel: a.integer().required(),
+        division: a.integer().required(),
         name: a.string().required(),
         roster: a.json().required(), // 25 virtual players: 15 starters and 10 replacements
         expiresAt: a.integer(),
       })
       .secondaryIndexes((index) => [
         index(amplifyIndexField("seasonMonth"))
-          .sortKeys([amplifyIndexField("leagueLevel")])
-          .queryField("listBotsBySeasonAndLeague"),
+          .sortKeys([amplifyIndexField("division")])
+          .queryField("listBotsBySeasonAndDivision"),
       ])
       .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
 
@@ -554,9 +574,9 @@ const schema = a
         matchPartition: a.string().default("GLOBAL"),
         seasonMonth: a.string().required(),
         competitionType: a.string().required(), // 'league' | 'cup' | 'challenge' 'friendly'
-        leagueLevel: a.integer(), // for league matches
+        division: a.integer(), // for league matches
         cupLevel: a.integer(), // 1 = Top 16 cup, 2 = Next 16, etc.
-        cupRound: a.integer(), // 1 = R16 (Sat 1), 2 = QF (Sat 2), 3 = SF (Sat 3), 4 = Final (Sat 4)
+        cupRound: a.integer(), // 1 = R16, 2 = QF, 3 = SF, 4 = Final
         matchDateGmt: a.string().required(), // 'YYYY-MM-DD'
         matchTimeGmt: a.string().default("19:00"), // 'HH:mm' in 24h GMT
         homeTeamId: a.string().required(), // managerProfileId or botTeamId
@@ -585,8 +605,8 @@ const schema = a
           .sortKeys([amplifyIndexField("competitionType")])
           .queryField("listMatchesBySeasonAndCompetition"),
         index(amplifyIndexField("seasonMonth"))
-          .sortKeys([amplifyIndexField("leagueLevel"), amplifyIndexField("competitionType")])
-          .queryField("listMatchesBySeasonLeagueAndCompetition"),
+          .sortKeys([amplifyIndexField("division"), amplifyIndexField("competitionType")])
+          .queryField("listMatchesBySeasonDivisionAndCompetition"),
         index(amplifyIndexField("homeTeamId"))
           .sortKeys([amplifyIndexField("matchDateGmt")])
           .queryField("listMatchesByHomeTeamAndDate"),
@@ -600,13 +620,13 @@ const schema = a
       .model({
         seasonArchivePartition: a.string().default("GLOBAL"),
         seasonMonth: a.string().required(), // e.g. '2026-11'
-        leagueLevel: a.integer().required(),
+        division: a.integer().required(),
         standings: a.json().required(), // Compact sorted array of final league table rows
       })
       .secondaryIndexes((index) => [
-        index(amplifyIndexField("leagueLevel"))
+        index(amplifyIndexField("division"))
           .sortKeys([amplifyIndexField("seasonMonth")])
-          .queryField("listArchivesByLeagueAndSeason"),
+          .queryField("listArchivesByDivisionAndSeason"),
       ])
       .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
 
@@ -616,7 +636,7 @@ const schema = a
         managerProfileId: a.id().required(),
         seasonMonth: a.string().required(),
         competitionType: a.string().required(),
-        leagueLevel: a.integer(),
+        division: a.integer(),
         cupLevel: a.integer(),
         cupRound: a.integer(),
         matchDateGmt: a.string().required(),
@@ -670,7 +690,7 @@ const schema = a
       .arguments({
         managerProfileId: a.id().required(),
         seasonMonth: a.string().required(),
-        leagueLevel: a.integer().required(),
+        division: a.integer().required(),
         archiveSeasonMonth: a.string(),
       })
       .returns(a.json())

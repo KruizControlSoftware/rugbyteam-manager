@@ -1,3 +1,4 @@
+import { deleteMatchSessionData } from "../shared/match-cleanup";
 import { Amplify } from "aws-amplify";
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { z } from "zod";
@@ -5,12 +6,14 @@ import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import {
   DEFAULT_MATCH_TIME_GMT,
+  INITIAL_PLAYER_MORALE,
   LastTrainedTimestampMapSchema,
   LeagueStandingRowSchema,
   PositionGroupSchema,
   TEAMS_PER_CUP,
   TEAMS_PER_LEAGUE,
   TrainingScheduleEntrySchema,
+  botClubName,
   generateBotRosterFromHumanBounds,
   generateCupOpeningRound,
   generateLeagueDoubleRoundRobin,
@@ -22,7 +25,7 @@ import {
 import type { HumanClubSeed, LeagueStandingRow, PositionGroup } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/monthly-season-rollover";
 import type { Schema } from "../../data/resource";
-import { matchIndexLevel, fixtureExpiryEpoch } from "../shared/match-index";
+import { matchIndexDivision, fixtureExpiryEpoch } from "../shared/match-index";
 import { listAllPages } from "../shared/list-all-pages";
 import type { PaginatedData } from "../shared/list-all-pages";
 
@@ -165,7 +168,7 @@ async function ensureMatch(input: Parameters<typeof client.models.Match.create>[
   }
   const created = await client.models.Match.create({
     ...input,
-    leagueLevel: matchIndexLevel(input),
+    division: matchIndexDivision(input),
     expiresAt: fixtureExpiryEpoch(String(input.seasonMonth)),
   });
   if (created.errors?.length && !(await client.models.Match.get({ id: String(input.id) })).data) {
@@ -175,7 +178,11 @@ async function ensureMatch(input: Parameters<typeof client.models.Match.create>[
 
 const DEFAULT_CONSTITUTION = 60;
 const DEFAULT_ENERGY = 100;
-const DEFAULT_MORALE = 0;
+const podiumBonus = new Map([
+  [1, 15],
+  [2, 10],
+  [3, 5],
+]);
 const MAX_ACTIVE_SQUAD_SIZE = 25;
 const BOT_BOUND_ATTRIBUTES = [
   "constitution",
@@ -203,7 +210,7 @@ type BoundsByPosition = Map<PositionGroup, PositionBounds>;
 type RolloverProfileFields =
   | "id"
   | "teamName"
-  | "leagueLevel"
+  | "division"
   | "currentWeek"
   | "preferredMatchTimeGmt"
   | "lastMonthlyRolloverMonth"
@@ -222,7 +229,7 @@ function projectRolloverProfile(profile: ManagerProfileForRollover): RolloverPro
     id: profile.id,
     teamName: profile.teamName,
     owner: typeof profile.owner === "string" ? profile.owner : null,
-    leagueLevel: profile.leagueLevel,
+    division: profile.division,
     currentWeek: profile.currentWeek,
     preferredMatchTimeGmt: profile.preferredMatchTimeGmt,
     lastMonthlyRolloverMonth: profile.lastMonthlyRolloverMonth,
@@ -317,7 +324,7 @@ async function ensureArchivedMatchHistory(
     managerProfileId,
     seasonMonth: String(match.seasonMonth),
     competitionType: String(match.competitionType),
-    leagueLevel: match.competitionType === "league" ? match.leagueLevel : null,
+    division: match.competitionType === "league" ? match.division : null,
     cupLevel: typeof match.cupLevel === "number" ? match.cupLevel : null,
     cupRound: typeof match.cupRound === "number" ? match.cupRound : null,
     matchDateGmt: String(match.matchDateGmt),
@@ -564,66 +571,9 @@ async function deleteMatchesWithSimulations(
       continue;
     }
     const matchId = String(match.id);
-    const { data: session, errors: sessionErrors } = await client.models.MatchSession.get({
-      id: matchId,
-    });
-    if (sessionErrors?.length) {
-      throw new Error(sessionErrors[0]?.message ?? `Could not read match session ${matchId}.`);
-    }
-    if (session) {
-      const deletedSession = await client.models.MatchSession.delete({ id: matchId });
-      if (deletedSession.errors?.length) {
-        throw new Error(
-          deletedSession.errors[0]?.message ?? `Could not delete match session ${matchId}.`,
-        );
-      }
-    }
-    for (const [label, fetchPage] of [
-      [
-        "live event",
-        (nextToken?: string) =>
-          client.models.MatchLiveEvent.listMatchLiveEventsByMatchAndSequence({
-            matchId,
-            limit: 100,
-            nextToken,
-          }),
-      ],
-      [
-        "command",
-        (nextToken?: string) =>
-          client.models.MatchCommand.listMatchCommandsByMatchAndTime({
-            matchId,
-            limit: 100,
-            nextToken,
-          }),
-      ],
-    ] as const) {
-      let nextToken: string | undefined;
-      const seenTokens = new Set<string>();
-      do {
-        const page = await fetchPage(nextToken);
-        if (page.errors?.length) {
-          throw new Error(page.errors[0]?.message ?? `Could not list match ${label}s ${matchId}.`);
-        }
-        for (const item of page.data) {
-          const deleted = await (label === "live event"
-            ? client.models.MatchLiveEvent.delete({ id: String(item.id) })
-            : client.models.MatchCommand.delete({ id: String(item.id) }));
-          if (deleted.errors?.length) {
-            throw new Error(deleted.errors[0]?.message ?? `Could not delete match ${label}.`);
-          }
-        }
-        nextToken = page.nextToken ?? undefined;
-        if (nextToken && seenTokens.has(nextToken)) {
-          throw new Error(`The match ${label} cleanup query repeated a continuation token.`);
-        }
-        if (nextToken) {
-          seenTokens.add(nextToken);
-        }
-      } while (nextToken);
-    }
-    // Simulations use the match ID as their primary key, so Get avoids a
-    // eventually-consistent GSI read and needs no collection in memory.
+    await deleteMatchSessionData(client, matchId);
+    // Simulations use the match ID as their primary key, so Get avoids an
+    // eventually consistent GSI read and needs no collection in memory.
     const { data: simulation, errors } = await client.models.MatchSimulation.get({
       id: matchId,
     });
@@ -668,6 +618,47 @@ async function deleteMatchQueryPages(
       seenTokens.add(nextToken);
     }
   } while (nextToken);
+}
+
+// Delete previous-month rows page by page. Keep simulations ahead of their
+// matches so a retry can finish partially deleted pages.
+async function deletePreviousSeasonData(
+  previousSeasonMonth: string,
+  divisions: ReadonlyArray<number>,
+) {
+  for (const competitionType of ["league", "cup", "challenge"] as const) {
+    await deleteMatchQueryPages(
+      (nextToken) =>
+        client.models.Match.listMatchesBySeasonAndCompetition({
+          seasonMonth: previousSeasonMonth,
+          competitionType: { eq: competitionType },
+          nextToken,
+        }),
+      `Could not delete previous-season ${competitionType} matches.`,
+    );
+  }
+  for (const division of divisions) {
+    await deleteAllQueryPages(
+      (nextToken) =>
+        client.models.BotTeam.listBotsBySeasonAndDivision({
+          seasonMonth: previousSeasonMonth,
+          division: { eq: division },
+          nextToken,
+        }),
+      (id) => client.models.BotTeam.delete({ id }),
+      `Could not delete previous-season bot teams in division ${division}.`,
+    );
+    await deleteAllQueryPages(
+      (nextToken) =>
+        client.models.LeagueStanding.listStandingsBySeasonAndDivision({
+          seasonMonth: previousSeasonMonth,
+          division: { eq: division },
+          nextToken,
+        }),
+      (id) => client.models.LeagueStanding.delete({ id }),
+      `Could not delete previous-season standings in division ${division}.`,
+    );
+  }
 }
 
 async function backfillExpirationPages<T extends { id?: string | null; expiresAt?: unknown }>(
@@ -753,7 +744,7 @@ interface TeamStandingAccumulator {
   teamId: string;
   teamName: string;
   isBot: boolean;
-  leagueLevel: number;
+  division: number;
   played: number;
   won: number;
   drawn: number;
@@ -764,8 +755,12 @@ interface TeamStandingAccumulator {
   tablePoints: number;
 }
 
+function readFinalStandings(raw: unknown) {
+  return LeagueStandingRowSchema.array().parse(typeof raw === "string" ? JSON.parse(raw) : raw);
+}
+
 function buildFinalLeagueStandings(
-  leagueLevel: number,
+  division: number,
   teamsInLevel: ReadonlyArray<{ id: string; name: string; isBot: boolean }>,
   completedLeagueMatches: ReadonlyArray<{
     homeTeamId: string;
@@ -782,7 +777,7 @@ function buildFinalLeagueStandings(
       teamId: t.id,
       teamName: t.name,
       isBot: t.isBot,
-      leagueLevel,
+      division,
       played: 0,
       won: 0,
       drawn: 0,
@@ -959,11 +954,11 @@ export const handler = async (): Promise<void> => {
   }
   // A prior attempt may have persisted promotion/relegation before failing. One
   // extra level lets a retry still load that club's previous-division archive.
-  const maxCurrentLeagueLevel = Math.max(
+  const maxCurrentDivision = Math.max(
     1,
-    ...activeProfiles.map((profile) => Number(profile.leagueLevel ?? 1)),
+    ...activeProfiles.map((profile) => Number(profile.division ?? 1)),
   );
-  const leagueLevels = Array.from({ length: maxCurrentLeagueLevel + 1 }, (_, index) => index + 1);
+  const divisions = Array.from({ length: maxCurrentDivision + 1 }, (_, index) => index + 1);
   await Promise.all([
     deleteAllQueryPages(
       (nextToken) =>
@@ -987,39 +982,7 @@ export const handler = async (): Promise<void> => {
     ),
   ]);
   if (activeProfiles.length === 0) {
-    for (const competitionType of ["league", "cup", "challenge"] as const) {
-      await deleteMatchQueryPages(
-        (nextToken) =>
-          client.models.Match.listMatchesBySeasonAndCompetition({
-            seasonMonth: previousSeasonMonth,
-            competitionType,
-            nextToken,
-          }),
-        `Could not delete previous-season ${competitionType} matches.`,
-      );
-    }
-    for (const leagueLevel of leagueLevels) {
-      await deleteAllQueryPages(
-        (nextToken) =>
-          client.models.BotTeam.listBotsBySeasonAndLeague({
-            seasonMonth: previousSeasonMonth,
-            leagueLevel,
-            nextToken,
-          }),
-        (id) => client.models.BotTeam.delete({ id }),
-        `Could not delete previous-season bot teams in division ${leagueLevel}.`,
-      );
-      await deleteAllQueryPages(
-        (nextToken) =>
-          client.models.LeagueStanding.listStandingsBySeasonAndLeague({
-            seasonMonth: previousSeasonMonth,
-            leagueLevel: { eq: leagueLevel },
-            nextToken,
-          }),
-        (id) => client.models.LeagueStanding.delete({ id }),
-        `Could not delete previous-season standings in division ${leagueLevel}.`,
-      );
-    }
+    await deletePreviousSeasonData(previousSeasonMonth, divisions);
     await client.models.MonthlyRolloverRun.update({
       id: currentSeasonMonth,
       phase: "completed",
@@ -1045,13 +1008,13 @@ export const handler = async (): Promise<void> => {
   // PART A: Season Cleanup, Archive, Promotion/Relegation & New Fixtures
   // =========================================================================
 
-  // Group previous season teams (human + bot) by leagueLevel
+  // Group previous season teams (human + bot) by division
   const humanClubSeeds: Array<HumanClubSeed> = [];
-  const sortedPrevLevels = leagueLevels;
+  const moraleByTeam = new Map<string, number>();
 
-  for (const lvl of sortedPrevLevels) {
+  for (const lvl of divisions) {
     const humansInLvl = activeProfiles
-      .filter((p) => Number(p.leagueLevel ?? 1) === lvl)
+      .filter((p) => Number(p.division ?? 1) === lvl)
       .map((p) => ({
         id: String(p.id),
         name: String(p.teamName ?? "Club"),
@@ -1061,27 +1024,26 @@ export const handler = async (): Promise<void> => {
     const [bots, rawLeagueMatches, archives] = await Promise.all([
       listAllPages(
         (nextToken) =>
-          client.models.BotTeam.listBotsBySeasonAndLeague({
+          client.models.BotTeam.listBotsBySeasonAndDivision({
             seasonMonth: previousSeasonMonth,
-            leagueLevel: lvl,
+            division: { eq: lvl },
             nextToken,
           }),
         `Could not load previous-season bots in division ${lvl}.`,
       ),
       listAllPages(
         (nextToken) =>
-          client.models.Match.listMatchesBySeasonLeagueAndCompetition({
+          client.models.Match.listMatchesBySeasonDivisionAndCompetition({
             seasonMonth: previousSeasonMonth,
-            leagueLevel: lvl,
-            competitionType: "league",
+            divisionCompetitionType: { eq: { division: lvl, competitionType: "league" } },
             nextToken,
           }),
         `Could not load previous-season league matches in division ${lvl}.`,
       ),
       listAllPages(
         (nextToken) =>
-          client.models.SeasonArchive.listArchivesByLeagueAndSeason({
-            leagueLevel: lvl,
+          client.models.SeasonArchive.listArchivesByDivisionAndSeason({
+            division: lvl,
             seasonMonth: { eq: previousSeasonMonth },
             nextToken,
           }),
@@ -1100,36 +1062,35 @@ export const handler = async (): Promise<void> => {
       awayScore: typeof match.awayScore === "number" ? match.awayScore : null,
       status: typeof match.status === "string" ? match.status : null,
     }));
-    const archived = archives.find((archive) => archive.seasonMonth === previousSeasonMonth);
-    let standings = buildFinalLeagueStandings(lvl, [...humansInLvl, ...botsInLvl], leagueMatches);
-    if (archived) {
-      const raw =
-        typeof archived.standings === "string"
-          ? (JSON.parse(archived.standings) as unknown)
-          : archived.standings;
-      const parsedArchive = LeagueStandingRowSchema.array().safeParse(raw);
-      if (parsedArchive.success) {
-        standings = parsedArchive.data;
+    const archiveId = `${previousSeasonMonth}-level-${lvl}`;
+    let archived = archives.find((archive) => archive.seasonMonth === previousSeasonMonth);
+    // A retry can see a new division and already-pruned matches before the
+    // archive index catches up. Prefer the original final table in that case.
+    if (!archived) {
+      const existing = await client.models.SeasonArchive.get({ id: archiveId });
+      if (existing.errors?.length) {
+        throw new Error(existing.errors[0]?.message ?? `Could not read archived division ${lvl}.`);
       }
+      archived = existing.data ?? undefined;
     }
+    let standings = archived
+      ? readFinalStandings(archived.standings)
+      : buildFinalLeagueStandings(lvl, [...humansInLvl, ...botsInLvl], leagueMatches);
 
-    // A.6: Archive compact final standings per league level
-    if (standings.length > 0) {
-      const archiveId = `${previousSeasonMonth}-level-${lvl}`;
-      const exists = await client.models.SeasonArchive.get({ id: archiveId });
-      if (!exists.data) {
-        const saved = await client.models.SeasonArchive.create({
-          id: archiveId,
-          seasonMonth: previousSeasonMonth,
-          leagueLevel: lvl,
-          standings: JSON.stringify(standings),
-        });
-        if (
-          saved.errors?.length &&
-          !(await client.models.SeasonArchive.get({ id: archiveId })).data
-        ) {
+    // A.6: Archive compact final standings per division
+    if (!archived && standings.length > 0) {
+      const saved = await client.models.SeasonArchive.create({
+        id: archiveId,
+        seasonMonth: previousSeasonMonth,
+        division: lvl,
+        standings: JSON.stringify(standings),
+      });
+      if (saved.errors?.length) {
+        const existing = await client.models.SeasonArchive.get({ id: archiveId });
+        if (existing.errors?.length || !existing.data) {
           throw new Error(saved.errors[0]?.message ?? `Could not archive division ${lvl}.`);
         }
+        standings = readFinalStandings(existing.data.standings);
       }
     }
 
@@ -1138,10 +1099,15 @@ export const handler = async (): Promise<void> => {
       if (row.isBot) {
         continue;
       }
+      // Use the actual finishing position, before excluding robots from promotion.
+      // An unplayed club can have a provisional rank just from the insertion order.
+      if (row.played > 0) {
+        moraleByTeam.set(row.teamId, INITIAL_PLAYER_MORALE + (podiumBonus.get(row.rank) ?? 0));
+      }
       humanClubSeeds.push({
         teamId: row.teamId,
         teamName: row.teamName,
-        previousLeagueLevel: lvl,
+        previousDivision: lvl,
         previousRank: row.rank,
       });
     }
@@ -1157,7 +1123,7 @@ export const handler = async (): Promise<void> => {
           (nextToken) =>
             client.models.Match.listMatchesBySeasonAndCompetition({
               seasonMonth: previousSeasonMonth,
-              competitionType,
+              competitionType: { eq: competitionType },
               nextToken,
             }),
           `Could not load previous-season ${competitionType} matches for history.`,
@@ -1212,65 +1178,31 @@ export const handler = async (): Promise<void> => {
       humanClubSeeds.push({
         teamId: id,
         teamName: String(p.teamName ?? "Club"),
-        previousLeagueLevel: Number(p.leagueLevel ?? 1),
+        previousDivision: Number(p.division ?? 1),
         previousRank: 11,
       });
     }
   }
 
   // A.2a-c, A.3, A.4a-e: Resolve promotions & relegations
-  const { orderedHumanClubs, assignedLeagueByTeamId, maxLeagueLevel } =
+  const { orderedHumanClubs, assignedLeagueByTeamId, maxDivision } =
     resolveMonthlyPromotionRelegation(humanClubSeeds);
 
-  // Persist new leagueLevel on each ManagerProfile
+  // Persist new division on each ManagerProfile
   for (const club of orderedHumanClubs) {
-    const newLvl = assignedLeagueByTeamId.get(club.teamId) ?? club.previousLeagueLevel;
+    const newLvl = assignedLeagueByTeamId.get(club.teamId) ?? club.previousDivision;
     const saved = await client.models.ManagerProfile.update({
       id: club.teamId,
-      previousLeagueLevel: club.previousLeagueLevel,
-      previousLeagueLevelSeasonMonth: currentSeasonMonth,
-      leagueLevel: newLvl,
+      previousDivision: club.previousDivision,
+      previousDivisionSeasonMonth: currentSeasonMonth,
+      division: newLvl,
     });
     if (saved.errors?.length) {
       throw new Error(saved.errors[0]?.message ?? "Could not save league placement.");
     }
   }
 
-  // Delete previous-month rows page-by-page. Simulations are removed by primary
-  // key before their match, so a retry safely completes any partially deleted page.
-  for (const competitionType of ["league", "cup", "challenge"] as const) {
-    await deleteMatchQueryPages(
-      (nextToken) =>
-        client.models.Match.listMatchesBySeasonAndCompetition({
-          seasonMonth: previousSeasonMonth,
-          competitionType,
-          nextToken,
-        }),
-      `Could not delete previous-season ${competitionType} matches.`,
-    );
-  }
-  for (const leagueLevel of leagueLevels) {
-    await deleteAllQueryPages(
-      (nextToken) =>
-        client.models.BotTeam.listBotsBySeasonAndLeague({
-          seasonMonth: previousSeasonMonth,
-          leagueLevel,
-          nextToken,
-        }),
-      (id) => client.models.BotTeam.delete({ id }),
-      `Could not delete previous-season bot teams in division ${leagueLevel}.`,
-    );
-    await deleteAllQueryPages(
-      (nextToken) =>
-        client.models.LeagueStanding.listStandingsBySeasonAndLeague({
-          seasonMonth: previousSeasonMonth,
-          leagueLevel: { eq: leagueLevel },
-          nextToken,
-        }),
-      (id) => client.models.LeagueStanding.delete({ id }),
-      `Could not delete previous-season standings in division ${leagueLevel}.`,
-    );
-  }
+  await deletePreviousSeasonData(previousSeasonMonth, divisions);
 
   const cleanupCheckpoint = await client.models.MonthlyRolloverRun.update({
     id: currentSeasonMonth,
@@ -1289,6 +1221,7 @@ export const handler = async (): Promise<void> => {
 
   for (const profile of activeProfiles) {
     const profileId = String(profile.id);
+    const startingMorale = moraleByTeam.get(profileId) ?? INITIAL_PLAYER_MORALE;
     const [clubPlayers, currentSchedules] = await Promise.all([
       listAllPages(
         (nextToken) =>
@@ -1404,7 +1337,7 @@ export const handler = async (): Promise<void> => {
           age: nextAge,
           constitution: DEFAULT_CONSTITUTION,
           energy: DEFAULT_ENERGY,
-          morale: DEFAULT_MORALE,
+          morale: startingMorale,
           managerAttunement: normalizeAttunementScore(p.managerAttunement),
           playerSynergies: JSON.stringify(synergies),
           lastTrainedSynergies: JSON.stringify(synergyTimestamps),
@@ -1433,7 +1366,7 @@ export const handler = async (): Promise<void> => {
           aggression: Number(p.aggression ?? 75),
         };
         const assignedLevel =
-          assignedLeagueByTeamId.get(profileId) ?? Number(profile.leagueLevel ?? 1);
+          assignedLeagueByTeamId.get(profileId) ?? Number(profile.division ?? 1);
         addHumanPlayerBounds(survivingHumanPlayersForBotBounds, boundsPlayer);
         const levelPlayers =
           survivingHumanPlayersByLevel.get(assignedLevel) ??
@@ -1510,14 +1443,11 @@ export const handler = async (): Promise<void> => {
   await client.models.MonthlyRolloverRun.update({ id: currentSeasonMonth, phase: "players-aged" });
 
   // =========================================================================
-  // PART A.5, A.8 & A.9: Generate Bot Teams, 20-Workday League & 16-Team Cups
+  // PART A.5, A.8 & A.9: Generate Bot Teams, 22-Round League & 16-Team Cups
   // =========================================================================
 
   const [yearStr, monthStr] = currentSeasonMonth.split("-");
-  const { workdays20, saturdays4 } = getSeasonCalendarDates(
-    Number(yearStr ?? 2026),
-    Number(monthStr ?? 12),
-  );
+  const { cupDates } = getSeasonCalendarDates(Number(yearStr ?? 2026), Number(monthStr ?? 12));
 
   const preferredTimeByProfileId = new Map<string, string>();
   const deletionScheduledByProfileId = new Set<string>();
@@ -1533,7 +1463,7 @@ export const handler = async (): Promise<void> => {
   let botCounter = 1;
 
   // A.5 & A.8: Generate 11-team leagues and 20-match double round-robin schedules
-  for (let lvl = 1; lvl <= maxLeagueLevel; lvl += 1) {
+  for (let lvl = 1; lvl <= maxDivision; lvl += 1) {
     const humansInLvl = orderedHumanClubs
       .filter((c) => (assignedLeagueByTeamId.get(c.teamId) ?? 1) === lvl)
       .map((c) => ({
@@ -1550,7 +1480,7 @@ export const handler = async (): Promise<void> => {
       survivingHumanPlayersByLevel.get(lvl) ?? new Map<PositionGroup, PositionBounds>(),
     ];
     if (humanClubsInDivision <= 1) {
-      for (let lowerLevel = lvl + 1; lowerLevel <= maxLeagueLevel; lowerLevel += 1) {
+      for (let lowerLevel = lvl + 1; lowerLevel <= maxDivision; lowerLevel += 1) {
         const lowerBounds = survivingHumanPlayersByLevel.get(lowerLevel);
         if (lowerBounds) {
           sources.push(lowerBounds);
@@ -1563,7 +1493,7 @@ export const handler = async (): Promise<void> => {
     }
 
     for (let i = 0; i < botsNeeded; i += 1) {
-      const botName = `Division ${lvl} XV #${i + 1}`;
+      const botName = botClubName(currentSeasonMonth, "league", lvl, i + 1);
       const roster = generateBotRosterFromHumanBounds(boundsForDivision, botCounter);
       botCounter += 1;
 
@@ -1571,7 +1501,7 @@ export const handler = async (): Promise<void> => {
       let { data: botRecord } = await client.models.BotTeam.create({
         id: botId,
         seasonMonth: currentSeasonMonth,
-        leagueLevel: lvl,
+        division: lvl,
         name: botName,
         roster: JSON.stringify(roster),
         expiresAt: fixtureExpiryEpoch(currentSeasonMonth),
@@ -1587,7 +1517,7 @@ export const handler = async (): Promise<void> => {
       if (botRecord) {
         createdBots.push({
           id: String(botRecord.id),
-          name: botName,
+          name: String(botRecord.name ?? botName),
           isBot: true,
         });
       }
@@ -1595,9 +1525,8 @@ export const handler = async (): Promise<void> => {
 
     const leagueFixtures = generateLeagueDoubleRoundRobin({
       seasonMonth: currentSeasonMonth,
-      leagueLevel: lvl,
+      division: lvl,
       teams: [...humansInLvl, ...createdBots],
-      workdays20,
     });
 
     for (let fixtureIndex = 0; fixtureIndex < leagueFixtures.length; fixtureIndex += 1) {
@@ -1613,9 +1542,9 @@ export const handler = async (): Promise<void> => {
     phase: "league-fixtures",
   });
 
-  // A.9: Slice orderedHumanClubs into 16-team Championship Cups (Saturday #1)
-  const firstSaturday = saturdays4[0];
-  if (firstSaturday && orderedHumanClubs.length > 0) {
+  // A.9: Slice orderedHumanClubs into 16-team Championship Cups (first cup date)
+  const firstCupDate = cupDates[0];
+  if (firstCupDate && orderedHumanClubs.length > 0) {
     const cupEntries = orderedHumanClubs.map((c) => ({
       id: c.teamId,
       name: c.teamName,
@@ -1629,12 +1558,12 @@ export const handler = async (): Promise<void> => {
       const cupLevel = cupIdx + 1;
       const slice = cupEntries.slice(cupIdx * TEAMS_PER_CUP, (cupIdx + 1) * TEAMS_PER_CUP);
       const cupBounds = summarizeHumanBounds([
-        survivingHumanPlayersByLevel.get(maxLeagueLevel) ?? survivingHumanPlayersForBotBounds,
+        survivingHumanPlayersByLevel.get(maxDivision) ?? survivingHumanPlayersForBotBounds,
       ]);
 
       while (slice.length < TEAMS_PER_CUP) {
         const cupSlot = slice.length + 1;
-        const cupBotName = `Cup Tier ${cupLevel} Invitational #${cupSlot}`;
+        const cupBotName = botClubName(currentSeasonMonth, "cup", cupLevel, cupSlot);
         const roster = generateBotRosterFromHumanBounds(cupBounds, botCounter);
         botCounter += 1;
 
@@ -1642,7 +1571,7 @@ export const handler = async (): Promise<void> => {
         let { data: botRecord } = await client.models.BotTeam.create({
           id: botId,
           seasonMonth: currentSeasonMonth,
-          leagueLevel: maxLeagueLevel,
+          division: maxDivision,
           name: cupBotName,
           roster: JSON.stringify(roster),
           expiresAt: fixtureExpiryEpoch(currentSeasonMonth),
@@ -1658,7 +1587,7 @@ export const handler = async (): Promise<void> => {
         if (botRecord) {
           slice.push({
             id: String(botRecord.id),
-            name: cupBotName,
+            name: String(botRecord.name ?? cupBotName),
             isBot: true,
             preferredTimeGmt: DEFAULT_MATCH_TIME_GMT,
           });
@@ -1669,7 +1598,7 @@ export const handler = async (): Promise<void> => {
         seasonMonth: currentSeasonMonth,
         cupLevel,
         teams16: slice,
-        firstSaturdayGmt: firstSaturday,
+        firstCupDateGmt: firstCupDate,
       });
 
       for (let fixtureIndex = 0; fixtureIndex < cupFixtures.length; fixtureIndex += 1) {

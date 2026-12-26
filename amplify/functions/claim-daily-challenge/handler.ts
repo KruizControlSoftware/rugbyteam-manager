@@ -4,7 +4,7 @@ import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtim
 import { SFNClient } from "@aws-sdk/client-sfn";
 import { env } from "$amplify/env/claim-daily-challenge";
 import { startAdHocMatch } from "../shared/start-ad-hoc-match";
-import { listLiveMatchParticipantIds } from "../shared/list-live-match-participants";
+import { assertFreeMatchDay, readOpponentLineup } from "../shared/match-availability";
 import type { Schema } from "../../data/resource";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
@@ -24,7 +24,7 @@ async function ensureClaimMatchStarted(profile: Awaited<ReturnType<typeof getOwn
     matchPartition: "GLOBAL",
     seasonMonth: date.slice(0, 7),
     competitionType: "challenge",
-    leagueLevel: null,
+    division: null,
     cupLevel: null,
     cupRound: null,
     matchDateGmt: date,
@@ -64,12 +64,6 @@ const CONDITIONAL_PROFILE_UPDATE = /* GraphQL */ `
   }
 `;
 
-interface CompactLineupPlayer {
-  name: string;
-  position: string;
-  lineupSlot: number;
-}
-
 async function getOwnedProfile(managerProfileId: string, ownerSub: string) {
   const { data: profile, errors } = await client.models.ManagerProfile.get({
     id: managerProfileId,
@@ -101,33 +95,7 @@ async function getClaimPreview(
   status: string,
   alreadyClaimed = true,
 ) {
-  let lineup: Array<CompactLineupPlayer> = [];
-  // The claim's opponent name/division/bot status are snapshots. Keep recovery
-  // available even if the opponent is deleted or a lineup read temporarily fails.
-  const { data: opponent } = await client.models.ManagerProfile.get({ id: opponentTeamId });
-  if (opponent?.isSquadInitialized && !opponent.deletionStartedAt) {
-    const players = await client.models.Player.listPlayersByManagerProfileId({
-      managerProfileId: opponentTeamId,
-      limit: 100,
-    });
-    if (!players.errors?.length) {
-      lineup = players.data
-        .filter(
-          (player) =>
-            player.status === "active" &&
-            typeof player.lineupSlot === "number" &&
-            player.lineupSlot >= 1 &&
-            player.lineupSlot <= 25,
-        )
-        .map((player) => ({
-          name: String(player.name),
-          position: String(player.positionGroup),
-          lineupSlot: Number(player.lineupSlot),
-        }))
-        .sort((left, right) => left.lineupSlot - right.lineupSlot);
-    }
-  }
-
+  const lineup = await readOpponentLineup(client, opponentTeamId, "claim");
   return {
     kind: "claim",
     matchId: `challenge-${managerProfileId}-${challengeDateGmt}`,
@@ -259,6 +227,9 @@ export const handler: Schema["claimDailyChallenge"]["functionHandler"] = async (
     }
     return existingClaim;
   }
+  if (new Date(todayGmt).getUTCDay() !== 0) {
+    throw new Error("Ranking challenges are only available on Sundays.");
+  }
   if (typeof rawRanking !== "number" || !Number.isInteger(rawRanking) || rawRanking < 1) {
     throw new Error("A valid opponent ranking is required.");
   }
@@ -308,9 +279,7 @@ export const handler: Schema["claimDailyChallenge"]["functionHandler"] = async (
   if (String(opponent.teamName) !== expectedTeamName) {
     throw new Error("The team ranking changed. Refresh the opponent list and try again.");
   }
-  if ((await listLiveMatchParticipantIds(client)).has(opponentTeamId)) {
-    throw new Error("this player is currently already playing another match.");
-  }
+  await assertFreeMatchDay(client, managerProfileId, opponentTeamId, todayGmt);
 
   const seedValues = new Uint32Array(1);
   crypto.getRandomValues(seedValues);
@@ -320,7 +289,7 @@ export const handler: Schema["claimDailyChallenge"]["functionHandler"] = async (
     dailyChallengeGmtDate: todayGmt,
     dailyChallengeOpponentTeamId: opponentTeamId,
     dailyChallengeOpponentName: String(opponent.teamName),
-    dailyChallengeOpponentDivision: Number(opponent.leagueLevel ?? 1),
+    dailyChallengeOpponentDivision: Number(opponent.division ?? 1),
     dailyChallengeOpponentBotControlled: Boolean(opponent.deletionDate),
     dailyChallengeOpponentRanking: requestedRanking,
     dailyChallengeSeed: seed,
@@ -375,7 +344,7 @@ export const handler: Schema["claimDailyChallenge"]["functionHandler"] = async (
     managerProfileId,
     opponentTeamId,
     String(opponent.teamName),
-    Number(opponent.leagueLevel ?? 1),
+    Number(opponent.division ?? 1),
     Boolean(opponent.deletionDate),
     requestedRanking,
     todayGmt,

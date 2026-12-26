@@ -16,20 +16,28 @@ vi.mock("aws-amplify/data", () => ({
   generateClient: () => ({
     models: {
       ManagerProfile: {
-        get: async () => ({ data: { id: "club", owner: "owner", leagueLevel: 1 } }),
+        get: async () => ({
+          data: {
+            id: "club",
+            owner: "owner",
+            division: 1,
+            previousDivision: 3,
+            previousDivisionSeasonMonth: "2026-12",
+          },
+        }),
       },
       Match: {
         listMatchesByHomeTeamAndDate: queries.home,
         listMatchesByAwayTeamAndDate: queries.away,
       },
-      LeagueStanding: { listStandingsBySeasonAndLeague: queries.standings },
-      SeasonArchive: { listArchivesByLeagueAndSeason: queries.archive },
+      LeagueStanding: { listStandingsBySeasonAndDivision: queries.standings },
+      SeasonArchive: { listArchivesByDivisionAndSeason: queries.archive },
     },
   }),
 }));
 const event = {
   identity: { sub: "owner" },
-  arguments: { managerProfileId: "club", leagueLevel: 1, seasonMonth: "2026-12" },
+  arguments: { managerProfileId: "club", division: 1, seasonMonth: "2026-12" },
 };
 test("an empty first season with paged fixtures uses a sort condition and a scalar archive partition", async () => {
   queries.home.mockResolvedValueOnce({ data: [], nextToken: "more" }).mockResolvedValueOnce({
@@ -39,7 +47,7 @@ test("an empty first season with paged fixtures uses a sort condition and a scal
         homeTeamId: "club",
         seasonMonth: "2026-12",
         competitionType: "league",
-        leagueLevel: 1,
+        division: 1,
       },
     ],
   });
@@ -47,15 +55,49 @@ test("an empty first season with paged fixtures uses a sort condition and a scal
     query.mockResolvedValue({ data: [] });
   }
   const result = await handler(event);
-  expect(queries.standings).toHaveBeenCalledWith(
-    expect.objectContaining({ leagueLevel: { eq: 1 } }),
-  );
-  expect(queries.archive).toHaveBeenCalledWith(expect.objectContaining({ leagueLevel: 1 }));
+  expect(queries.standings).toHaveBeenCalledWith(expect.objectContaining({ division: { eq: 1 } }));
+  expect(queries.archive).toHaveBeenCalledWith(expect.objectContaining({ division: 1 }));
   expect(queries.home).toHaveBeenLastCalledWith(expect.objectContaining({ nextToken: "more" }));
-  expect(result).toMatchObject({ matches: [{ id: "fixture" }], standings: [], archives: [] });
+  expect(result).toMatchObject({
+    matches: [{ id: "fixture", division: 1 }],
+    standings: [],
+    archives: [],
+  });
 });
 test("private season data requires the authenticated owner", async () => {
   await expect(handler({ ...event, identity: { sub: "different" } })).rejects.toThrow(
     "Not authorized",
   );
+});
+
+test("a promoted team sees the previous division in the archive and no division on a cup match", async () => {
+  queries.home.mockResolvedValueOnce({
+    data: [
+      {
+        id: "cup",
+        homeTeamId: "club",
+        seasonMonth: "2026-12",
+        competitionType: "cup",
+        division: 0,
+        cupLevel: 2,
+      },
+    ],
+  });
+  queries.away.mockResolvedValueOnce({ data: [] });
+  queries.standings.mockResolvedValueOnce({ data: [{ teamId: "club", division: 1 }] });
+  queries.archive.mockResolvedValueOnce({
+    data: [{ id: "archive", seasonMonth: "2026-11", division: 3, standings: [] }],
+  });
+  const result = await handler({
+    ...event,
+    arguments: { ...event.arguments, archiveSeasonMonth: "2026-11" },
+  });
+  expect(queries.archive).toHaveBeenLastCalledWith(
+    expect.objectContaining({ division: 3, seasonMonth: { eq: "2026-11" } }),
+  );
+  expect(result).toMatchObject({
+    matches: [{ division: null, cupLevel: 2 }],
+    standings: [{ division: 1 }],
+    archives: [{ division: 3 }],
+  });
 });

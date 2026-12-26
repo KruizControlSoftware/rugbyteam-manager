@@ -1,3 +1,4 @@
+import { conflict, establishClub, getDraft, saveDraft } from "./club-store";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -78,19 +79,15 @@ async function hasProfileDeletionRun(userSub: string): Promise<boolean> {
   return false;
 }
 
-type RegisterTeamHandler = Schema["registerTeam"]["functionHandler"];
-export const handler = (async (event: {
-  arguments: Parameters<RegisterTeamHandler>[0]["arguments"];
+type Args<Field extends "registerTeam" | "saveClubDraft" | "getClubDraft"> = Parameters<
+  Schema[Field]["functionHandler"]
+>[0]["arguments"];
+
+export async function handler(event: {
+  arguments: Args<"registerTeam"> | Args<"saveClubDraft"> | Args<"getClubDraft">;
+  fieldName?: string;
   identity?: unknown;
-}) => {
-  const validated = TeamOnboardingSchema.parse(event.arguments);
-  const preferredMatchTimeGmt = MatchTimeGmtSchema.parse(event.arguments.preferredMatchTimeGmt);
-  const jerseyColor = KitColorSchema.parse(
-    event.arguments.jerseyColor ?? DEFAULT_KIT_COLOR,
-  ).toUpperCase();
-  const shortsColor = KitColorSchema.parse(
-    event.arguments.shortsColor ?? DEFAULT_KIT_COLOR,
-  ).toUpperCase();
+}) {
   const identity = event.identity;
   if (
     !identity ||
@@ -102,41 +99,54 @@ export const handler = (async (event: {
     throw new Error("Unauthorized");
   }
 
+  const args = event.arguments;
+  if (args.managerProfileId !== undefined && args.managerProfileId !== identity.sub) {
+    throw new Error("Unauthorized");
+  }
+  if (event.fieldName === "getClubDraft") {
+    return getDraft(identity.sub);
+  }
+  if (event.fieldName === "saveClubDraft" && "nextDraft" in args) {
+    if (typeof args.expectedDraft !== "string" || typeof args.nextDraft !== "string") {
+      throw new Error("Invalid club draft.");
+    }
+    return saveDraft(identity.sub, args.expectedDraft, args.nextDraft);
+  }
+  if (!("alias" in args)) {
+    throw new Error("Invalid club request.");
+  }
+  const validated = TeamOnboardingSchema.parse(args);
+  const preferredMatchTimeGmt = MatchTimeGmtSchema.parse(args.preferredMatchTimeGmt);
+  const jerseyColor = KitColorSchema.parse(args.jerseyColor ?? DEFAULT_KIT_COLOR).toUpperCase();
+  const shortsColor = KitColorSchema.parse(args.shortsColor ?? DEFAULT_KIT_COLOR).toUpperCase();
   const existingProfile = await findOwnedProfile(identity.sub, validated.alias);
   if (await hasProfileDeletionRun(identity.sub)) {
     throw new Error("This manager profile is being deleted and cannot be registered again yet.");
   }
   if (existingProfile) {
+    // Never let a stale club form continue into an avatar upload for another tab's club.
+    if (typeof args.expectedDraft === "string") {
+      throw new Error(conflict);
+    }
     return true;
   }
 
-  const created = await client.models.ManagerProfile.create({
-    id: identity.sub,
-    owner: identity.sub,
-    alias: validated.alias,
-    teamName: validated.teamName,
-    nationality: validated.nationality.toUpperCase(),
-    preferredLanguage: validated.preferredLanguage,
-    jerseyColor,
-    shortsColor,
-    onboardingPlayerDraft:
-      event.arguments.autoGenerateSquad === true ? GENERATE_SQUAD_DRAFT : undefined,
-    squadState: "inactive",
-    leagueLevel: 1,
-    preferredMatchTimeGmt,
-    budget: 500_000,
-    isSquadInitialized: false,
-  });
-  if (created.errors?.length || !created.data) {
-    const { data: recoveredProfile, errors: recoveryErrors } =
-      await client.models.ManagerProfile.get({ id: identity.sub });
-    if (recoveryErrors?.length) {
-      throw new Error(recoveryErrors[0]?.message ?? "Could not recover the manager profile.");
-    }
-    if (!recoveredProfile) {
-      throw new Error(created.errors?.[0]?.message ?? "Could not create the manager profile.");
-    }
-    return true;
-  }
-  return true;
-}) satisfies RegisterTeamHandler;
+  return establishClub(
+    identity.sub,
+    typeof args.expectedDraft === "string" ? args.expectedDraft : "null",
+    {
+      alias: validated.alias,
+      teamName: validated.teamName,
+      nationality: validated.nationality.toUpperCase(),
+      preferredLanguage: validated.preferredLanguage,
+      jerseyColor,
+      shortsColor,
+      onboardingPlayerDraft: args.autoGenerateSquad === true ? GENERATE_SQUAD_DRAFT : undefined,
+      squadState: "inactive",
+      division: 1,
+      preferredMatchTimeGmt,
+      budget: 500_000,
+      isSquadInitialized: false,
+    },
+  );
+}

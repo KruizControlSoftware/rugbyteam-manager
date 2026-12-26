@@ -10,33 +10,7 @@ import { z } from "zod";
 import { readDraft, saveDraft } from "./onboarding-draft";
 import { createDraftWriter, updateChemistryProfile } from "./squad-draft";
 
-// GraphQL errors may arrive in the response or as a rejected request.
-export function chemistryDraftFailure(error: unknown): "conflict" | "connection" | "failed" {
-  const failure = error instanceof Error && error.cause ? error.cause : error;
-  const errors =
-    failure && typeof failure === "object" && "errors" in failure && Array.isArray(failure.errors)
-      ? failure.errors
-      : [failure];
-  const messages = errors.map((entry: unknown) => {
-    if (!entry || typeof entry !== "object") {
-      return typeof entry === "string" ? entry : "";
-    }
-    const type = "errorType" in entry ? entry.errorType : "";
-    const message = "message" in entry ? entry.message : "";
-    return `${type} ${message}`;
-  });
-  if (
-    messages.some((message) => /ConditionalCheckFailed|conditional request failed/i.test(message))
-  ) {
-    return "conflict";
-  }
-  const connectionError =
-    /offline|network|failed to fetch|fetch failed|load failed|timed? ?out|internet connection/i;
-  return messages.some((message) => connectionError.test(message)) ||
-    globalThis.navigator?.onLine === false
-    ? "connection"
-    : "failed";
-}
+export { draftFailure as chemistryDraftFailure } from "./onboarding-draft";
 
 export const INITIAL_TEAM_SKILLS: TeamChemistryInput = {
   scrumCohesion: INITIAL_TEAM_SKILL_VALUE,

@@ -1,4 +1,13 @@
-import { createDraftWriter, lockSquad } from "@/lib/squad-draft";
+import { assertServiceResult } from "@/lib/manager-data";
+import { BackToTop } from "@/components/BackToTop";
+import { PriorityLabel, RatingValue } from "@/components/ui/rating";
+import { playerAttributePriority } from "@/lib/roster";
+import { useOnboardingGuard } from "@/lib/use-onboarding-guard";
+import { ValidatedField } from "@/components/ui/validated-field";
+import { RecoveryDialog } from "@/components/RecoveryDialog";
+import { squadRecovery } from "@/lib/squad-sync";
+import type { SquadRecovery } from "@/lib/squad-sync";
+import { createSquadDraftWriter, lockSquad, squadDraftSource } from "@/lib/squad-draft";
 import { byCreationOrder } from "@/lib/roster";
 import { OnboardingLogout } from "@/components/OnboardingLogout";
 import { OnboardingLockDialog } from "@/components/OnboardingLockDialog";
@@ -7,7 +16,7 @@ import { Pencil, X } from "lucide-react";
 import { z } from "zod";
 import { needsPlayerSaveConfirmation } from "@/lib/new-player";
 import { readDraft, saveDraft } from "@/lib/onboarding-draft";
-import { useEffect, useState, useRef, useMemo } from "react";
+import { useEffect, useEffectEvent, useState, useRef, useMemo } from "react";
 import { generateSquad, loadSquadEditor } from "@/routes/-onboarding";
 import { createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
 import {
@@ -22,6 +31,7 @@ import {
   TOTAL_INITIAL_SQUAD_SIZE,
   TrainableAttributeKeySchema,
   VirtualPlayerSchema,
+  INITIAL_PLAYER_MORALE,
   buildTemplateStats,
   generatePlayerName,
   getBaseStats,
@@ -119,7 +129,7 @@ export const Route = createFileRoute("/_authenticated/onboarding-squad")({
           discipline: Number(p.discipline ?? 20),
           aggression: Number(p.aggression ?? 75),
           energy: Number(p.energy ?? 100),
-          morale: Number(p.morale ?? 0),
+          morale: Number(p.morale ?? INITIAL_PLAYER_MORALE),
           availableTrainingPoints: Number(p.availableTrainingPoints ?? 0),
         });
       });
@@ -196,21 +206,27 @@ export function restorePlayerDraft(
   nextStatus: PlayerStatus,
   savedDraft: string | null = null,
 ) {
-  const local = readDraft(key, draftSchema);
-  let remote;
-  if (savedDraft) {
+  const source = squadDraftSource(key, savedDraft);
+  let draft: z.infer<typeof draftSchema> | undefined;
+  if (source) {
     try {
-      remote = draftSchema.safeParse(JSON.parse(savedDraft)).data;
+      draft = draftSchema.safeParse(JSON.parse(source)).data;
     } catch {
-      // Ignore malformed remote data and try the local draft.
+      return;
+    }
+  } else if (savedDraft === null) {
+    // Older versions cached every open editor, including already synced edits.
+    // Only an unfinished new player may be recovered without a server draft.
+    const legacy = readDraft(key, draftSchema);
+    if (legacy?.editingId === null) {
+      draft = legacy;
     }
   }
-  const draft =
-    remote?.count === players.length &&
-    (local?.count !== players.length || (remote.savedAt ?? 0) >= (local.savedAt ?? 0))
-      ? remote
-      : local;
-  if (!draft || draft.count !== players.length) {
+  if (
+    !draft ||
+    draft.count !== players.length ||
+    (draft.editingId !== null && savedDraft === null)
+  ) {
     return;
   }
   const editing = players.find((p) => p.id === draft.editingId) ?? null;
@@ -240,7 +256,7 @@ export function restorePlayerDraft(
     editing,
     ...fields,
     position: position?.number ?? null,
-    savedAt: draft.savedAt,
+    source,
     pendingPlayer:
       pendingFields && pendingPosition
         ? { ...pendingFields, position: pendingPosition.number }
@@ -288,76 +304,6 @@ function focusSquadSection(id: "squad-review" | "player-editor") {
   section?.scrollIntoView({ block: "start" });
 }
 
-export function shouldShowBackToTop(
-  {
-    scrollTop,
-    scrollHeight,
-    clientHeight,
-  }: Pick<Element, "scrollTop" | "scrollHeight" | "clientHeight">,
-  smallScreen: boolean,
-) {
-  const maxScroll = scrollHeight - clientHeight;
-  // Scroll offsets can be fractional even though the two heights are rounded.
-  return (
-    maxScroll > 0 &&
-    scrollTop > 0 &&
-    (scrollTop >= maxScroll - 1 || (smallScreen && scrollTop >= clientHeight))
-  );
-}
-
-function SquadBackToTop() {
-  const [visible, setVisible] = useState(false);
-
-  useEffect(() => {
-    const smallScreen = window.matchMedia("(width < 40rem)");
-    function updateVisibility() {
-      setVisible(shouldShowBackToTop(document.documentElement, smallScreen.matches));
-    }
-
-    const observer = new ResizeObserver(updateVisibility);
-    observer.observe(document.body);
-    window.addEventListener("scroll", updateVisibility, { passive: true });
-    window.addEventListener("resize", updateVisibility);
-    updateVisibility();
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("scroll", updateVisibility);
-      window.removeEventListener("resize", updateVisibility);
-    };
-  }, []);
-
-  if (!visible) {
-    return null;
-  }
-
-  return (
-    <button
-      type="button"
-      aria-label="Back to top"
-      title="Back to top"
-      className="fixed bottom-[env(safe-area-inset-bottom,0px)] left-1/2 z-20 grid h-12 w-24 -translate-x-1/2 cursor-pointer place-items-center rounded-xl opacity-20 transition-opacity hover:opacity-75 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-neutral-300 active:opacity-100"
-      onClick={() => {
-        document.getElementById("squad-setup")?.focus({ preventScroll: true });
-        window.scrollTo({
-          top: 0,
-          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-            ? "instant"
-            : "smooth",
-        });
-      }}
-    >
-      <svg aria-hidden="true" viewBox="0 0 96 36" className="w-full drop-shadow-[0_2px_2px_#0009]">
-        <path
-          d="M3 20 48 2 93 20H63V33H33V20Z"
-          className="fill-neutral-300 stroke-neutral-950"
-          strokeWidth="2"
-          strokeLinejoin="round"
-        />
-      </svg>
-    </button>
-  );
-}
-
 const reviewColors = {
   Starters: "text-green-400",
   Replacement: "text-blue-400",
@@ -378,30 +324,17 @@ export function squadReviewRows(players: ReadonlyArray<VirtualPlayer>) {
     const role =
       player.status === "youth" ? "Youth" : starters.has(player) ? "Starters" : "Replacement";
     const number = playerTemplate(player);
-    const position = usedTemplate(player, number)
+    const templateApplied = usedTemplate(player, number);
+    const position = templateApplied
       ? (STARTING_POSITIONS.find((p) => p.number === number)?.label ?? player.positionGroup)
       : "Custom Setting";
-    return { player, role, position } as const;
+    return {
+      player,
+      role,
+      position,
+      template: { templateApplied, templatePosition: number },
+    } as const;
   });
-}
-
-function ValidationTooltip({ id, message }: { id: string; message: string }) {
-  const [visible, setVisible] = useState(true);
-  useEffect(() => {
-    const timer = setTimeout(() => setVisible(false), 4000);
-    return () => clearTimeout(timer);
-  }, []);
-
-  return (
-    <span
-      role="alert"
-      id={id}
-      hidden={!visible}
-      className="pointer-events-none absolute bottom-full left-0 z-20 mb-1.5 w-max max-w-full rounded-md bg-red-700 px-2.5 py-0.5 text-xs font-medium text-white shadow-lg after:absolute after:top-full after:left-4 after:border-[4px] after:border-transparent after:border-t-red-700"
-    >
-      {message}
-    </span>
-  );
 }
 
 function OnboardingSquadWizard() {
@@ -435,7 +368,7 @@ function OnboardingSquadWizard() {
   const [selectedPositionNumber, setSelectedPositionNumber] =
     useState<StartingPositionNumber | null>(draft ? draft.position : 1);
   const [savingPlayer, setSavingPlayer] = useState(false);
-  const [generation, setGeneration] = useState<"saving" | "loading" | "reload" | null>(null);
+  const [generation, setGeneration] = useState<"saving" | "loading" | null>(null);
   const isSaving = savingPlayer || generation !== null;
   const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
   const cancelEditButtonRef = useRef<HTMLButtonElement>(null);
@@ -447,6 +380,7 @@ function OnboardingSquadWizard() {
 
   const currentStatus: PlayerStatus = editingPlayer ? editingPlayer.status : nextStatus;
   const currentAge = editingPlayer ? editingPlayer.age : rolledAge;
+  const draftTemplate = { templateApplied, templatePosition: selectedPositionNumber };
   const totalPool = getInitialTrainingPointsPool(currentStatus, currentAge);
   const pointsSpent = calculateInitialPointsSpent(stats);
   const remainingPoints = totalPool - pointsSpent;
@@ -459,14 +393,14 @@ function OnboardingSquadWizard() {
   const positionMissing = selectedPositionNumber === null || !currentPositionGroup;
   const canSavePlayer = !isSaving && parsedName.success && !positionMissing;
 
-  const [writer, setWriter] = useState(() => createDraftWriter(profile.id, profile.savedDraft));
-  const [syncStatus, setSyncStatus] = useState<{
-    snapshot: string;
-    failed: boolean;
-    dismissed?: boolean;
-  }>();
-  const lastDraft = useRef<{ snapshot: string; savedAt: number } | null>(null);
-  const snapshot = JSON.stringify({
+  const [writer, setWriter] = useState(() =>
+    createSquadDraftWriter(profile.id, draftKey, profile.savedDraft),
+  );
+  const [syncedSnapshot, setSyncedSnapshot] = useState<string>();
+  const [recovery, setRecovery] = useState<SquadRecovery>();
+  const [retrying, setRetrying] = useState(false);
+  const lastDraft = useRef<{ snapshot: string; value: string | null } | null>(null);
+  const fields = {
     count: players.length,
     editingId: editingPlayer?.id ?? null,
     name: playerName,
@@ -475,48 +409,53 @@ function OnboardingSquadWizard() {
     templateApplied,
     stats,
     pendingPlayer,
-  });
+  };
+  const guard = useOnboardingGuard(
+    profile.id,
+    "/onboarding-squad",
+    isSaving || isFinalizing || Boolean(recovery),
+    players.length,
+  );
+  const snapshot = JSON.stringify(fields);
+  // Only stamp a new draft when the serialized editor state changes.
+  const serializeDraft = useEffectEvent(() =>
+    JSON.stringify({ savedAt: Date.now(), exactTemplate: true, ...fields }),
+  );
   useEffect(() => {
-    if (isSaving || isFinalizing) {
+    if (isSaving || isFinalizing || recovery || guard.stale) {
       return;
     }
     if (lastDraft.current?.snapshot !== snapshot) {
-      const savedAt = lastDraft.current === null && draft?.savedAt ? draft.savedAt : Date.now();
-      lastDraft.current = { snapshot, savedAt };
+      // Reopening an unchanged editor must not publish a new revision merely
+      // because validation reordered its fields or filled in defaults.
+      const restored = lastDraft.current === null ? draft?.source : null;
+      const value = isSquadFull && !editingPlayer ? null : (restored ?? serializeDraft());
+      lastDraft.current = { snapshot, value };
     }
-    const value =
-      isSquadFull && !editingPlayer
-        ? null
-        : {
-            savedAt: lastDraft.current.savedAt,
-            count: players.length,
-            editingId: editingPlayer?.id ?? null,
-            name: playerName,
-            age: currentAge,
-            exactTemplate: true,
-            position: selectedPositionNumber,
-            templateApplied,
-            stats,
-            pendingPlayer,
-          };
-    saveDraft(draftKey, value);
-    writer.stage(value ? JSON.stringify(value) : null);
+    const { value } = lastDraft.current;
+    writer.stage(value);
     let active = true;
     function flush() {
       void writer.flush().then(
         () => {
           if (active) {
-            setSyncStatus({ snapshot, failed: false });
+            setSyncedSnapshot(snapshot);
           }
         },
-        () => {
+        (error: unknown) => {
           if (active) {
-            setSyncStatus({ snapshot, failed: true });
+            setConfirmSaveOpen(false);
+            setRecovery(squadRecovery(error, "draft"));
           }
         },
       );
     }
-    const timer = setTimeout(flush, 400);
+    // Establish a server draft on opening an edit, and clear it immediately on cancellation.
+    const immediate = value === null || (editingPlayer && writer.acknowledged() === null);
+    const timer = immediate ? undefined : setTimeout(flush, 400);
+    if (immediate) {
+      flush();
+    }
     function onVisibility() {
       if (document.hidden) {
         flush();
@@ -532,20 +471,14 @@ function OnboardingSquadWizard() {
     };
   }, [
     snapshot,
-    draftKey,
     writer,
     isSaving,
     isFinalizing,
+    guard.stale,
+    recovery,
     draft,
     isSquadFull,
     editingPlayer,
-    players.length,
-    playerName,
-    currentAge,
-    selectedPositionNumber,
-    templateApplied,
-    stats,
-    pendingPlayer,
   ]);
 
   function finishEditingPlayer() {
@@ -613,14 +546,14 @@ function OnboardingSquadWizard() {
 
     setErrorMsg(null);
     setSavingPlayer(true);
+    let saved = false;
 
     try {
-      const client = await loadAmplifyDataClient();
-      await writer.flush();
-      const expectedDraft = writer.acknowledged();
-      if (!expectedDraft) {
-        throw new Error("Your draft is not saved yet. Please retry.");
+      if (!(await guard.check())) {
+        return;
       }
+      const client = await loadAmplifyDataClient();
+      const expectedDraft = await writer.flushRequiredDraft();
       const { data: validated, errors } = await client.mutations.createCustomPlayer({
         expectedCount: players.length,
         expectedDraft,
@@ -635,10 +568,9 @@ function OnboardingSquadWizard() {
         ...stats,
       });
 
-      if (errors?.length || !validated) {
-        throw new Error(errors?.[0]?.message ?? "Invalid player attributes.");
-      }
+      assertServiceResult(errors, "Invalid player attributes.", !!validated);
 
+      saved = true;
       if (editingPlayer) {
         finishEditingPlayer();
       } else {
@@ -654,8 +586,13 @@ function OnboardingSquadWizard() {
         setStats(getBaseStats());
       }
       await router.invalidate();
+      setRecovery(undefined);
     } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : "Failed to save player.");
+      const problem = saved ? { sync: "reload" as const } : squadRecovery(error, "save");
+      setRecovery(problem);
+      if (!problem) {
+        setErrorMsg(error instanceof Error ? error.message : "Failed to save player.");
+      }
     } finally {
       setSavingPlayer(false);
     }
@@ -667,16 +604,17 @@ function OnboardingSquadWizard() {
     }
     setErrorMsg(null);
     setGeneration("saving");
+    let generated = false;
     try {
-      await writer.flush();
-      const expectedDraft = writer.acknowledged();
-      if (!expectedDraft) {
-        throw new Error("Missing draft");
+      if (!(await guard.check())) {
+        return;
       }
+      const expectedDraft = await writer.flushRequiredDraft();
       await generateSquad(profile.id, expectedDraft);
+      generated = true;
       // The transaction cleared the starting draft. Subsequent edits start from an empty draft.
       saveDraft(draftKey, null);
-      setWriter(createDraftWriter(profile.id, null));
+      setWriter(createSquadDraftWriter(profile.id, draftKey, null));
       setGeneration("loading");
       // The player index can briefly lag behind the transaction. Retry only the read.
       for (const delay of [0, 250, 750, 1500]) {
@@ -691,18 +629,17 @@ function OnboardingSquadWizard() {
           return;
         }
         if (match.loaderData?.players.length === TOTAL_INITIAL_SQUAD_SIZE) {
-          setGeneration(null);
+          setRecovery(undefined);
           requestAnimationFrame(() => focusSquadSection("squad-review"));
           return;
         }
       }
-    } catch {
-      // A lost response can mean the entire squad is already saved.
+      setRecovery({ sync: "reload" });
+    } catch (error) {
+      setRecovery(generated ? { sync: "reload" } : squadRecovery(error, "generate"));
+    } finally {
+      setGeneration(null);
     }
-    setGeneration("reload");
-    setErrorMsg(
-      "Unable to verify the squad. Check your connection and reload to see saved players.",
-    );
   }
 
   async function handleFinalizeSquad() {
@@ -711,31 +648,64 @@ function OnboardingSquadWizard() {
     }
     setIsFinalizing(true);
     setErrorMsg(null);
+    let locked = false;
 
     try {
+      if (!(await guard.check())) {
+        return;
+      }
       await writer.flush();
       await lockSquad(profile.id);
+      locked = true;
 
       saveDraft(draftKey, null);
       await navigate({ replace: true, to: "/onboarding-chemistry" });
     } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : "Failed to lock squad.");
+      setRecovery(locked ? { sync: "reload" } : squadRecovery(error, "lock"));
     } finally {
       setIsFinalizing(false);
     }
   }
 
+  async function retrySync() {
+    if (recovery?.sync !== "connection" || retrying) {
+      return;
+    }
+    setRetrying(true);
+    try {
+      switch (recovery.operation) {
+        case "save":
+          await handleSavePlayer(true);
+          break;
+        case "generate":
+          await handleGenerateAll();
+          break;
+        case "lock":
+          await handleFinalizeSquad();
+          break;
+        case "draft":
+          await writer.flush();
+          setSyncedSnapshot(snapshot);
+          setRecovery(undefined);
+          break;
+      }
+    } catch (error) {
+      setRecovery(squadRecovery(error, recovery.operation));
+    } finally {
+      setRetrying(false);
+    }
+  }
+
   const showEditorForm = !isSquadFull || editingPlayer !== null;
-  const draftStatus =
-    syncStatus?.snapshot !== snapshot
+  const draftStatus = recovery
+    ? { label: "Draft not synced", color: "text-amber-300" }
+    : syncedSnapshot !== snapshot
       ? { label: "Saving draft…", color: "text-sky-300 italic" }
-      : syncStatus.failed
-        ? { label: "Draft not synced", color: "text-amber-300" }
-        : { label: "Draft saved", color: "font-semibold text-green-400" };
+      : { label: "Draft saved", color: "font-semibold text-green-400" };
   const sortedPositions = [...STARTING_POSITIONS].sort((a, b) => a.number - b.number);
 
   useEffect(() => {
-    if (!showEditorForm) {
+    if (!showEditorForm || recovery) {
       return;
     }
 
@@ -808,30 +778,28 @@ function OnboardingSquadWizard() {
       document.removeEventListener("pointerdown", rememberPointer);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [showEditorForm]);
+  }, [showEditorForm, recovery]);
 
+  if (guard.stale) {
+    return <RecoveryDialog sync="conflict" />;
+  }
   return (
-    <div className="min-h-screen min-h-dvh select-none px-3 py-3 text-slate-100 sm:px-4 sm:py-4">
+    <div
+      {...guard.events}
+      className="min-h-screen min-h-dvh select-none px-3 py-3 text-slate-100 sm:px-4 sm:py-4"
+    >
       <div className="pointer-events-none fixed inset-x-3 top-3 z-40 mx-auto max-w-lg space-y-2">
-        {syncStatus?.failed && syncStatus.snapshot === snapshot && !syncStatus.dismissed && (
-          <div
-            role="alert"
-            className="pointer-events-auto flex items-start gap-2 rounded-md border border-amber-500 bg-amber-950 p-3 text-sm text-amber-100 shadow-lg"
-          >
-            <span>
-              {showEditorForm
-                ? "Draft sync failed. Another tab may have changed this player. Check your connection and reload before continuing in another tab."
-                : "All 35 players are saved, but the draft could not be cleared. Reload to check for changes before locking the squad."}
-            </span>
-            <button
-              type="button"
-              className="p-1"
-              aria-label="Dismiss draft warning"
-              onClick={() => setSyncStatus({ ...syncStatus, dismissed: true })}
-            >
-              <X className="size-4" />
-            </button>
-          </div>
+        {recovery && (
+          <RecoveryDialog
+            sync={recovery.sync}
+            retrying={retrying}
+            onRetry={retrySync}
+            message={
+              recovery.sync === "connection" && recovery.operation === "lock"
+                ? "The connection was interrupted while locking your squad.\n\nOnce reconnected, click Retry to complete the permanent lock and proceed to Team Skills."
+                : undefined
+            }
+          />
         )}
         {errorMsg && (
           <div
@@ -851,7 +819,7 @@ function OnboardingSquadWizard() {
         )}
       </div>
       <div className="mx-auto max-w-6xl space-y-3">
-        <Card className="gap-3 border-slate-800 bg-slate-900 py-3 text-slate-100">
+        <Card className="gap-3 border-slate-800 py-3">
           <CardHeader className="flex flex-col gap-2 px-3 sm:px-4 lg:flex-row lg:items-center lg:justify-between">
             <div>
               <CardTitle
@@ -868,11 +836,7 @@ function OnboardingSquadWizard() {
             </div>
 
             <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-1.5 text-xs sm:gap-2 lg:w-auto">
-              {generation === "reload" ? (
-                <Button type="button" size="sm" onClick={() => window.location.reload()}>
-                  Reload
-                </Button>
-              ) : players.length === 0 || generation ? (
+              {players.length === 0 || generation ? (
                 <Button
                   type="button"
                   size="sm"
@@ -916,7 +880,7 @@ function OnboardingSquadWizard() {
         </Card>
 
         {showEditorForm && (
-          <Card className="gap-3 border-slate-800 bg-slate-900 py-3 text-slate-100">
+          <Card className="gap-3 border-slate-800 py-3">
             <CardHeader className="flex flex-col gap-3 border-b border-slate-800 px-3 sm:px-4 md:flex-row md:items-center md:justify-between [.border-b]:pb-3">
               <div>
                 <CardTitle
@@ -962,21 +926,18 @@ function OnboardingSquadWizard() {
                       }
                     }}
                   >
-                    <div className="relative w-full min-w-0 sm:w-52">
-                      <SelectTrigger
-                        aria-label="Player position"
-                        aria-invalid={positionMissing}
-                        aria-describedby={positionMissing ? "wizard-position-error" : undefined}
-                        className="h-9 w-full min-w-0 border-slate-700 bg-slate-950 text-xs aria-invalid:border-red-500! aria-invalid:ring-red-500/30!"
+                    <div className="w-full min-w-0 sm:w-52">
+                      <ValidatedField
+                        errorId="wizard-position-error"
+                        message={positionMissing ? "Choose a position to save changes." : undefined}
                       >
-                        <SelectValue placeholder="Select position" />
-                      </SelectTrigger>
-                      {positionMissing && (
-                        <ValidationTooltip
-                          id="wizard-position-error"
-                          message="Choose a position to save changes."
-                        />
-                      )}
+                        <SelectTrigger
+                          aria-label="Player position"
+                          className="h-9 w-full min-w-0 border-slate-700 bg-slate-950 text-xs"
+                        >
+                          <SelectValue placeholder="Select position" />
+                        </SelectTrigger>
+                      </ValidatedField>
                     </div>
                     <SelectContent className="select-none">
                       {sortedPositions.map((pos) => (
@@ -998,7 +959,7 @@ function OnboardingSquadWizard() {
                   </Button>
                 </div>
 
-                <div className="rounded-lg border border-slate-700 bg-slate-950 px-4 py-1.5 text-right">
+                <div className="rounded-lg border border-slate-700 bg-card-deep px-4 py-1.5 text-right">
                   <div className="text-[11px] uppercase tracking-wider text-slate-400">
                     Available Points
                   </div>
@@ -1020,33 +981,26 @@ function OnboardingSquadWizard() {
               >
                 <div className="grid gap-3 md:grid-cols-2 md:gap-5">
                   <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-end gap-x-3 gap-y-1.5">
-                    <div className="relative min-w-0">
+                    <div className="min-w-0">
                       <Label htmlFor="wizard-player-name" className="flex-wrap gap-x-1 gap-y-0.5">
                         Player Name <span className="text-xs text-slate-400">(3–30 chars)</span>
                       </Label>
-                      {nameError && (
-                        <ValidationTooltip
-                          key={nameError}
-                          id="wizard-name-error"
-                          message={nameError}
-                        />
-                      )}
                     </div>
                     <Label htmlFor="wizard-player-age" className="whitespace-nowrap">
                       Rolled Age
                     </Label>
-                    <Input
-                      id="wizard-player-name"
-                      disabled={isSaving}
-                      minLength={3}
-                      maxLength={30}
-                      placeholder="Enter player name"
-                      value={playerName}
-                      aria-invalid={!parsedName.success}
-                      aria-describedby={nameError ? "wizard-name-error" : undefined}
-                      className="select-text aria-invalid:border-red-500! aria-invalid:ring-red-500/30!"
-                      onChange={(e) => setPlayerName(e.target.value)}
-                    />
+                    <ValidatedField message={nameError} errorId="wizard-name-error">
+                      <Input
+                        id="wizard-player-name"
+                        disabled={isSaving}
+                        minLength={3}
+                        maxLength={30}
+                        placeholder="Enter player name"
+                        value={playerName}
+                        className="select-text"
+                        onChange={(e) => setPlayerName(e.target.value)}
+                      />
+                    </ValidatedField>
                     <output
                       id="wizard-player-age"
                       className="flex h-9 items-center justify-center rounded-md border border-sky-400/40 bg-sky-400/10 text-lg font-bold tabular-nums text-sky-200"
@@ -1059,7 +1013,7 @@ function OnboardingSquadWizard() {
                     <div className="flex items-center justify-between">
                       <Tooltip>
                         <TooltipTrigger asChild>
-                          <Label className="cursor-help underline decoration-slate-600 decoration-dotted underline-offset-4">
+                          <Label className="underline decoration-slate-600 decoration-dotted underline-offset-4">
                             {PLAYER_ATTRIBUTE_RULES.height.label}
                           </Label>
                         </TooltipTrigger>
@@ -1100,7 +1054,7 @@ function OnboardingSquadWizard() {
                   {STAT_GROUPS.map((group) => (
                     <div
                       key={group.category}
-                      className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/40 p-3"
+                      className="space-y-2 rounded-lg border border-slate-800 bg-card-deep p-3"
                     >
                       <h3 className="text-sm font-semibold uppercase tracking-wider text-sky-400">
                         {group.category}
@@ -1124,16 +1078,25 @@ function OnboardingSquadWizard() {
                               <div>
                                 <Tooltip>
                                   <TooltipTrigger asChild>
-                                    <div className="inline-block cursor-help text-sm font-medium text-slate-200 underline decoration-slate-600 decoration-dotted underline-offset-4">
+                                    <div className="inline-block text-sm font-medium text-slate-200 underline decoration-slate-600 decoration-dotted underline-offset-4">
                                       {rule.label}
                                     </div>
                                   </TooltipTrigger>
                                   <TooltipContent className="max-w-xs select-none border-slate-700 bg-slate-950 text-xs text-slate-200">
-                                    {rule.description}
+                                    {rule.description}{" "}
+                                    <PriorityLabel
+                                      priority={playerAttributePriority(draftTemplate, key)}
+                                    />
                                   </TooltipContent>
                                 </Tooltip>
                                 <div className="text-[11px] text-slate-400">
-                                  Base {rule.initialValue} • {cost} pts/pt
+                                  Base{" "}
+                                  <RatingValue
+                                    player={draftTemplate}
+                                    value={rule.initialValue}
+                                    attribute={key}
+                                  />{" "}
+                                  • {cost} pts/pt
                                 </div>
                               </div>
 
@@ -1154,9 +1117,12 @@ function OnboardingSquadWizard() {
                                 >
                                   -
                                 </Button>
-                                <span className="w-8 text-center text-sm font-bold tabular-nums">
-                                  {current}
-                                </span>
+                                <RatingValue
+                                  player={draftTemplate}
+                                  value={current}
+                                  attribute={key}
+                                  className="w-8 text-center text-sm tabular-nums"
+                                />
                                 <Button
                                   type="button"
                                   variant="outline"
@@ -1308,7 +1274,7 @@ function OnboardingSquadWizard() {
         )}
 
         {/* Review Roster & Final Lock-In Panel */}
-        <Card className="gap-3 border-slate-800 bg-slate-900 py-3 text-slate-100">
+        <Card className="gap-3 border-slate-800 py-3">
           <CardHeader className="flex flex-col gap-3 border-b border-slate-800 px-3 sm:px-4 md:flex-row md:items-center md:justify-between [.border-b]:pb-3">
             <div>
               <CardTitle
@@ -1350,14 +1316,14 @@ function OnboardingSquadWizard() {
               </p>
             ) : (
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {reviewRows.map(({ player: p, role, position }, idx) => (
+                {reviewRows.map(({ player: p, role, position, template }, idx) => (
                   <Tooltip key={p.id}>
                     <TooltipTrigger asChild>
                       <button
                         type="button"
                         disabled={isSaving || isFinalizing}
                         onClick={() => startEditingPlayer(p)}
-                        className="flex min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-700 bg-slate-950/60 p-3 text-left text-xs transition-colors hover:border-sky-300 hover:bg-slate-800 focus-visible:border-sky-300 focus-visible:outline-2 focus-visible:outline-sky-300 disabled:cursor-default disabled:opacity-50"
+                        className="flex min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-700 bg-card-deep p-3 text-left text-xs transition-colors hover:border-sky-300 hover:bg-card-raised focus-visible:border-sky-300 focus-visible:outline-2 focus-visible:outline-sky-300 disabled:cursor-default disabled:opacity-50"
                       >
                         <span className="min-w-0 flex-1">
                           <span
@@ -1381,7 +1347,7 @@ function OnboardingSquadWizard() {
                       collisionPadding={8}
                       className="w-[min(18rem,calc(100vw-1rem))] select-none border border-slate-600 bg-slate-950 p-2.5 text-slate-100 shadow-xl"
                     >
-                      <SquadPlayerAttributes player={p} />
+                      <SquadPlayerAttributes player={{ ...p, ...template }} />
                     </TooltipContent>
                   </Tooltip>
                 ))}
@@ -1390,7 +1356,7 @@ function OnboardingSquadWizard() {
           </CardContent>
         </Card>
       </div>
-      <SquadBackToTop />
+      <BackToTop focusId="squad-setup" />
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { classifyFailure } from "./recovery";
 import type { z } from "zod";
 
 export function readDraft<T>(key: string, schema: z.ZodType<T>) {
@@ -22,4 +23,12 @@ export function saveDraft(key: string, value: unknown) {
   } catch {
     // When browser storage is disabled the server still tracks completed steps.
   }
+}
+
+export function draftFailure(error: unknown) {
+  const failure = classifyFailure(error);
+  if (failure === "failed" && !(globalThis.navigator?.onLine ?? true)) {
+    return "connection";
+  }
+  return failure;
 }

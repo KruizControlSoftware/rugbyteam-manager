@@ -82,7 +82,8 @@ export async function planTransfer(
     Delete: {
       TableName: table("BotTeam"),
       Key: key(bot),
-      ConditionExpression: "seasonMonth = :month AND leagueLevel = :level",
+      ConditionExpression: "seasonMonth = :month AND #division = :level",
+      ExpressionAttributeNames: { "#division": "division" },
       ExpressionAttributeValues: { ":month": { S: month }, ":level": valueOf(level) },
     },
   });

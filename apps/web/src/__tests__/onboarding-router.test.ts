@@ -30,6 +30,8 @@ vi.mock("../lib/load-amplify-data-client", () => ({
 
 test.each([
   ["/auth", false, "/onboarding-squad"],
+  ["/?view=squad", false, "/onboarding-squad"],
+  ["/?view=squad", true, "/onboarding-chemistry"],
   ["/?view=planning", true, "/onboarding-chemistry"],
   ["/onboarding", true, "/onboarding-chemistry"],
   ["/about", false, "/onboarding-squad"],
@@ -100,6 +102,46 @@ test("restores a player draft only for its manager and current squad slot", () =
     });
     expect(restorePlayerDraft(key, [player], "active", remote)).toBeUndefined();
     expect(restorePlayerDraft(key, [], "active")).toBeUndefined();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test("refreshing a private tab cannot revive a cancelled squad edit or override a newer draft", () => {
+  const players = Array.from({ length: 35 }, (_, i) =>
+    VirtualPlayerSchema.parse({
+      id: String(i + 1),
+      name: "Saved Player",
+      status: i < 25 ? "active" : "youth",
+      age: 18,
+      positionGroup: "Second Row",
+      templatePosition: 5,
+    }),
+  );
+  const player = players[28];
+  const edit = {
+    count: players.length,
+    editingId: player.id,
+    exactTemplate: true,
+    name: player.name,
+    age: player.age,
+    position: 5,
+    stats: buildTemplateStats(5, "youth", player.age),
+    savedAt: 100,
+  };
+  const stale = JSON.stringify({
+    ...edit,
+    stats: { ...edit.stats, strength: edit.stats.strength + 5 },
+    savedAt: 200,
+  });
+  vi.stubGlobal("localStorage", { getItem: () => stale });
+  try {
+    const restore = (remote: string | null) =>
+      restorePlayerDraft("rugby:squad:club", players, "youth", remote);
+    expect(restore(stale)?.editing).toBe(player);
+    expect(restore("null")).toBeUndefined();
+    expect(restore(null)).toBeUndefined();
+    expect(restore(JSON.stringify(edit))?.stats.strength).toBe(edit.stats.strength);
   } finally {
     vi.unstubAllGlobals();
   }

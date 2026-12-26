@@ -1,8 +1,11 @@
+import { getGmtWeekStartDate } from "@rugbyteam-manager/schemas";
+import { listGlobalRankings } from "../shared/list-global-rankings";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import { env } from "$amplify/env/get-match-menu-availability";
-import { listLiveMatchParticipantIds } from "../shared/list-live-match-participants";
+import { hasBlockingFixture } from "../shared/match-availability";
+import { listUnavailableParticipants } from "../shared/list-live-match-participants";
 import type { Schema } from "../../data/resource";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
@@ -17,15 +20,18 @@ interface MatchMenuAvailability {
   friendlyMatchesRemaining: number;
 }
 
-function currentGmtWeek(date = new Date()) {
-  const monday = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
-  monday.setUTCDate(monday.getUTCDate() - ((monday.getUTCDay() + 6) % 7));
-  return monday.toISOString().slice(0, 10);
-}
-
-export const handler: Schema["getMatchMenuAvailability"]["functionHandler"] = async (event) => {
+type Handler = Schema["getMatchMenuAvailability"]["functionHandler"];
+export const handler = (async (event: {
+  arguments: Parameters<Handler>[0]["arguments"];
+  identity?: unknown;
+}) => {
   const identity = event.identity;
-  if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
+  if (
+    !identity ||
+    typeof identity !== "object" ||
+    !("sub" in identity) ||
+    typeof identity.sub !== "string"
+  ) {
     throw new Error("Unauthorized");
   }
 
@@ -47,38 +53,38 @@ export const handler: Schema["getMatchMenuAvailability"]["functionHandler"] = as
     throw new Error("Not authorized to inspect this manager's match options.");
   }
 
-  const rankings: Array<{ teamId: string; ranking: number; delta: number }> = [];
-  let nextToken: string | null | undefined;
-  do {
-    const page = await client.models.GlobalRanking.listGlobalRankingsByGlobalRankingPartition({
-      globalRankingPartition: "GLOBAL",
-      nextToken,
-    });
-    if (page.errors?.length) {
-      throw new Error(page.errors[0]?.message ?? "Could not load global rankings.");
-    }
-    rankings.push(
-      ...page.data.flatMap((item) =>
-        typeof item.teamId === "string" && typeof item.ranking === "number"
-          ? [{ teamId: item.teamId, ranking: item.ranking, delta: Number(item.delta ?? 0) }]
-          : [],
-      ),
-    );
-    nextToken = page.nextToken;
-  } while (nextToken);
-
-  const liveParticipantIds = await listLiveMatchParticipantIds(client);
-  const currentRanking = rankings.find((entry) => entry.teamId === managerProfileId)?.ranking;
   const now = new Date();
   const todayGmt = now.toISOString().slice(0, 10);
+  const hidden: MatchMenuAvailability = {
+    hasOtherHumans: false,
+    hasHigherRankedHumans: false,
+    hasChallengeClaimToday: false,
+    hasChallengePlayedToday: false,
+    friendlyMatchesRemaining: 0,
+  };
+  if (
+    !profile.isSquadInitialized ||
+    profile.deletionDate ||
+    profile.deletionStartedAt ||
+    (await hasBlockingFixture(client, managerProfileId, now))
+  ) {
+    return hidden;
+  }
+  const rankings = await listGlobalRankings(client);
+
+  if (!rankings.some((team) => team.teamId !== managerProfileId)) {
+    return hidden;
+  }
+  const busy = await listUnavailableParticipants(client, now);
+  if (busy.has(managerProfileId)) {
+    return hidden;
+  }
+  const currentRanking = rankings.find((entry) => entry.teamId === managerProfileId)?.ranking;
   let friendlyMatchCount = 0;
-  if (profile.friendlyMatchGmtWeek === currentGmtWeek(now)) {
+  if (profile.friendlyMatchGmtWeek === getGmtWeekStartDate(now)) {
     try {
-      const rawClaims = profile.friendlyMatchClaimsJson;
-      if (rawClaims !== null && rawClaims !== undefined && typeof rawClaims !== "string") {
-        throw new Error("Invalid friendly match counter.");
-      }
-      const claims: unknown = JSON.parse(rawClaims ?? "[]");
+      const rawClaims = profile.friendlyMatchClaimsJson ?? "[]";
+      const claims: unknown = typeof rawClaims === "string" ? JSON.parse(rawClaims) : null;
       const validClaims =
         Array.isArray(claims) &&
         claims.length <= 5 &&
@@ -105,7 +111,7 @@ export const handler: Schema["getMatchMenuAvailability"]["functionHandler"] = as
     }
   }
   const otherRankings = rankings.filter(
-    (entry) => entry.teamId !== managerProfileId && !liveParticipantIds.has(entry.teamId),
+    (entry) => entry.teamId !== managerProfileId && !busy.has(entry.teamId),
   );
   const result: MatchMenuAvailability = {
     hasOtherHumans: otherRankings.length > 0,
@@ -120,4 +126,4 @@ export const handler: Schema["getMatchMenuAvailability"]["functionHandler"] = as
   };
 
   return result;
-};
+}) satisfies Handler;

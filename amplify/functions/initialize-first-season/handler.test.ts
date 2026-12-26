@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vite-plus/test";
-import { generateLeagueDoubleRoundRobin, getSeasonCalendarDates } from "@rugbyteam-manager/schemas";
+import { botClubName, generateLeagueDoubleRoundRobin } from "@rugbyteam-manager/schemas";
 import { handler } from "./handler";
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import type { Row } from "../shared/onboarding-store";
@@ -8,7 +8,7 @@ import {
   TeamSkillKeySchema,
   VirtualPlayerSchema,
 } from "@rugbyteam-manager/schemas";
-import { matchIndexLevel } from "../shared/match-index";
+import { matchIndexDivision } from "../shared/match-index";
 import { generateInitialPlayers } from "../create-player/generate";
 import { prepareSquad } from "./admission";
 
@@ -104,11 +104,11 @@ function setup() {
     id: "old-" + i,
     name: "Division 1 XV #" + (i + 1),
     seasonMonth,
-    leagueLevel: 1,
+    division: 1,
   }));
   const league = generateLeagueDoubleRoundRobin({
     seasonMonth,
-    leagueLevel: 1,
+    division: 1,
     teams: [
       {
         id: profile.id,
@@ -118,7 +118,6 @@ function setup() {
       },
       ...bots.map(({ id, name }) => ({ id, name, isBot: true })),
     ],
-    workdays20: getSeasonCalendarDates(2026, 12).workdays20,
   })
     .filter((m) => m.matchDateGmt >= "2026-12-23")
     .map((m, i) => ({ ...m, id: "legacy-" + i }));
@@ -132,7 +131,7 @@ function setup() {
     GlobalRanking: { get: async () => ({ data: { id: "club", ranking: 1 } }), create: vi.fn() },
     Player: { listPlayersByManagerProfileId: async () => ({ data: roster }) },
     BotTeam: {
-      listBotsBySeasonAndLeague: async () => ({ data: [...bots].reverse() }),
+      listBotsBySeasonAndDivision: async () => ({ data: [...bots].reverse() }),
       create: vi.fn(async (input) => {
         bots.push(input);
         return { data: input };
@@ -143,8 +142,8 @@ function setup() {
       listMatchesBySeasonAndCompetition: async ({ nextToken }: { nextToken?: string }) =>
         nextToken ? { data: matches.slice(1) } : { data: matches.slice(0, 1), nextToken: "page2" },
       create: vi.fn(async (input) => {
-        if (!Number.isInteger(input.leagueLevel)) {
-          throw new Error("Missing leagueLevel");
+        if (!Number.isInteger(input.division)) {
+          throw new Error("Missing division");
         }
         matches.push(input);
         return { data: input };
@@ -168,7 +167,7 @@ test("resumes a league-only registration without replacing bots, fixtures, resul
   expect(models.Match.create).toHaveBeenCalledTimes(1);
   expect(matches.at(-1)).toMatchObject({
     competitionType: "cup",
-    leagueLevel: 0,
+    division: 0,
     cupLevel: 1,
     cupRound: 4,
     homeTeamId: "club",
@@ -178,6 +177,8 @@ test("resumes a league-only registration without replacing bots, fixtures, resul
   const final = store.commit.mock.calls[1][0];
   expect(final.filter((t) => t.ConditionCheck?.TableName === "Player")).toHaveLength(10);
   expect(final.filter((t) => t.Update?.TableName === "Player")).toHaveLength(25);
+  expect(final.at(-1)?.Update?.ExpressionAttributeNames).toMatchObject({ "#division": "division" });
+  expect(final.at(-1)?.Update?.UpdateExpression).toContain("#division = :level");
   expect(final.at(-1)?.Update?.ExpressionAttributeValues).toMatchObject({
     ":month": { S: "2026-12" },
     ":level": { N: "1" },
@@ -227,10 +228,10 @@ test("ambiguous division membership stops recovery before writes", async () => {
 
 test("every competition supplies a concrete index level, and leagues require a division", () => {
   for (const competitionType of ["cup", "friendly", "challenge"]) {
-    expect(matchIndexLevel({ competitionType, leagueLevel: null })).toBe(0);
+    expect(matchIndexDivision({ competitionType, division: null })).toBe(0);
   }
-  expect(matchIndexLevel({ competitionType: "league", leagueLevel: 3 })).toBe(3);
-  expect(() => matchIndexLevel({ competitionType: "league" })).toThrow();
+  expect(matchIndexDivision({ competitionType: "league", division: 3 })).toBe(3);
+  expect(() => matchIndexDivision({ competitionType: "league" })).toThrow();
 });
 
 test.each(["manual", "Generate All"])(
@@ -342,7 +343,7 @@ test("a bot handover, rank, roster and activation are submitted as a single tran
         teamName: "First",
         preferredMatchTimeGmt: "18:00",
         isSquadInitialized: true,
-        leagueLevel: 1,
+        division: 1,
       },
     ],
   });
@@ -383,4 +384,27 @@ test("a bot handover, rank, roster and activation are submitted as a single tran
   );
   expect(items.filter((i) => i.Delete?.TableName === "BotTeam")).toHaveLength(1);
   expect(items.at(-1)?.Update?.TableName).toBe("ManagerProfile");
+});
+
+test("an interrupted division keeps ten distinct club names and the original draw on retry", async () => {
+  const { bots, matches, models } = setup();
+  bots.length = matches.length = 0;
+  models.Match.create.mockRejectedValueOnce(new Error("network"));
+  await expect(handler(event)).rejects.toThrow("network");
+  const names = bots.map((bot) => bot.name);
+  expect(names).toEqual(
+    Array.from({ length: 10 }, (_, i) => botClubName("2026-12", "league", 1, i + 1)),
+  );
+  expect(new Set(names).size).toBe(10);
+  await expect(handler(event)).resolves.toBe(true);
+  expect(models.BotTeam.create).toHaveBeenCalledTimes(10);
+  expect(bots.map((bot) => bot.name)).toEqual(names);
+  for (const match of matches) {
+    if (match.homeIsBot) {
+      expect(names).toContain(match.homeTeamName);
+    }
+    if (match.awayIsBot) {
+      expect(names).toContain(match.awayTeamName);
+    }
+  }
 });

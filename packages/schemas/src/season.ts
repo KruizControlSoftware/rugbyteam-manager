@@ -1,9 +1,12 @@
+import { BOT_CLUBS } from "./bot-clubs.ts";
 import { z } from "zod";
-import type { PositionGroup } from "./player.js";
+import { INITIAL_PLAYER_MORALE } from "./player.ts";
+import type { PositionGroup } from "./player.ts";
 
 export const TEAMS_PER_LEAGUE = 11;
 export const TEAMS_PER_CUP = 16;
 export const DEFAULT_MATCH_TIME_GMT = "19:00";
+export const SUNDAY_CUP_BUFFER_MS = 15 * 60_000;
 
 const BOT_STARTING_XV_SLOTS: ReadonlyArray<{
   slot: number;
@@ -30,11 +33,11 @@ const BOT_STARTING_XV_SLOTS: ReadonlyArray<{
 export interface PromotionRelegationResult {
   orderedHumanClubs: Array<HumanClubSeed>;
   assignedLeagueByTeamId: Map<string, number>;
-  maxLeagueLevel: number;
+  maxDivision: number;
 }
 export interface SeasonCalendarDates {
-  workdays20: Array<string>;
-  saturdays4: Array<string>;
+  championshipDates: Array<string>;
+  cupDates: Array<string>;
 }
 
 export const MatchTimeGmtSchema = z
@@ -42,30 +45,42 @@ export const MatchTimeGmtSchema = z
   .regex(/^([01]\d|2[0-3]):00$/)
   .default(DEFAULT_MATCH_TIME_GMT);
 
-export const ScheduledMatchFixtureSchema = z.object({
-  seasonMonth: z.string(),
-  competitionType: z.enum(["league", "cup", "friendly", "challenge"]),
-  leagueLevel: z.number().int().min(1).optional(),
-  cupLevel: z.number().int().min(1).optional(),
-  cupRound: z.number().int().min(1).max(4).optional(),
-  matchDateGmt: z.string(), // 'YYYY-MM-DD'
-  matchTimeGmt: MatchTimeGmtSchema, // 'HH:mm' in 24h GMT
-  homeTeamId: z.string(),
-  homeTeamName: z.string(),
-  homeIsBot: z.boolean(),
-  awayTeamId: z.string(),
-  awayTeamName: z.string(),
-  awayIsBot: z.boolean(),
-  // For friendly/challenge matches, tells which side initiated the request.
-  initiatedByHomeTeam: z.boolean().optional(),
-  initiatorTeamId: z.string().optional(),
-  initiatorFriendlySlot: z.number().int().optional(),
-  initiatorFriendlyWeek: z.string().optional(),
-  liveStartedAtIso: z.string().optional(),
-  homeScore: z.number().int().nullable(),
-  awayScore: z.number().int().nullable(),
-  status: z.enum(["scheduled", "live", "completed"]),
-});
+export const ScheduledMatchFixtureSchema = z
+  .object({
+    seasonMonth: z.string(),
+    competitionType: z.enum(["league", "cup", "friendly", "challenge"]),
+    division: z.number().int().min(1).optional(),
+    cupLevel: z.number().int().min(1).optional(),
+    cupRound: z.number().int().min(1).max(4).optional(),
+    matchDateGmt: z.string(), // 'YYYY-MM-DD'
+    // Ad hoc matches start at the actual minute. Championship and cup kick-offs stay hourly.
+    matchTimeGmt: z
+      .string()
+      .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+      .default(DEFAULT_MATCH_TIME_GMT),
+    homeTeamId: z.string(),
+    homeTeamName: z.string(),
+    homeIsBot: z.boolean(),
+    awayTeamId: z.string(),
+    awayTeamName: z.string(),
+    awayIsBot: z.boolean(),
+    // For friendly/challenge matches, tells which side initiated the request.
+    initiatedByHomeTeam: z.boolean().optional(),
+    initiatorTeamId: z.string().optional(),
+    initiatorFriendlySlot: z.number().int().optional(),
+    initiatorFriendlyWeek: z.string().optional(),
+    liveStartedAtIso: z.string().optional(),
+    homeScore: z.number().int().nullable(),
+    awayScore: z.number().int().nullable(),
+    status: z.enum(["scheduled", "live", "completed"]),
+  })
+  .refine(
+    (match) =>
+      match.competitionType === "friendly" ||
+      match.competitionType === "challenge" ||
+      match.matchTimeGmt.endsWith(":00"),
+    { path: ["matchTimeGmt"], message: "Competition kick-offs must be on the hour." },
+  );
 export type ScheduledMatchFixture = z.infer<typeof ScheduledMatchFixtureSchema>;
 
 export interface SeasonTeamEntry {
@@ -98,7 +113,7 @@ export const LeagueStandingRowSchema = z.object({
   teamId: z.string(),
   teamName: z.string(),
   isBot: z.boolean(),
-  leagueLevel: z.number().int().min(1),
+  division: z.number().int().min(1),
   rank: z.number().int().min(1).max(TEAMS_PER_LEAGUE),
   played: z.number().int().min(0),
   won: z.number().int().min(0),
@@ -114,13 +129,13 @@ export type LeagueStandingRow = z.infer<typeof LeagueStandingRowSchema>;
 export interface HumanClubSeed {
   teamId: string;
   teamName: string;
-  previousLeagueLevel: number;
+  previousDivision: number;
   previousRank: number; // 1..11
 }
 
 /**
  * Implements Rules A.1b, A.2a-c, A.3, and A.4a-e:
- * - Orders human clubs by previous league level (1..N) and previous final rank (1..11)
+ * - Orders human clubs by previous division (1..N) and previous final rank (1..11)
  * - Applies relegations (9th -> 10th -> 11th) unless at lowest level or target level has 11 human teams
  * - Applies automatic promotions (1st, 2nd, 3rd) unless at Level 1
  * - Applies fill-up promotions (4th -> 5th -> 6th -> 7th -> 8th) top-down if level above has < 11 teams
@@ -129,17 +144,17 @@ export function resolveMonthlyPromotionRelegation(
   clubs: ReadonlyArray<HumanClubSeed>,
 ): PromotionRelegationResult {
   const orderedHumanClubs = [...clubs].sort((a, b) => {
-    if (a.previousLeagueLevel !== b.previousLeagueLevel) {
-      return a.previousLeagueLevel - b.previousLeagueLevel;
+    if (a.previousDivision !== b.previousDivision) {
+      return a.previousDivision - b.previousDivision;
     }
     return a.previousRank - b.previousRank;
   });
 
-  const maxLeagueLevel = Math.max(1, ...orderedHumanClubs.map((c) => c.previousLeagueLevel));
+  const maxDivision = Math.max(1, ...orderedHumanClubs.map((c) => c.previousDivision));
 
   const assignedLeague = new Map<string, number>();
   for (const club of orderedHumanClubs) {
-    assignedLeague.set(club.teamId, club.previousLeagueLevel);
+    assignedLeague.set(club.teamId, club.previousDivision);
   }
 
   const countInLevel = (lvl: number): number => {
@@ -158,8 +173,8 @@ export function resolveMonthlyPromotionRelegation(
       if (club.previousRank !== rank) {
         continue;
       }
-      const currentLvl = assignedLeague.get(club.teamId) ?? club.previousLeagueLevel;
-      if (currentLvl >= maxLeagueLevel) {
+      const currentLvl = assignedLeague.get(club.teamId) ?? club.previousDivision;
+      if (currentLvl >= maxDivision) {
         continue;
       }
       if (countInLevel(currentLvl + 1) >= TEAMS_PER_LEAGUE) {
@@ -174,7 +189,7 @@ export function resolveMonthlyPromotionRelegation(
     if (club.previousRank > 3) {
       continue;
     }
-    const currentLvl = assignedLeague.get(club.teamId) ?? club.previousLeagueLevel;
+    const currentLvl = assignedLeague.get(club.teamId) ?? club.previousDivision;
     if (currentLvl <= 1) {
       continue;
     }
@@ -182,13 +197,13 @@ export function resolveMonthlyPromotionRelegation(
   }
 
   // 4a-4e: Fill-up promotions top-down (Level 2 -> 1, Level 3 -> 2, etc.)
-  for (let lvl = 2; lvl <= maxLeagueLevel; lvl += 1) {
+  for (let lvl = 2; lvl <= maxDivision; lvl += 1) {
     for (const rank of [4, 5, 6, 7, 8]) {
       if (countInLevel(lvl - 1) >= TEAMS_PER_LEAGUE) {
         break;
       }
       for (const club of orderedHumanClubs) {
-        if (club.previousLeagueLevel !== lvl || club.previousRank !== rank) {
+        if (club.previousDivision !== lvl || club.previousRank !== rank) {
           continue;
         }
         if (countInLevel(lvl - 1) >= TEAMS_PER_LEAGUE) {
@@ -202,7 +217,7 @@ export function resolveMonthlyPromotionRelegation(
   return {
     orderedHumanClubs,
     assignedLeagueByTeamId: assignedLeague,
-    maxLeagueLevel,
+    maxDivision,
   };
 }
 
@@ -290,34 +305,42 @@ export function generateBotRosterFromHumanBounds(
       positionGroup: slot.positionGroup,
       ...stats,
       energy: 100,
-      morale: 0,
+      morale: INITIAL_PLAYER_MORALE,
     };
   });
 }
 
-/**
- * Returns the first 20 GMT workdays (Mon-Fri) and first 4 GMT Saturdays of a given 'YYYY-MM' month.
- */
-export function getSeasonCalendarDates(year: number, month1To12: number): SeasonCalendarDates {
-  const workdays20: Array<string> = [];
-  const saturdays4: Array<string> = [];
+// Each of the 11 clubs sits out one round in each leg. Five games per
+// date means the division needs 22 dates, even though each club plays 20.
+const championshipRoundCount = TEAMS_PER_LEAGUE * 2;
 
-  for (let day = 1; day <= 31; day += 1) {
+export function getSeasonCalendarDates(year: number, month1To12: number): SeasonCalendarDates {
+  const championshipDates: Array<string> = [];
+  const cupDates: Array<string> = [];
+  for (let day = 1; day <= 31; day++) {
     const d = new Date(Date.UTC(year, month1To12 - 1, day));
     if (d.getUTCMonth() !== month1To12 - 1) {
       break;
     }
     const iso = d.toISOString().slice(0, 10);
-    const dow = d.getUTCDay(); // 0=Sun .. 6=Sat
-
-    if (dow >= 1 && dow <= 5 && workdays20.length < 20) {
-      workdays20.push(iso);
-    } else if (dow === 6 && saturdays4.length < 4) {
-      saturdays4.push(iso);
+    const dow = d.getUTCDay();
+    if (dow === 6 && cupDates.length < 4) {
+      cupDates.push(iso);
+    } else if (dow >= 1 && dow <= 5 && championshipDates.length < championshipRoundCount) {
+      championshipDates.push(iso);
     }
   }
-
-  return { workdays20, saturdays4 };
+  // With 20 or 21 weekdays, take the earliest Saturday(s) and move just
+  // those cup rounds to Sunday. The remaining cup dates stay on Saturday.
+  const shortfall = championshipRoundCount - championshipDates.length;
+  for (let i = 0; i < shortfall; i++) {
+    const saturday = cupDates[i];
+    championshipDates.push(saturday);
+    const sunday = new Date(saturday);
+    sunday.setUTCDate(sunday.getUTCDate() + 1);
+    cupDates[i] = sunday.toISOString().slice(0, 10);
+  }
+  return { championshipDates: championshipDates.sort(), cupDates };
 }
 
 function shuffleArray<T>(items: ReadonlyArray<T>, salt = ""): Array<T> {
@@ -337,126 +360,113 @@ function shuffleArray<T>(items: ReadonlyArray<T>, salt = ""): Array<T> {
   return arr;
 }
 
-/**
- * Generates 20-match double round-robin league fixtures (10 workdays first half,
- * 10 workdays mirrored home/away second half) for 11 teams.
- */
+const clubPool = Object.values(BOT_CLUBS).flat();
+if (new Set(clubPool.map((name) => name.trim().toLowerCase())).size !== clubPool.length) {
+  throw new Error("Duplicate bot club name.");
+}
+
+// A stable seasonal draw lets a retry reconstruct exactly the same teams.
+// Reserve separate league and cup slots so newly admitted teams cannot reshuffle others.
+export function botClubName(
+  seasonMonth: string,
+  competition: "league" | "cup",
+  level: number,
+  slot: number,
+) {
+  const size = competition === "cup" ? TEAMS_PER_CUP : TEAMS_PER_LEAGUE;
+  if (
+    !Number.isSafeInteger(level) ||
+    level < 1 ||
+    !Number.isInteger(slot) ||
+    slot < 1 ||
+    slot > size
+  ) {
+    throw new Error("Invalid bot club slot.");
+  }
+  const names = shuffleArray(clubPool, seasonMonth);
+  const position =
+    (level - 1) * (TEAMS_PER_LEAGUE + TEAMS_PER_CUP) +
+    (competition === "cup" ? TEAMS_PER_LEAGUE : 0) +
+    slot -
+    1;
+  const name = names[position % names.length];
+  const cycle = Math.floor(position / names.length);
+  return cycle === 0 ? name : name + " " + (cycle + 1);
+}
+
+/** Shuffle complete rounds so every pairing occurs once at each venue, on separate dates. */
 export function generateLeagueDoubleRoundRobin(params: {
   seasonMonth: string;
-  leagueLevel: number;
+  division: number;
   teams: ReadonlyArray<SeasonTeamEntry>;
-  workdays20: ReadonlyArray<string>;
 }): Array<ScheduledMatchFixture> {
-  const { seasonMonth, leagueLevel, teams, workdays20 } = params;
-  const randomized = shuffleArray(teams, "league-teams");
-  const ring: Array<SeasonTeamEntry | null> = [...randomized, null];
-
-  const firstHalfRounds: Array<
-    Array<{
-      home: SeasonTeamEntry;
-      away: SeasonTeamEntry;
-    }>
-  > = [];
-
-  const n = ring.length;
-  for (let round = 0; round < n - 1; round += 1) {
-    const pairings: Array<{
-      home: SeasonTeamEntry;
-      away: SeasonTeamEntry;
-    }> = [];
-
-    for (let i = 0; i < n / 2; i += 1) {
-      const t1 = ring[i];
-      const t2 = ring[n - 1 - i];
-      if (!t1 || !t2) {
+  const { seasonMonth, division, teams } = params;
+  const clubs = new Map(teams.map((team) => [team.id, team]));
+  if (teams.length !== TEAMS_PER_LEAGUE || clubs.size !== TEAMS_PER_LEAGUE) {
+    throw new Error("A championship division requires 11 distinct teams.");
+  }
+  const [year, month] = seasonMonth.split("-").map(Number);
+  const { championshipDates } = getSeasonCalendarDates(year, month);
+  // Stable IDs keep a retry identical even if query order, names or kick-offs have changed.
+  const seed = seasonMonth + ":" + division;
+  const ring: Array<string | null> = [...shuffleArray([...clubs.keys()].sort(), seed), null];
+  type Pair = [string, string];
+  const rounds: Array<Array<Pair>> = [];
+  for (let round = 0; round < TEAMS_PER_LEAGUE; round++) {
+    const outward: Array<Pair> = [];
+    const reverse: Array<Pair> = [];
+    for (let i = 0; i < ring.length / 2; i++) {
+      const first = ring[i];
+      const second = ring[ring.length - 1 - i];
+      if (first === null || second === null) {
         continue;
       }
-      const swap = (round + i) % 2 === 1;
-      pairings.push({
-        home: swap ? t2 : t1,
-        away: swap ? t1 : t2,
-      });
+      outward.push([first, second]);
+      reverse.push([second, first]);
     }
-    firstHalfRounds.push(pairings);
-
-    const fixed = ring[0]!;
-    const last = ring.pop()!;
-    ring.splice(1, 0, last);
-    ring[0] = fixed;
+    rounds.push(outward, reverse);
+    // Keep one team fixed while rotating all other teams and the bye.
+    ring.splice(1, 0, ring.pop()!);
   }
-
-  const first10Order = shuffleArray(firstHalfRounds, "first-half");
-  const second10Order = shuffleArray(firstHalfRounds, "second-half");
-  const fixtures: Array<ScheduledMatchFixture> = [];
-
-  first10Order.forEach((pairings, idx) => {
-    const dateStr = workdays20[idx % 10] ?? workdays20[0];
-    for (const p of pairings) {
-      fixtures.push({
+  return shuffleArray(rounds, seed).flatMap((round, index) =>
+    round.map(([homeId, awayId]): ScheduledMatchFixture => {
+      const home = clubs.get(homeId)!;
+      const away = clubs.get(awayId)!;
+      return {
         seasonMonth,
         competitionType: "league",
-        leagueLevel,
-        matchDateGmt: dateStr,
+        division,
+        matchDateGmt: championshipDates[index],
         matchTimeGmt: resolveFixtureKickoffTimeGmt({
-          homeIsBot: p.home.isBot,
-          homePreferredTimeGmt: p.home.preferredTimeGmt,
-          awayIsBot: p.away.isBot,
-          awayPreferredTimeGmt: p.away.preferredTimeGmt,
+          homeIsBot: home.isBot,
+          homePreferredTimeGmt: home.preferredTimeGmt,
+          awayIsBot: away.isBot,
+          awayPreferredTimeGmt: away.preferredTimeGmt,
         }),
-        homeTeamId: p.home.id,
-        homeTeamName: p.home.name,
-        homeIsBot: p.home.isBot,
-        awayTeamId: p.away.id,
-        awayTeamName: p.away.name,
-        awayIsBot: p.away.isBot,
+        homeTeamId: home.id,
+        homeTeamName: home.name,
+        homeIsBot: home.isBot,
+        awayTeamId: away.id,
+        awayTeamName: away.name,
+        awayIsBot: away.isBot,
         homeScore: null,
         awayScore: null,
         status: "scheduled",
-      });
-    }
-  });
-
-  second10Order.forEach((pairings, idx) => {
-    const dateStr = workdays20[10 + (idx % 10)] ?? workdays20[10];
-    for (const p of pairings) {
-      fixtures.push({
-        seasonMonth,
-        competitionType: "league",
-        leagueLevel,
-        matchDateGmt: dateStr,
-        matchTimeGmt: resolveFixtureKickoffTimeGmt({
-          homeIsBot: p.away.isBot,
-          homePreferredTimeGmt: p.away.preferredTimeGmt,
-          awayIsBot: p.home.isBot,
-          awayPreferredTimeGmt: p.home.preferredTimeGmt,
-        }),
-        homeTeamId: p.away.id,
-        homeTeamName: p.away.name,
-        homeIsBot: p.away.isBot,
-        awayTeamId: p.home.id,
-        awayTeamName: p.home.name,
-        awayIsBot: p.home.isBot,
-        homeScore: null,
-        awayScore: null,
-        status: "scheduled",
-      });
-    }
-  });
-
-  return fixtures;
+      };
+    }),
+  );
 }
 
 /**
- * Generates Round 1 (8 matches per 16-team cup tier) scheduled on the first Saturday of the month.
- * Winners advance on Saturdays 2, 3, and 4 (Cup Final).
+ * Generates Round 1 (8 matches per 16-team cup tier) on the first cup date.
  */
 export function generateCupOpeningRound(params: {
   seasonMonth: string;
   cupLevel: number;
   teams16: ReadonlyArray<SeasonTeamEntry>;
-  firstSaturdayGmt: string;
+  firstCupDateGmt: string;
 }): Array<ScheduledMatchFixture> {
-  const { seasonMonth, cupLevel, teams16, firstSaturdayGmt } = params;
+  const { seasonMonth, cupLevel, teams16, firstCupDateGmt } = params;
   const randomized = shuffleArray(teams16);
   const fixtures: Array<ScheduledMatchFixture> = [];
 
@@ -472,7 +482,7 @@ export function generateCupOpeningRound(params: {
       competitionType: "cup",
       cupLevel,
       cupRound: 1,
-      matchDateGmt: firstSaturdayGmt,
+      matchDateGmt: firstCupDateGmt,
       matchTimeGmt: resolveFixtureKickoffTimeGmt({
         homeIsBot: home.isBot,
         homePreferredTimeGmt: home.preferredTimeGmt,
@@ -496,16 +506,16 @@ export function generateCupOpeningRound(params: {
 
 /**
  * Generates initial cup matches for the very first registered user based on
- * how many Saturdays remain in the registration month (1..4).
+ * how many cup dates remain in the registration month (1..4).
  */
 export function generateFirstUserCupFixtures(params: {
   seasonMonth: string;
   humanTeam: { id: string; name: string; preferredTimeGmt?: string };
   botTeams: ReadonlyArray<{ id: string; name: string }>;
-  remainingSaturdays: ReadonlyArray<string>;
+  remainingCupDates: ReadonlyArray<string>;
 }): Array<ScheduledMatchFixture> {
-  const { seasonMonth, humanTeam, botTeams, remainingSaturdays } = params;
-  const count = remainingSaturdays.length;
+  const { seasonMonth, humanTeam, botTeams, remainingCupDates } = params;
+  const count = remainingCupDates.length;
   if (count === 0) {
     return [];
   }
@@ -516,29 +526,29 @@ export function generateFirstUserCupFixtures(params: {
     return [];
   }
 
-  let targetSaturday: string | undefined;
+  let targetDate: string | undefined;
   let cupRound: number;
   let extraBotPairs: number;
 
   if (count === 1) {
-    targetSaturday = remainingSaturdays[0];
+    targetDate = remainingCupDates[0];
     cupRound = 4;
     extraBotPairs = 0;
   } else if (count === 2) {
-    targetSaturday = remainingSaturdays[0];
+    targetDate = remainingCupDates[0];
     cupRound = 3;
     extraBotPairs = 1;
   } else if (count === 3) {
-    targetSaturday = remainingSaturdays[0];
+    targetDate = remainingCupDates[0];
     cupRound = 2;
     extraBotPairs = 3;
   } else {
-    targetSaturday = remainingSaturdays[1];
+    targetDate = remainingCupDates[1];
     cupRound = 2;
     extraBotPairs = 3;
   }
 
-  if (!targetSaturday) {
+  if (!targetDate) {
     return [];
   }
 
@@ -548,7 +558,7 @@ export function generateFirstUserCupFixtures(params: {
       competitionType: "cup",
       cupLevel: 1,
       cupRound,
-      matchDateGmt: targetSaturday,
+      matchDateGmt: targetDate,
       matchTimeGmt: resolveFixtureKickoffTimeGmt({
         homeIsBot: false,
         homePreferredTimeGmt: humanTeam.preferredTimeGmt,
@@ -578,7 +588,7 @@ export function generateFirstUserCupFixtures(params: {
       competitionType: "cup",
       cupLevel: 1,
       cupRound,
-      matchDateGmt: targetSaturday,
+      matchDateGmt: targetDate,
       matchTimeGmt: DEFAULT_MATCH_TIME_GMT,
       homeTeamId: botA.id,
       homeTeamName: botA.name,
@@ -595,39 +605,13 @@ export function generateFirstUserCupFixtures(params: {
   return fixtures;
 }
 
-export function getRemainingSaturdaysInMonth(
-  year: number,
-  month1To12: number,
-  todayGmtDate: string,
-): Array<string> {
-  const remaining: Array<string> = [];
-  for (let day = 1; day <= 31; day += 1) {
-    const d = new Date(Date.UTC(year, month1To12 - 1, day));
-    if (d.getUTCMonth() !== month1To12 - 1) {
-      break;
-    }
-    const iso = d.toISOString().slice(0, 10);
-    if (d.getUTCDay() === 6 && iso >= todayGmtDate) {
-      remaining.push(iso);
-    }
-  }
-  return remaining;
-}
-
 export function hasRemainingSeasonDates(
   year: number,
   month1To12: number,
   todayGmtDate: string,
 ): boolean {
-  const { workdays20 } = getSeasonCalendarDates(year, month1To12);
-  const hasUpcomingWorkday = workdays20.some((d) => d >= todayGmtDate);
-  if (hasUpcomingWorkday) {
-    return true;
-  }
-
-  const remainingSaturdays = getRemainingSaturdaysInMonth(year, month1To12, todayGmtDate);
-  // If 4 Saturdays remain, Saturday #1 is skipped so Saturday #2 is the playable date
-  return remainingSaturdays.length >= 1;
+  const { championshipDates, cupDates } = getSeasonCalendarDates(year, month1To12);
+  return [...championshipDates, ...cupDates].some((date) => date >= todayGmtDate);
 }
 
 export function pickHighestPlacedBotId(params: {

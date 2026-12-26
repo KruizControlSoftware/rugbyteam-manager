@@ -2,10 +2,15 @@ import type { SFNClient } from "@aws-sdk/client-sfn";
 import { StartExecutionCommand } from "@aws-sdk/client-sfn";
 import type { generateClient } from "aws-amplify/data";
 import type { Schema } from "../../data/resource";
-import { matchIndexLevel, fixtureExpiryEpoch } from "./match-index";
+import { assertFreeMatchDay } from "./match-availability";
+import { matchIndexDivision, fixtureExpiryEpoch } from "./match-index";
 
 type BackendDataClient = ReturnType<typeof generateClient<Schema>>;
-type AdHocMatchInput = Omit<Schema["Match"]["type"], "createdAt" | "updatedAt">;
+type AdHocMatchInput = Omit<Schema["Match"]["type"], "createdAt" | "updatedAt"> & {
+  homeTeamId: string;
+  awayTeamId: string;
+  matchDateGmt: string;
+};
 
 export async function startMatchWorkflow(
   sfnClient: SFNClient,
@@ -63,9 +68,12 @@ export async function startAdHocMatch(
     return String(current.id);
   }
 
+  // An interrupted claim can be resumed later, even after the cup buffer
+  // has begun. Recheck before creating a game, never when reopening one.
+  await assertFreeMatchDay(client, input.homeTeamId, input.awayTeamId, input.matchDateGmt);
   const created = await client.models.Match.create({
     ...input,
-    leagueLevel: matchIndexLevel(input),
+    division: matchIndexDivision(input),
     status: "live",
     liveStartedAtIso: new Date().toISOString(),
     // Keep a match that starts just before month rollover long enough to finish.

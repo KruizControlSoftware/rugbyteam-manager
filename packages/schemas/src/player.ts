@@ -15,6 +15,7 @@ export const TOTAL_INITIAL_SQUAD_SIZE = MAX_ACTIVE_PLAYERS + MAX_YOUTH_PLAYERS; 
 export const GENERATE_SQUAD_DRAFT = JSON.stringify({ kind: "generateInitialSquad" });
 
 export const INITIAL_TRAINING_POINTS_POOL = 2500;
+export const INITIAL_PLAYER_MORALE = 75;
 const MIN_ACTIVE_AGE = 17;
 const MAX_ACTIVE_CREATION_AGE = 27;
 const MAX_PLAYER_AGE = 36;
@@ -288,7 +289,7 @@ export const PLAYER_ATTRIBUTE_RULES = {
       "Current confidence and mental state (0–100), shaped by match results, selection, and club atmosphere.",
     min: 0,
     max: 100,
-    initialValue: 0,
+    initialValue: INITIAL_PLAYER_MORALE,
     pointCost: null,
   },
   managerAttunement: {
@@ -701,17 +702,28 @@ export function normalizeAttunementScore(value: unknown, fallback = 50): number 
 
 export type AttunementLevel = z.infer<typeof AttunementLevelSchema>;
 
+const standardRatings = [
+  { through: 30, label: "Poor", band: 0 },
+  { through: 59, label: "Lacking", band: 1 },
+  { through: 74, label: "Good", band: 2 },
+  { through: 100, label: "Excellent", band: 3 },
+] as const;
+
+const aggressionRatings = [
+  { through: 25, label: "Passive", band: 0 },
+  { through: 50, label: "Uninspired", band: 1 },
+  { through: 80, label: "Good", band: 2 },
+  { through: 100, label: "Hot-headed", band: 3 },
+] as const;
+
+/** Display bands for 0–100 ratings. Keep the underlying value for sorting and gameplay. */
+export function getRating(value: number, attribute?: string) {
+  const scale = attribute === "aggression" ? aggressionRatings : standardRatings;
+  return scale.find((rating) => value <= rating.through) ?? scale[3];
+}
+
 export function getAttunementLabel(value: number): string {
-  if (value < 25) {
-    return "Poor";
-  }
-  if (value < 50) {
-    return "Developing";
-  }
-  if (value < 75) {
-    return "Good";
-  }
-  return "Excellent";
+  return getRating(value).label;
 }
 
 export const PlayerSynergyMapSchema = z
@@ -943,7 +955,7 @@ export const VirtualPlayerSchema = z
     discipline: stat0To100.default(20),
     aggression: stat0To100.default(75),
     energy: stat0To100.default(100),
-    morale: stat0To100.default(0),
+    morale: stat0To100.default(INITIAL_PLAYER_MORALE),
     managerAttunement: AttunementLevelSchema.default(50),
     playerSynergies: PlayerSynergyMapSchema.default({}),
     availableTrainingPoints: z.number().int().min(0).optional(),

@@ -1,0 +1,56 @@
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+
+export function RecoveryDialog({
+  sync,
+  retrying = false,
+  onRetry,
+  message,
+}: {
+  sync: "conflict" | "connection" | "reload";
+  retrying?: boolean;
+  onRetry?: () => Promise<void>;
+  message?: string;
+}) {
+  const reload = sync !== "connection" || !onRetry;
+  return (
+    <Dialog open>
+      <DialogContent
+        overlayClassName="z-[200]"
+        showCloseButton={false}
+        className="z-[201] max-h-[90dvh] overflow-y-auto border-slate-700 bg-slate-900 p-5 text-slate-100 sm:max-w-md"
+        onEscapeKeyDown={(event) => event.preventDefault()}
+        onInteractOutside={(event) => event.preventDefault()}
+      >
+        <DialogHeader className="text-left">
+          <DialogTitle>{reload ? "Please Reload" : "Connection Error"}</DialogTitle>
+          <DialogDescription className="whitespace-pre-line leading-relaxed text-slate-300">
+            {message ??
+              (sync === "conflict"
+                ? "Your window showed incorrect data, because some values had already been updated elsewhere.\n\nBefore making any changes, please refresh the data in this window with the button underneath first."
+                : sync === "reload"
+                  ? "We couldn’t verify the latest data.\n\nCheck your connection and reload this window to see the latest saved data before continuing."
+                  : "Due to a problem with the internet connection, it was not possible to save your data.\n\nPlease retry after the connection appears to be restored by clicking on the button underneath.")}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            type="button"
+            className="bg-sky-600 text-white hover:bg-sky-600"
+            disabled={retrying}
+            onClick={reload ? () => window.location.reload() : () => void onRetry()}
+          >
+            {reload ? "Reload" : "Retry"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

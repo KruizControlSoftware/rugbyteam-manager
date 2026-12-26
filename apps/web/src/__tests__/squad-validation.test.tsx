@@ -1,3 +1,4 @@
+import { shouldShowBackToTop } from "../components/BackToTop";
 import {
   PLAYER_ATTRIBUTE_RULES,
   TrainableAttributeKeySchema,
@@ -8,11 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { SquadPlayerAttributes } from "../components/SquadPlayerAttributes";
 import { TooltipProvider } from "../components/ui/tooltip";
-import {
-  buildTemplateStats,
-  Route,
-  shouldShowBackToTop,
-} from "../routes/_authenticated/onboarding-squad";
+import { buildTemplateStats, Route } from "../routes/_authenticated/onboarding-squad";
 
 vi.mock(import("@tanstack/react-router"), async (importOriginal) => ({
   ...(await importOriginal()),
@@ -118,9 +115,32 @@ test("the player tooltip labels only editor attributes and displays the saved va
   );
   expect(html).toContain(">Youth<");
   expect(html).toContain(">Tall<");
-  expect(html).toContain(">78<");
+  expect(html).toContain('text-sky-100">Good</span>');
+  expect(html).toContain('text-emerald-200">78<');
+  expect(html.match(/>Niche</g)).toHaveLength(11);
+  const templated = renderToStaticMarkup(
+    <SquadPlayerAttributes
+      player={{ ...player, templateApplied: true, templatePosition: 1, strength: 78 }}
+    />,
+  );
+  expect(templated).toContain('text-emerald-300 font-bold underline">78<');
+  expect(templated).toContain('text-neutral-400">78<');
+  expect(templated.match(/>Crucial</g)).toHaveLength(4);
+  expect(templated.match(/>Important</g)).toHaveLength(2);
+  expect(templated.match(/>Niche</g)).toHaveLength(1);
   expect(html).toContain(">0<");
   expect(html).not.toContain(player.id);
+});
+
+test("editor priorities follow the applied template, not just the selected position", () => {
+  const applied = renderDraft("Sam", false, 1, true);
+  expect(applied).toContain('aria-label="60, Good"');
+  expect(applied).toContain("text-neutral-400 w-8");
+  expect(applied).toContain("font-bold underline w-8");
+  const custom = renderDraft("Sam", false, 1, false);
+  expect(custom).not.toContain("text-neutral-400 w-8");
+  expect(custom).not.toContain("underline w-8");
+  expect(custom.match(/text-(?:rose|amber|sky|emerald)-200 w-8/g)).toHaveLength(11);
 });
 
 test("each review card has one keyboard-accessible edit action and no role-only title", () => {

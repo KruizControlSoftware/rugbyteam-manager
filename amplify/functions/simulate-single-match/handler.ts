@@ -6,7 +6,7 @@ import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtim
 import { DynamoDBClient, TransactWriteItemsCommand } from "@aws-sdk/client-dynamodb";
 import type { TransactWriteItemsCommandInput } from "@aws-sdk/client-dynamodb";
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
-import { getBotKitColor, normalizeKitColor } from "@rugbyteam-manager/schemas";
+import { matchKit } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/simulate-single-match";
 import type { Schema } from "../../data/resource";
 
@@ -538,7 +538,7 @@ interface MatchTeamProfile {
   jerseyColor: string | null;
   shortsColor: string | null;
   deletionDate: string | null;
-  leagueLevel: number | null;
+  division: number | null;
   scrumCohesion: number | null;
   lineoutSynchronisation: number | null;
   halfbackLink: number | null;
@@ -717,15 +717,14 @@ async function loadTeamSnapshot(
       roster = raw.filter(isMatchPlayerSource).map(readPlayerSnapshot);
     }
   } else {
-    const players = await listHumanPlayers(teamId);
-    roster = players;
+    roster = await listHumanPlayers(teamId);
   }
   return {
     teamId,
     teamName,
     isBot: botControlled || !profile || Boolean(profile.deletionDate),
     ...kit,
-    division: Number(profile?.leagueLevel ?? 1),
+    division: Number(profile?.division ?? 1),
     chemistry: profile
       ? {
           scrumCohesion: profile.scrumCohesion,
@@ -814,7 +813,7 @@ async function createHistory(match: Schema["Match"]["type"], teamId: string, isH
     managerProfileId: teamId,
     seasonMonth: String(match.seasonMonth),
     competitionType: String(match.competitionType),
-    leagueLevel: match.competitionType === "league" ? match.leagueLevel : null,
+    division: match.competitionType === "league" ? match.division : null,
     cupLevel: match.cupLevel,
     cupRound: match.cupRound,
     matchDateGmt: String(match.matchDateGmt),
@@ -1050,19 +1049,12 @@ async function finalizeAdHocClaim(match: Schema["Match"]["type"]) {
     if (latest.data.friendlyMatchGmtWeek !== week) {
       return;
     }
-    let claims: Array<FriendlyClaimRecord>;
-    try {
-      const raw: unknown = JSON.parse(
-        String(latest.data.friendlyMatchClaimsJson ?? "[]"),
-      ) as unknown;
-      if (!Array.isArray(raw)) {
-        throw new Error("invalid");
-      }
-      const rawItems: Array<unknown> = Array.from(raw, (item: unknown) => item);
-      claims = rawItems.filter(isFriendlyClaimRecord);
-    } catch {
+    const oldJson = String(latest.data.friendlyMatchClaimsJson ?? "[]");
+    const raw = parseStoredJson(oldJson);
+    if (!Array.isArray(raw)) {
       throw new Error("The weekly friendly claim data is invalid.");
     }
+    const claims = raw.filter(isFriendlyClaimRecord);
     const claim = claims.find((item) => item.slot === match.initiatorFriendlySlot);
     if (!claim || (claim.status !== "claimed" && claim.status !== "played")) {
       throw new Error("The initiating friendly claim is missing.");
@@ -1073,7 +1065,6 @@ async function finalizeAdHocClaim(match: Schema["Match"]["type"]) {
     const nextClaims = claims.map((item) =>
       item.slot === match.initiatorFriendlySlot ? { ...item, status: "played" } : item,
     );
-    const oldJson = String(latest.data.friendlyMatchClaimsJson ?? "[]");
     const result = await client.graphql({
       query: UPDATE_PROFILE,
       variables: {
@@ -1155,8 +1146,7 @@ export const handler = async (event: MatchEvent) => {
                   typeof result.data.shortsColor === "string" ? result.data.shortsColor : null,
                 deletionDate:
                   typeof result.data.deletionDate === "string" ? result.data.deletionDate : null,
-                leagueLevel:
-                  typeof result.data.leagueLevel === "number" ? result.data.leagueLevel : null,
+                division: typeof result.data.division === "number" ? result.data.division : null,
                 scrumCohesion:
                   typeof result.data.scrumCohesion === "number" ? result.data.scrumCohesion : null,
                 lineoutSynchronisation:
@@ -1195,26 +1185,8 @@ export const handler = async (event: MatchEvent) => {
     Boolean(profileById.get(awayTeamId)?.deletionDate);
   const homeProfile = profileById.get(homeTeamId);
   const awayProfile = profileById.get(awayTeamId);
-  const humanHomeJerseyColor = normalizeKitColor(homeProfile?.jerseyColor);
-  const humanHomeShortsColor = normalizeKitColor(homeProfile?.shortsColor);
-  const humanAwayJerseyColor = normalizeKitColor(awayProfile?.jerseyColor);
-  const humanAwayShortsColor = normalizeKitColor(awayProfile?.shortsColor);
-  const homeKit = {
-    jerseyColor: homeBotControlled
-      ? getBotKitColor(humanAwayJerseyColor, !awayBotControlled)
-      : humanHomeJerseyColor,
-    shortsColor: homeBotControlled
-      ? getBotKitColor(humanAwayShortsColor, !awayBotControlled)
-      : humanHomeShortsColor,
-  };
-  const awayKit = {
-    jerseyColor: awayBotControlled
-      ? getBotKitColor(humanHomeJerseyColor, !homeBotControlled)
-      : humanAwayJerseyColor,
-    shortsColor: awayBotControlled
-      ? getBotKitColor(humanHomeShortsColor, !homeBotControlled)
-      : humanAwayShortsColor,
-  };
+  const homeKit = matchKit(homeBotControlled, homeProfile);
+  const awayKit = matchKit(awayBotControlled, awayProfile);
   const initialState = {
     matchId,
     field: { length: 100, width: 70, unit: "relative-units" },

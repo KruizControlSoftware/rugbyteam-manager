@@ -5,7 +5,6 @@ import { RootDocument } from "../routes/__root";
 
 vi.mock("../lib/amplify-config", () => ({}));
 vi.mock("../components/Header", () => ({ default: () => null }));
-vi.mock("../components/Footer", () => ({ default: () => null }));
 vi.mock(import("@tanstack/react-router"), async (importOriginal) => ({
   ...(await importOriginal()),
   HeadContent: () => <></>,
@@ -20,5 +19,6 @@ test("the root layout provides tooltip context to onboarding routes", () => {
       </Tooltip>
     </RootDocument>,
   );
+  expect(html).toContain("<title>Robo-Rugby Manager</title>");
   expect(html).toContain("Height");
 });

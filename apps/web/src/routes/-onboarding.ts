@@ -1,3 +1,4 @@
+import { onboardingPath } from "@/lib/onboarding-progress";
 import { redirect } from "@tanstack/react-router";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { GENERATE_SQUAD_DRAFT, TOTAL_INITIAL_SQUAD_SIZE } from "@rugbyteam-manager/schemas";
@@ -15,12 +16,7 @@ export async function checkManagerStep(userId: string, path: string) {
       (p) => p.owner === userId || String(p.owner ?? "").startsWith(userId + "::"),
     );
     if (profile) {
-      const to =
-        profile.isSquadInitialized === true
-          ? "/"
-          : profile.isPlayersLocked === true
-            ? "/onboarding-chemistry"
-            : "/onboarding-squad";
+      const to = onboardingPath(profile);
       if (path !== to && !(path === "/about" && to === "/")) {
         throw redirect({ to, replace: true });
       }
@@ -68,7 +64,7 @@ export async function generateSquad(managerProfileId: string, expectedDraft: str
   const client = await loadAmplifyDataClient();
   const result = await client.mutations.generateInitialSquad({ managerProfileId, expectedDraft });
   if (result.errors?.length || result.data !== true) {
-    throw new Error("Unable to complete squad generation. Reload to try again.");
+    throw new Error("Unable to complete squad generation. Reload to try again.", { cause: result });
   }
 }
 

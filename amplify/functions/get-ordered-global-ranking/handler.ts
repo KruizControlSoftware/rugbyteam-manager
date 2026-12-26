@@ -1,3 +1,4 @@
+import { listGlobalRankings } from "../shared/list-global-rankings";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -14,25 +15,7 @@ export const handler: Schema["getOrderedGlobalRanking"]["functionHandler"] = asy
     throw new Error("Unauthorized");
   }
 
-  const rankings: Array<{ teamId: string; ranking: number; delta: number }> = [];
-  let nextToken: string | null | undefined;
-  do {
-    const page = await client.models.GlobalRanking.listGlobalRankingsByGlobalRankingPartition({
-      globalRankingPartition: "GLOBAL",
-      nextToken,
-    });
-    if (page.errors?.length) {
-      throw new Error(page.errors[0]?.message ?? "Could not load global rankings.");
-    }
-    rankings.push(
-      ...page.data.flatMap((item) =>
-        typeof item.teamId === "string" && typeof item.ranking === "number"
-          ? [{ teamId: item.teamId, ranking: item.ranking, delta: Number(item.delta ?? 0) }]
-          : [],
-      ),
-    );
-    nextToken = page.nextToken;
-  } while (nextToken);
+  const rankings = await listGlobalRankings(client);
 
   rankings.sort(
     (left, right) => left.ranking - right.ranking || left.teamId.localeCompare(right.teamId),

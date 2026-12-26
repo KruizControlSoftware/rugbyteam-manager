@@ -1,6 +1,10 @@
-import { useState } from "react";
+import { signedOutOrThrow } from "@/lib/auth-guard";
+import { useRecovery } from "@/components/RecoveryProvider";
+import { z } from "zod";
+import { ValidatedField } from "@/components/ui/validated-field";
+import { useEffect, useRef, useState } from "react";
 import { createFileRoute, useNavigate, redirect } from "@tanstack/react-router";
-import { useForm } from "@tanstack/react-form";
+import { revalidateLogic, useForm, useStore } from "@tanstack/react-form";
 import {
   signIn,
   signUp,
@@ -11,6 +15,12 @@ import {
   getCurrentUser,
 } from "aws-amplify/auth";
 import { LoginSchema, RegisterSchema, ResetPasswordSchema } from "@rugbyteam-manager/schemas";
+import {
+  forgetRegistration,
+  pendingRegistrationKey,
+  readPendingRegistration,
+  rememberRegistration,
+} from "@/lib/pending-registration";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -21,24 +31,41 @@ export const Route = createFileRoute("/auth")({
   // Auth state is browser-backed; do not evaluate getCurrentUser during SSR.
   ssr: false,
   beforeLoad: async () => {
-    const user = await getCurrentUser().catch(() => null);
+    const user = await getCurrentUser().catch(signedOutOrThrow);
     if (user) {
+      if (user.signInDetails?.loginId) {
+        forgetRegistration(user.signInDetails.loginId);
+      }
       throw redirect({ to: "/", replace: true });
     }
   },
   component: AuthPage,
 });
 
+const resetEmailSchema = ResetPasswordSchema.extend({ code: z.string(), newPassword: z.string() });
+const codeFormat = /^\d{6}$/;
+const verificationHint = "Please enter the 6-digit verification code.";
+const resetConfirmationSchema = ResetPasswordSchema.extend({
+  code: ResetPasswordSchema.shape.code.regex(codeFormat, verificationHint),
+});
+
 function AuthPage() {
   const navigate = useNavigate();
-  const [activeTab, setActiveTab] = useState<"login" | "register" | "reset">("login");
+  const [pending, setPending] = useState(readPendingRegistration);
+  const [activeTab, setActiveTab] = useState<"login" | "register" | "reset">(
+    pending ? "register" : "login",
+  );
+  const recover = useRecovery();
   const [serverError, setServerError] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
 
   // Registration verification step state
-  const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
+  const verificationRequest = useRef<symbol | null>(null);
+  const [canReturnToLogin, setCanReturnToLogin] = useState(false);
   const [verificationCode, setVerificationCode] = useState("");
-  const [isVerifying, setIsVerifying] = useState(false);
+  const [codeError, setCodeError] = useState<string>();
+  const [codeAttempt, setCodeAttempt] = useState(0);
+  const [busy, setBusy] = useState<"confirm" | "resend" | null>(null);
 
   // Password reset step state ('REQUEST' -> 'CONFIRM')
   const [resetStep, setResetStep] = useState<"REQUEST" | "CONFIRM">("REQUEST");
@@ -46,7 +73,8 @@ function AuthPage() {
   // --- 1. LOGIN FORM ---
   const loginForm = useForm({
     defaultValues: { email: "", password: "" },
-    validators: { onSubmit: LoginSchema },
+    validationLogic: revalidateLogic(),
+    validators: { onDynamic: LoginSchema },
     onSubmit: async ({ value }) => {
       setServerError(null);
       setInfoMessage(null);
@@ -57,18 +85,18 @@ function AuthPage() {
         });
 
         if (result.nextStep.signInStep === "CONFIRM_SIGN_UP") {
-          setPendingVerificationEmail(value.email);
-          setActiveTab("register");
-          setInfoMessage(
-            "Please confirm your email address with the 6-digit code sent to your inbox.",
-          );
+          beginVerification(value.email);
           return;
         }
 
         if (result.isSignedIn) {
+          forgetRegistration(value.email);
           await navigate({ to: "/", replace: true });
         }
       } catch (error) {
+        if (recover(error, () => loginForm.handleSubmit())) {
+          return;
+        }
         setServerError(error instanceof Error ? error.message : "Failed to sign in.");
       }
     },
@@ -77,7 +105,8 @@ function AuthPage() {
   // --- 2. REGISTRATION FORM ---
   const registerForm = useForm({
     defaultValues: { email: "", password: "", confirmPassword: "" },
-    validators: { onSubmit: RegisterSchema },
+    validationLogic: revalidateLogic(),
+    validators: { onDynamic: RegisterSchema },
     onSubmit: async ({ value }) => {
       setServerError(null);
       setInfoMessage(null);
@@ -91,97 +120,199 @@ function AuthPage() {
         });
 
         if (nextStep.signUpStep === "CONFIRM_SIGN_UP") {
-          setPendingVerificationEmail(value.email);
-          setInfoMessage(`We sent a 6-digit verification code to ${value.email}.`);
+          beginVerification(value.email);
         }
       } catch (error) {
+        if (error instanceof Error && error.name === "UsernameExistsException") {
+          beginVerification(value.email, true);
+          return;
+        }
+        if (error instanceof Error && error.name === "InvalidPasswordException") {
+          registerForm.setFieldMeta("password", (meta) => ({
+            ...meta,
+            errorMap: { ...meta.errorMap, onDynamic: [{ message: error.message }] },
+          }));
+          return;
+        }
+        if (recover(error, () => registerForm.handleSubmit())) {
+          return;
+        }
         setServerError(error instanceof Error ? error.message : "Registration failed.");
       }
     },
   });
 
-  async function handleConfirmRegistration(e: React.FormEvent) {
-    e.preventDefault();
-    if (!pendingVerificationEmail || verificationCode.length !== 6) {
-      setServerError("Please enter the 6-digit verification code.");
-      return;
-    }
-
-    setServerError(null);
-    setIsVerifying(true);
-    try {
-      await confirmSignUp({
-        username: pendingVerificationEmail,
-        confirmationCode: verificationCode.trim(),
-      });
-      setPendingVerificationEmail(null);
-      setVerificationCode("");
-      setActiveTab("login");
-      setInfoMessage("Email verified! You can now sign in to create your rugby club.");
-    } catch (error) {
-      setServerError(error instanceof Error ? error.message : "Invalid verification code.");
-    } finally {
-      setIsVerifying(false);
-    }
+  function beginVerification(email: string, duplicate = false) {
+    loginForm.reset();
+    registerForm.reset();
+    setPending(rememberRegistration(email, duplicate));
+    setActiveTab("register");
   }
 
-  async function handleResendCode() {
-    if (!pendingVerificationEmail) {
+  function returnToLogin() {
+    if (pending) {
+      forgetRegistration(pending.email);
+    }
+    setPending(null);
+    setCanReturnToLogin(false);
+    setVerificationCode("");
+    setCodeError(undefined);
+    setServerError(null);
+    setInfoMessage(null);
+    setActiveTab("login");
+  }
+
+  useEffect(() => {
+    function syncRegistration(event: StorageEvent) {
+      if (event.key !== pendingRegistrationKey) {
+        return;
+      }
+      // Discard late confirmation or resend results from the previous screen.
+      verificationRequest.current = null;
+      setBusy(null);
+      const next = readPendingRegistration();
+      setPending(next);
+      setVerificationCode("");
+      setCodeError(undefined);
+      setCanReturnToLogin(false);
+      setServerError(null);
+      setInfoMessage(null);
+      setActiveTab(next ? "register" : "login");
+    }
+    window.addEventListener("storage", syncRegistration);
+    return () => window.removeEventListener("storage", syncRegistration);
+  }, []);
+
+  async function verifyEmail(action: "confirm" | "resend") {
+    if (!pending || verificationRequest.current) {
       return;
     }
+    const confirmationCode = verificationCode.trim();
+    setCodeAttempt((count) => count + 1);
+    setCodeError(undefined);
+    if (action === "confirm" && !codeFormat.test(confirmationCode)) {
+      setCodeError(verificationHint);
+      return;
+    }
+
+    const request = Symbol();
+    verificationRequest.current = request;
+    setBusy(action);
     setServerError(null);
+    setInfoMessage(null);
     try {
-      await resendSignUpCode({ username: pendingVerificationEmail });
-      setInfoMessage(`A new verification code was sent to ${pendingVerificationEmail}.`);
+      if (action === "resend") {
+        await resendSignUpCode({ username: pending.email });
+        if (verificationRequest.current !== request) {
+          return;
+        }
+        setInfoMessage("A new code was sent. Use the most recent email.");
+      } else {
+        await confirmSignUp({ username: pending.email, confirmationCode });
+        if (verificationRequest.current !== request) {
+          return;
+        }
+        returnToLogin();
+        setInfoMessage("Email verified! You can now sign in to create your rugby club.");
+      }
+      setVerificationCode("");
+      setCodeError(undefined);
     } catch (error) {
-      setServerError(error instanceof Error ? error.message : "Could not resend code.");
+      if (verificationRequest.current !== request) {
+        return;
+      }
+      if (error instanceof Error && error.name === "NotAuthorizedException") {
+        // Confirmation may have succeeded on another device or before a lost response.
+        setCanReturnToLogin(true);
+        setServerError(
+          "If you already verified this email, return to Login. Otherwise request a new code.",
+        );
+      } else if (error instanceof Error && error.name === "CodeMismatchException") {
+        setCodeError(error.message);
+      } else if (error instanceof Error && error.name === "ExpiredCodeException") {
+        setCodeError(
+          "This code has expired. Select Resend verification code to request a new one.",
+        );
+      } else {
+        if (recover(error, () => verifyEmail(action))) {
+          return;
+        }
+        setServerError(
+          error instanceof Error ? error.message : "Verification failed. Please retry.",
+        );
+      }
+    } finally {
+      if (verificationRequest.current === request) {
+        verificationRequest.current = null;
+        setBusy(null);
+      }
     }
   }
 
   // --- 3. FORGOT PASSWORD FORM ---
   const resetForm = useForm({
     defaultValues: { email: "", code: "", newPassword: "" },
+    validationLogic: revalidateLogic(),
+    validators: { onDynamic: resetStep === "REQUEST" ? resetEmailSchema : resetConfirmationSchema },
     onSubmit: async ({ value }) => {
       setServerError(null);
       setInfoMessage(null);
 
       try {
         if (resetStep === "REQUEST") {
-          if (!value.email.includes("@")) {
-            setServerError("Enter a valid email address.");
-            return;
-          }
           await resetPassword({ username: value.email });
+          clearResetChallenge(value.email);
           setResetStep("CONFIRM");
           setInfoMessage(`Password reset code sent to ${value.email}.`);
         } else {
-          const parsed = ResetPasswordSchema.safeParse(value);
-          if (!parsed.success) {
-            setServerError(parsed.error.issues[0]?.message ?? "Invalid reset input.");
-            return;
-          }
           await confirmResetPassword({
-            username: parsed.data.email,
-            confirmationCode: parsed.data.code,
-            newPassword: parsed.data.newPassword,
+            username: value.email,
+            confirmationCode: value.code,
+            newPassword: value.newPassword,
           });
+          resetForm.reset();
           setResetStep("REQUEST");
           setActiveTab("login");
           setInfoMessage("Password updated! Sign in with your new password.");
         }
       } catch (error) {
-        setServerError(error instanceof Error ? error.message : "Password reset failed.");
+        if (
+          error instanceof Error &&
+          resetStep === "CONFIRM" &&
+          (error.name === "CodeMismatchException" || error.name === "ExpiredCodeException")
+        ) {
+          resetForm.setFieldMeta("code", (meta) => ({
+            ...meta,
+            errorMap: { ...meta.errorMap, onDynamic: [{ message: error.message }] },
+          }));
+        } else if (error instanceof Error && error.name === "InvalidPasswordException") {
+          resetForm.setFieldMeta("newPassword", (meta) => ({
+            ...meta,
+            errorMap: { ...meta.errorMap, onDynamic: [{ message: error.message }] },
+          }));
+        } else {
+          if (recover(error, () => resetForm.handleSubmit())) {
+            return;
+          }
+          setServerError(error instanceof Error ? error.message : "Password reset failed.");
+        }
       }
     },
   });
 
+  function clearResetChallenge(email: string) {
+    // Keep the original defaults so the next render doesn't replace the submitted email.
+    resetForm.reset({ email, code: "", newPassword: "" }, { keepDefaultValues: true });
+  }
+
+  const loginAttempt = useStore(loginForm.store, (state) => state.submissionAttempts);
+  const registerAttempt = useStore(registerForm.store, (state) => state.submissionAttempts);
+  const resetAttempt = useStore(resetForm.store, (state) => state.submissionAttempts);
   return (
     <div className="flex min-h-screen items-center justify-center px-4">
-      <Card className="w-full max-w-md border-slate-800 bg-slate-900 text-slate-100">
+      <Card className="w-full max-w-md border-slate-800">
         <CardHeader className="text-center">
-          <CardTitle className="text-2xl font-bold tracking-tight">
-            Rugby Team Manager MMO
-          </CardTitle>
+          <CardTitle className="text-2xl font-bold tracking-tight">Robo-Rugby Manager</CardTitle>
           <CardDescription className="text-slate-400">
             Sign in or register your club to enter the competition
           </CardDescription>
@@ -189,7 +320,10 @@ function AuthPage() {
 
         <CardContent>
           {serverError && (
-            <div className="mb-4 rounded-md border border-red-500/40 bg-red-950/50 p-3 text-sm text-red-300">
+            <div
+              role="alert"
+              className="mb-4 rounded-md border border-red-500/40 bg-red-950/50 p-3 text-sm text-red-300"
+            >
               {serverError}
             </div>
           )}
@@ -201,8 +335,16 @@ function AuthPage() {
           )}
 
           <Tabs
-            value={activeTab}
+            value={pending ? "register" : activeTab}
             onValueChange={(val) => {
+              if (
+                pending ||
+                registerForm.state.isSubmitting ||
+                loginForm.state.isSubmitting ||
+                resetForm.state.isSubmitting
+              ) {
+                return;
+              }
               setServerError(null);
               setInfoMessage(null);
               if (val === "login" || val === "register" || val === "reset") {
@@ -210,15 +352,20 @@ function AuthPage() {
               }
             }}
           >
-            <TabsList className="grid w-full grid-cols-3 bg-slate-800">
-              <TabsTrigger value="login">Login</TabsTrigger>
+            <TabsList aria-label="Authentication" className="grid grid-cols-3">
+              <TabsTrigger value="login" disabled={!!pending}>
+                Login
+              </TabsTrigger>
               <TabsTrigger value="register">Register</TabsTrigger>
-              <TabsTrigger value="reset">Reset</TabsTrigger>
+              <TabsTrigger value="reset" disabled={!!pending}>
+                Reset
+              </TabsTrigger>
             </TabsList>
 
             {/* LOGIN TAB */}
-            <TabsContent value="login" className="mt-4">
+            <TabsContent value="login">
               <form
+                noValidate
                 onSubmit={(e) => {
                   e.preventDefault();
                   void loginForm.handleSubmit();
@@ -229,19 +376,19 @@ function AuthPage() {
                   {(field) => (
                     <div className="space-y-1.5">
                       <Label htmlFor="login-email">Email</Label>
-                      <Input
-                        id="login-email"
-                        type="email"
-                        placeholder="manager@club.com"
-                        value={field.state.value}
-                        onBlur={field.handleBlur}
-                        onChange={(e) => field.handleChange(e.target.value)}
-                      />
-                      {field.state.meta.errors[0] && (
-                        <p className="text-xs text-red-400">
-                          {String(field.state.meta.errors[0].message ?? field.state.meta.errors[0])}
-                        </p>
-                      )}
+                      <ValidatedField
+                        message={field.state.meta.errors[0]?.message}
+                        attempt={loginAttempt}
+                      >
+                        <Input
+                          id="login-email"
+                          type="email"
+                          placeholder="manager@club.com"
+                          value={field.state.value}
+                          onBlur={field.handleBlur}
+                          onChange={(e) => field.handleChange(e.target.value)}
+                        />
+                      </ValidatedField>
                     </div>
                   )}
                 </loginForm.Field>
@@ -250,18 +397,18 @@ function AuthPage() {
                   {(field) => (
                     <div className="space-y-1.5">
                       <Label htmlFor="login-password">Password</Label>
-                      <Input
-                        id="login-password"
-                        type="password"
-                        value={field.state.value}
-                        onBlur={field.handleBlur}
-                        onChange={(e) => field.handleChange(e.target.value)}
-                      />
-                      {field.state.meta.errors[0] && (
-                        <p className="text-xs text-red-400">
-                          {String(field.state.meta.errors[0].message ?? field.state.meta.errors[0])}
-                        </p>
-                      )}
+                      <ValidatedField
+                        message={field.state.meta.errors[0]?.message}
+                        attempt={loginAttempt}
+                      >
+                        <Input
+                          id="login-password"
+                          type="password"
+                          value={field.state.value}
+                          onBlur={field.handleBlur}
+                          onChange={(e) => field.handleChange(e.target.value)}
+                        />
+                      </ValidatedField>
                     </div>
                   )}
                 </loginForm.Field>
@@ -277,43 +424,72 @@ function AuthPage() {
             </TabsContent>
 
             {/* REGISTER + EMAIL VERIFICATION TAB */}
-            <TabsContent value="register" className="mt-4">
-              {pendingVerificationEmail ? (
+            <TabsContent value="register">
+              {pending ? (
                 <form
+                  noValidate
                   onSubmit={(e) => {
-                    void handleConfirmRegistration(e);
+                    e.preventDefault();
+                    void verifyEmail("confirm");
                   }}
                   className="space-y-4"
                 >
+                  <p className="text-sm text-slate-200">
+                    {pending.duplicate
+                      ? "If you started this registration, use the code from your latest email. Your original password still applies."
+                      : "Enter the 6-digit verification code sent to your email."}
+                    <span className="block font-medium">{pending.email}</span>
+                  </p>
                   <div className="space-y-1.5">
                     <Label htmlFor="verify-code">6-Digit Verification Code</Label>
-                    <Input
-                      id="verify-code"
-                      inputMode="numeric"
-                      maxLength={6}
-                      placeholder="123456"
-                      value={verificationCode}
-                      onChange={(e) => setVerificationCode(e.target.value)}
-                    />
+                    <ValidatedField message={codeError} attempt={codeAttempt}>
+                      <Input
+                        id="verify-code"
+                        autoComplete="one-time-code"
+                        disabled={!!busy}
+                        inputMode="numeric"
+                        maxLength={6}
+                        placeholder="123456"
+                        value={verificationCode}
+                        onChange={(e) => {
+                          const next = e.target.value;
+                          setVerificationCode(next);
+                          setCodeError(
+                            codeError && !codeFormat.test(next) ? verificationHint : undefined,
+                          );
+                        }}
+                      />
+                    </ValidatedField>
                   </div>
 
-                  <Button type="submit" className="w-full" disabled={isVerifying}>
-                    {isVerifying ? "Verifying..." : "Confirm Email"}
+                  <Button type="submit" className="w-full" disabled={!!busy}>
+                    {busy === "confirm" ? "Verifying..." : "Confirm Email"}
                   </Button>
 
                   <Button
                     type="button"
                     variant="ghost"
                     className="w-full text-xs text-slate-400"
-                    onClick={() => {
-                      void handleResendCode();
-                    }}
+                    disabled={!!busy}
+                    onClick={() => void verifyEmail("resend")}
                   >
-                    Resend verification code
+                    {busy === "resend" ? "Sending…" : "Resend verification code"}
                   </Button>
+                  {(pending.duplicate || canReturnToLogin) && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      className="w-full text-sm"
+                      disabled={!!busy}
+                      onClick={returnToLogin}
+                    >
+                      Already verified? Return to Login
+                    </Button>
+                  )}
                 </form>
               ) : (
                 <form
+                  noValidate
                   onSubmit={(e) => {
                     e.preventDefault();
                     void registerForm.handleSubmit();
@@ -324,21 +500,19 @@ function AuthPage() {
                     {(field) => (
                       <div className="space-y-1.5">
                         <Label htmlFor="reg-email">Email</Label>
-                        <Input
-                          id="reg-email"
-                          type="email"
-                          placeholder="manager@club.com"
-                          value={field.state.value}
-                          onBlur={field.handleBlur}
-                          onChange={(e) => field.handleChange(e.target.value)}
-                        />
-                        {field.state.meta.errors[0] && (
-                          <p className="text-xs text-red-400">
-                            {String(
-                              field.state.meta.errors[0].message ?? field.state.meta.errors[0],
-                            )}
-                          </p>
-                        )}
+                        <ValidatedField
+                          message={field.state.meta.errors[0]?.message}
+                          attempt={registerAttempt}
+                        >
+                          <Input
+                            id="reg-email"
+                            type="email"
+                            placeholder="manager@club.com"
+                            value={field.state.value}
+                            onBlur={field.handleBlur}
+                            onChange={(e) => field.handleChange(e.target.value)}
+                          />
+                        </ValidatedField>
                       </div>
                     )}
                   </registerForm.Field>
@@ -347,21 +521,19 @@ function AuthPage() {
                     {(field) => (
                       <div className="space-y-1.5">
                         <Label htmlFor="reg-password">Password</Label>
-                        <Input
-                          id="reg-password"
-                          type="password"
-                          placeholder="Min 8 chars, 1 uppercase, 1 number"
-                          value={field.state.value}
-                          onBlur={field.handleBlur}
-                          onChange={(e) => field.handleChange(e.target.value)}
-                        />
-                        {field.state.meta.errors[0] && (
-                          <p className="text-xs text-red-400">
-                            {String(
-                              field.state.meta.errors[0].message ?? field.state.meta.errors[0],
-                            )}
-                          </p>
-                        )}
+                        <ValidatedField
+                          message={field.state.meta.errors[0]?.message}
+                          attempt={registerAttempt}
+                        >
+                          <Input
+                            id="reg-password"
+                            type="password"
+                            placeholder="Min 8 chars, 1 uppercase, 1 number"
+                            value={field.state.value}
+                            onBlur={field.handleBlur}
+                            onChange={(e) => field.handleChange(e.target.value)}
+                          />
+                        </ValidatedField>
                       </div>
                     )}
                   </registerForm.Field>
@@ -370,20 +542,18 @@ function AuthPage() {
                     {(field) => (
                       <div className="space-y-1.5">
                         <Label htmlFor="reg-confirm">Confirm Password</Label>
-                        <Input
-                          id="reg-confirm"
-                          type="password"
-                          value={field.state.value}
-                          onBlur={field.handleBlur}
-                          onChange={(e) => field.handleChange(e.target.value)}
-                        />
-                        {field.state.meta.errors[0] && (
-                          <p className="text-xs text-red-400">
-                            {String(
-                              field.state.meta.errors[0].message ?? field.state.meta.errors[0],
-                            )}
-                          </p>
-                        )}
+                        <ValidatedField
+                          message={field.state.meta.errors[0]?.message}
+                          attempt={registerAttempt}
+                        >
+                          <Input
+                            id="reg-confirm"
+                            type="password"
+                            value={field.state.value}
+                            onBlur={field.handleBlur}
+                            onChange={(e) => field.handleChange(e.target.value)}
+                          />
+                        </ValidatedField>
                       </div>
                     )}
                   </registerForm.Field>
@@ -400,8 +570,9 @@ function AuthPage() {
             </TabsContent>
 
             {/* FORGOT PASSWORD RESET TAB */}
-            <TabsContent value="reset" className="mt-4">
+            <TabsContent value="reset">
               <form
+                noValidate
                 onSubmit={(e) => {
                   e.preventDefault();
                   void resetForm.handleSubmit();
@@ -412,14 +583,19 @@ function AuthPage() {
                   {(field) => (
                     <div className="space-y-1.5">
                       <Label htmlFor="reset-email">Account Email</Label>
-                      <Input
-                        id="reset-email"
-                        type="email"
-                        disabled={resetStep === "CONFIRM"}
-                        value={field.state.value}
-                        onBlur={field.handleBlur}
-                        onChange={(e) => field.handleChange(e.target.value)}
-                      />
+                      <ValidatedField
+                        message={field.state.meta.errors[0]?.message}
+                        attempt={resetAttempt}
+                      >
+                        <Input
+                          id="reset-email"
+                          type="email"
+                          disabled={resetStep === "CONFIRM"}
+                          value={field.state.value}
+                          onBlur={field.handleBlur}
+                          onChange={(e) => field.handleChange(e.target.value)}
+                        />
+                      </ValidatedField>
                     </div>
                   )}
                 </resetForm.Field>
@@ -430,14 +606,19 @@ function AuthPage() {
                       {(field) => (
                         <div className="space-y-1.5">
                           <Label htmlFor="reset-code">6-Digit Reset Code</Label>
-                          <Input
-                            id="reset-code"
-                            inputMode="numeric"
-                            maxLength={6}
-                            value={field.state.value}
-                            onBlur={field.handleBlur}
-                            onChange={(e) => field.handleChange(e.target.value)}
-                          />
+                          <ValidatedField
+                            message={field.state.meta.errors[0]?.message}
+                            attempt={resetAttempt}
+                          >
+                            <Input
+                              id="reset-code"
+                              inputMode="numeric"
+                              maxLength={6}
+                              value={field.state.value}
+                              onBlur={field.handleBlur}
+                              onChange={(e) => field.handleChange(e.target.value)}
+                            />
+                          </ValidatedField>
                         </div>
                       )}
                     </resetForm.Field>
@@ -446,13 +627,18 @@ function AuthPage() {
                       {(field) => (
                         <div className="space-y-1.5">
                           <Label htmlFor="reset-new-pw">New Password</Label>
-                          <Input
-                            id="reset-new-pw"
-                            type="password"
-                            value={field.state.value}
-                            onBlur={field.handleBlur}
-                            onChange={(e) => field.handleChange(e.target.value)}
-                          />
+                          <ValidatedField
+                            message={field.state.meta.errors[0]?.message}
+                            attempt={resetAttempt}
+                          >
+                            <Input
+                              id="reset-new-pw"
+                              type="password"
+                              value={field.state.value}
+                              onBlur={field.handleBlur}
+                              onChange={(e) => field.handleChange(e.target.value)}
+                            />
+                          </ValidatedField>
                         </div>
                       )}
                     </resetForm.Field>
@@ -476,7 +662,12 @@ function AuthPage() {
                     type="button"
                     variant="ghost"
                     className="w-full text-xs text-slate-400"
-                    onClick={() => setResetStep("REQUEST")}
+                    onClick={() => {
+                      clearResetChallenge(resetForm.state.values.email);
+                      setInfoMessage(null);
+                      setServerError(null);
+                      setResetStep("REQUEST");
+                    }}
                   >
                     Use a different email
                   </Button>

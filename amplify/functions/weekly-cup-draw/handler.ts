@@ -1,10 +1,14 @@
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
-import { DEFAULT_MATCH_TIME_GMT, resolveFixtureKickoffTimeGmt } from "@rugbyteam-manager/schemas";
+import {
+  getSeasonCalendarDates,
+  DEFAULT_MATCH_TIME_GMT,
+  resolveFixtureKickoffTimeGmt,
+} from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/weekly-cup-draw";
 import type { Schema } from "../../data/resource";
-import { matchIndexLevel, fixtureExpiryEpoch } from "../shared/match-index";
+import { matchIndexDivision, fixtureExpiryEpoch } from "../shared/match-index";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 Amplify.configure(resourceConfig, libraryOptions);
@@ -14,12 +18,6 @@ interface CupTeam {
   id: string;
   name: string;
   isBot: boolean;
-}
-
-function parseNextSaturday(date: string): string {
-  const next = new Date(`${date}T00:00:00.000Z`);
-  next.setUTCDate(next.getUTCDate() + 7);
-  return next.toISOString().slice(0, 10);
 }
 
 async function ensureFixture(
@@ -36,7 +34,7 @@ async function ensureFixture(
   }
   const created = await client.models.Match.create({
     ...input,
-    leagueLevel: matchIndexLevel(input),
+    division: matchIndexDivision(input),
     expiresAt: fixtureExpiryEpoch(String(input.seasonMonth)),
   });
   if (created.errors?.length && !(await client.models.Match.get({ id: String(input.id) })).data) {
@@ -48,9 +46,11 @@ async function ensureFixture(
 
 export const handler = async (): Promise<{ seasonMonth: string; roundsCreated: number }> => {
   const seasonMonth = new Date().toISOString().slice(0, 7);
+  const [year, month] = seasonMonth.split("-").map(Number);
+  const { cupDates } = getSeasonCalendarDates(year, month);
   const firstPage = await client.models.Match.listMatchesBySeasonAndCompetition({
     seasonMonth,
-    competitionType: "cup",
+    competitionType: { eq: "cup" },
   });
   if (firstPage.errors?.length) {
     throw new Error(firstPage.errors[0]?.message ?? "Could not load current cup fixtures.");
@@ -60,7 +60,7 @@ export const handler = async (): Promise<{ seasonMonth: string; roundsCreated: n
   while (nextToken) {
     const page = await client.models.Match.listMatchesBySeasonAndCompetition({
       seasonMonth,
-      competitionType: "cup",
+      competitionType: { eq: "cup" },
       nextToken,
     });
     if (page.errors?.length) {
@@ -114,14 +114,14 @@ export const handler = async (): Promise<{ seasonMonth: string; roundsCreated: n
               isBot: Boolean(match.awayIsBot),
             };
       });
-      const nextDate = current.map((match) => String(match.matchDateGmt)).sort()[0];
+      const nextDate = cupDates[nextRound - 1];
       if (!nextDate) {
         continue;
       }
       roundsToCreate.push({
         level,
         nextRound,
-        matchDate: parseNextSaturday(nextDate),
+        matchDate: nextDate,
         winners,
       });
     }

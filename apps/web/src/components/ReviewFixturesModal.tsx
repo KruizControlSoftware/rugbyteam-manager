@@ -11,7 +11,7 @@ import { SeasonScheduleView } from "@/components/SeasonScheduleView";
 
 interface ReviewFixturesModalProps {
   managerProfileId: string;
-  currentLeagueLevel: number;
+  currentDivision: number;
   seasonMonth: string;
   preferredMatchTimeGmt: string;
   pendingPreferredMatchTimeGmt?: string | null;
@@ -25,7 +25,7 @@ interface ReviewFixturesModalProps {
 
 export function ReviewFixturesModal({
   managerProfileId,
-  currentLeagueLevel,
+  currentDivision,
   seasonMonth,
   preferredMatchTimeGmt,
   pendingPreferredMatchTimeGmt,
@@ -38,14 +38,14 @@ export function ReviewFixturesModal({
 }: ReviewFixturesModalProps) {
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-h-[94dvh] w-[calc(100%-1rem)] max-w-7xl gap-4 overflow-y-auto border-slate-700 bg-slate-950 text-slate-100 sm:w-[calc(100%-2rem)]">
+      <DialogContent className="max-h-[94dvh] w-[calc(100%-1rem)] max-w-7xl overflow-y-auto border-slate-700 bg-slate-950 text-slate-100 sm:w-[calc(100%-2rem)]">
         <DialogHeader className="pr-8 text-left">
           <DialogTitle className="text-xl sm:text-2xl">Review Fixtures</DialogTitle>
         </DialogHeader>
         <SeasonScheduleView
           displayMode="schedule"
           myTeamId={managerProfileId}
-          currentLeagueLevel={currentLeagueLevel}
+          currentDivision={currentDivision}
           seasonMonth={seasonMonth}
           preferredMatchTimeGmt={preferredMatchTimeGmt}
           pendingPreferredMatchTimeGmt={pendingPreferredMatchTimeGmt}
