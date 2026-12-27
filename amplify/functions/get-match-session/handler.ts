@@ -229,7 +229,11 @@ export async function handler(event: {
   }
   return {
     matchId,
-    status: match.status === "completed" ? "completed" : (session?.status ?? match.status),
+    // Admission starts the clock. Instructions need the session created by the worker.
+    status:
+      match.status === "completed"
+        ? "completed"
+        : (session?.status ?? (match.status === "live" ? "starting" : match.status)),
     startedAtIso: String(session?.startedAtIso ?? match.liveStartedAtIso ?? ""),
     completedAtIso: session?.completedAtIso ?? null,
     homeTries: Number(session?.homeTries ?? 0),

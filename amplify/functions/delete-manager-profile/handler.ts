@@ -2,6 +2,7 @@ import { isOwnedAvatarPath } from "../shared/avatar-path";
 import { deleteMatchSessionData } from "../shared/match-cleanup";
 import { requireScore } from "../shared/competition-job";
 import { releaseAlias } from "../shared/manager-alias";
+import { missingLogin, orphanDeletionDate } from "../shared/missing-login";
 import { commit, key as rowKey, read, scan, table, valueOf } from "../shared/onboarding-store";
 import {
   AdminDeleteUserCommand,
@@ -120,16 +121,67 @@ async function releaseCleanupLease(runId: string, token: string): Promise<void> 
 async function claimDeletionStart(
   managerProfileId: string,
   deletionDate: string,
+  profile: {
+    owner: unknown;
+    createdAt: string;
+    deletionRevision?: unknown;
+    orphanedAt?: unknown;
+    deletionStartedAt?: unknown;
+  },
 ): Promise<"started" | "busy" | "not-due"> {
-  const nowEpochSeconds = Math.floor(Date.now() / 1000);
-  const today = new Date().toISOString().slice(0, 10);
+  if (profile.deletionStartedAt) {
+    // Resuming an irreversible claim must never create a new grace period.
+    return "started";
+  }
+  // The caller has verified that the club key is the original owner's sub.
+  const missing = await missingLogin(
+    cognito,
+    process.env.MANAGER_USER_POOL_ID ?? "",
+    managerProfileId,
+  );
+  const now = new Date();
+  const nowEpochSeconds = Math.floor(now.getTime() / 1000);
+  const today = now.toISOString().slice(0, 10);
+  if (profile.orphanedAt) {
+    if (typeof profile.orphanedAt !== "string" || !missing) {
+      throw new Error("Cannot verify orphaned club retirement. Cleanup paused.");
+    }
+    const confirmed = new Date(profile.orphanedAt);
+    if (!Number.isFinite(confirmed.getTime()) || deletionDate < orphanDeletionDate(confirmed)) {
+      throw new Error("Cannot verify the login removal date. Cleanup paused.");
+    }
+  }
+  // A voluntary date can fall between external removal and the next daily
+  // check. Mark the newly discovered orphan instead of claiming the club.
+  const defer = missing && !profile.orphanedAt;
+  const input = defer
+    ? {
+        id: managerProfileId,
+        orphanedAt: now.toISOString(),
+        deletionDate: orphanDeletionDate(now),
+        deletionRevision: Number(profile.deletionRevision ?? 0) + 1,
+      }
+    : { id: managerProfileId, deletionStartedAt: now.toISOString() };
   const result = await client.graphql({
     query: CONDITIONAL_PROFILE_UPDATE,
     variables: {
-      input: { id: managerProfileId, deletionStartedAt: new Date().toISOString() },
+      input,
       condition: {
         and: [
           { deletionDate: { eq: deletionDate, le: today } },
+          { owner: { eq: profile.owner } },
+          { createdAt: { eq: profile.createdAt } },
+          profile.orphanedAt
+            ? { orphanedAt: { eq: profile.orphanedAt } }
+            : { orphanedAt: { attributeExists: false } },
+          typeof profile.deletionRevision === "number"
+            ? { deletionRevision: { eq: profile.deletionRevision } }
+            : {
+                or: [
+                  { deletionRevision: { attributeExists: false } },
+                  { deletionRevision: { attributeType: "_null" } },
+                ],
+              },
           { deletionStartedAt: { attributeExists: false } },
           {
             or: [
@@ -143,7 +195,7 @@ async function claimDeletionStart(
     },
   });
   if (!("errors" in result) || !result.errors?.length) {
-    return "started";
+    return defer ? "not-due" : "started";
   }
   const current = await client.models.ManagerProfile.get({ id: managerProfileId });
   if (current.errors?.length) {
@@ -826,7 +878,7 @@ export const handler = async (event: unknown): Promise<"completed" | "busy" | "n
     if (typeof profile.deletionDate !== "string" || profile.deletionDate > today) {
       return "not-due";
     }
-    const start = await claimDeletionStart(managerProfileId, profile.deletionDate);
+    const start = await claimDeletionStart(managerProfileId, profile.deletionDate, profile);
     if (start === "busy") {
       return "busy";
     }

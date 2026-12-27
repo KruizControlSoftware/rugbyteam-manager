@@ -1,5 +1,5 @@
 import { assertServiceResult } from "@/lib/manager-data";
-import { useDashboardRevision, useDashboardWrite } from "./DashboardRefresh";
+import { useDashboardRevision, useDashboardSave, useDashboardWrite } from "./DashboardRefresh";
 import { useRecovery } from "@/components/RecoveryProvider";
 import { BotAvatar, TeamName } from "./BotAvatar";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
@@ -117,6 +117,7 @@ export interface MatchOpponentFlowProps {
   managerProfileId: string;
   mode: OpponentMode;
   onCancel: () => void;
+  onRefresh: () => void;
   onChallenge: (team: OpponentPreview) => void;
 }
 
@@ -141,6 +142,7 @@ export function MatchOpponentFlow({
   managerProfileId,
   mode,
   onCancel,
+  onRefresh,
   onChallenge,
 }: MatchOpponentFlowProps) {
   const [teams, setTeams] = useState<Array<TeamOption>>([]);
@@ -150,14 +152,16 @@ export function MatchOpponentFlow({
   const [loadingTeams, setLoadingTeams] = useState(true);
   const [loadingRanking, setLoadingRanking] = useState<number | null>(null);
   const [preview, setPreview] = useState<OpponentPreview | null>(null);
-  const [startingMatch, setStartingMatch] = useState(false);
+  const { pending, busy, run } = useDashboardSave("match");
+  const startingMatch = pending !== null;
+  const [reopened] = useState(() => busy());
+  const waiting = reopened && startingMatch;
   const revision = useDashboardRevision();
   const [openedAt] = useState(revision);
-  useDashboardWrite(startingMatch || loadingRanking !== null);
+  useDashboardWrite(loadingRanking !== null);
   const currentPreview = useEffectEvent(() => preview);
   const recover = useRecovery();
   const [error, setError] = useState<string | null>(null);
-  const startInProgressRef = useRef(false);
   const isActiveRef = useRef(true);
   const [friendlyNextSlot, setFriendlyNextSlot] = useState<number | null>(null);
 
@@ -169,8 +173,12 @@ export function MatchOpponentFlow({
   }, []);
 
   useEffect(() => {
+    if (waiting) {
+      return;
+    }
     let active = true;
-    const resuming = revision !== openedAt;
+    const resuming = revision !== openedAt || reopened;
+    let checkClaim = mode === "challenge" && !resuming;
     const cachePrefix = `rugbyteam:${mode}-opponents:${managerProfileId}:`;
     async function loadTeams() {
       setLoadingTeams(true);
@@ -221,23 +229,42 @@ export function MatchOpponentFlow({
           }
         }
         // Recovering a claim can launch a match. Only do that on explicit entry.
-        if (mode === "challenge" && !resuming) {
+        if (checkClaim) {
           const client = await loadAmplifyDataClient();
-          const { data, errors } = await client.mutations.claimDailyChallenge({
-            managerProfileId,
-            action: "recover",
-          });
-          assertServiceResult(errors, "Could not check today's challenge.", !!data);
           if (!active) {
             return;
           }
-          const recovered = parseResponse(
-            data,
-            recoverySchema,
-            "Today's challenge claim response was invalid.",
-          );
-          if (recovered.kind === "claim") {
-            setPreview(challengePreview(recovered));
+          checkClaim = false;
+          let listTeams = false;
+          await run({
+            key: "recover",
+            policy: "reload",
+            async write(current) {
+              const { data, errors } = await client.mutations.claimDailyChallenge({
+                managerProfileId,
+                action: "recover",
+              });
+              assertServiceResult(errors, "Please reload to check today's challenge.", !!data);
+              const recovered = parseResponse(
+                data,
+                recoverySchema,
+                "Please reload to check today's challenge.",
+              );
+              if (!current()) {
+                return;
+              }
+              if (recovered.kind === "claim") {
+                if (active) {
+                  setPreview(challengePreview(recovered));
+                } else {
+                  onRefresh();
+                }
+              } else {
+                listTeams = true;
+              }
+            },
+          });
+          if (!active || !listTeams) {
             return;
           }
         }
@@ -300,7 +327,7 @@ export function MatchOpponentFlow({
     return () => {
       active = false;
     };
-  }, [managerProfileId, mode, recover, revision, openedAt]);
+  }, [managerProfileId, mode, recover, revision, openedAt, reopened, waiting, run, onRefresh]);
 
   const visibleTeams = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -336,113 +363,112 @@ export function MatchOpponentFlow({
   }
 
   async function confirmOpponent() {
-    if (!preview || startInProgressRef.current) {
+    if (!preview || busy()) {
       return;
     }
-    startInProgressRef.current = true;
-    setStartingMatch(true);
     setError(null);
-    try {
-      // Recheck opponent availability immediately before starting because an
-      // opponent can enter a live match after the list was loaded.
-      const client = await loadAmplifyDataClient();
-      const { data, errors } =
-        mode === "challenge"
-          ? await client.mutations.claimDailyChallenge({
-              managerProfileId,
-              action: "claim",
-              ranking: preview.ranking,
-              expectedTeamName: preview.teamName,
-            })
-          : await client.mutations.claimFriendlyMatch({
-              managerProfileId,
-              action: "claim",
-              slot: friendlyNextSlot ?? 1,
-              ranking: preview.ranking,
-              expectedTeamName: preview.teamName,
-            });
-      assertServiceResult(errors, "Could not verify this team. Please try again.", !!data);
-      if (!isActiveRef.current) {
-        return;
-      }
-      if (mode === "challenge") {
-        const parsed = parseResponse(
-          data,
-          challengeSchema,
-          "The daily challenge claim response was invalid. Please try again.",
-        );
-        const opponent = challengePreview(parsed);
-        if (parsed.ranking !== preview.ranking || parsed.teamName !== preview.teamName) {
-          setPreview(opponent);
-          setError(
-            parsed.status === "played"
-              ? `Today's challenge was already played against ${parsed.teamName}.`
-              : `A challenge was already claimed today against ${parsed.teamName}. Review it and continue to play that same challenge.`,
+    return run({
+      key: "claim",
+      policy: "reload",
+      async write(current) {
+        // Recheck opponent availability immediately before starting because an
+        // opponent can enter a live match after the list was loaded.
+        const client = await loadAmplifyDataClient();
+        if (!current() || !isActiveRef.current) {
+          return;
+        }
+        const { data, errors } =
+          mode === "challenge"
+            ? await client.mutations.claimDailyChallenge({
+                managerProfileId,
+                action: "claim",
+                ranking: preview.ranking,
+                expectedTeamName: preview.teamName,
+              })
+            : await client.mutations.claimFriendlyMatch({
+                managerProfileId,
+                action: "claim",
+                slot: friendlyNextSlot ?? 1,
+                ranking: preview.ranking,
+                expectedTeamName: preview.teamName,
+              });
+        assertServiceResult(errors, "Please reload to verify the match.", !!data);
+        if (!current()) {
+          return;
+        }
+        if (!isActiveRef.current) {
+          onRefresh();
+          return;
+        }
+        if (mode === "challenge") {
+          const parsed = parseResponse(
+            data,
+            challengeSchema,
+            "Please reload to check the challenge.",
           );
-          return;
-        }
-        if (parsed.status === "played") {
-          setPreview(opponent);
-          setError("Today's challenge has already been played.");
-          return;
-        }
-        onChallenge(opponent);
-      } else {
-        const parsed = parseResponse(
-          data,
-          friendlySchema,
-          "The selected team details were invalid. Please try again.",
-        );
-        if (parsed.kind === "limit") {
-          setFriendlyNextSlot(6);
-          setError("You have played all five friendly matches available this week.");
-          return;
-        }
-        if (parsed.kind === "stale") {
-          setFriendlyNextSlot(parsed.expectedSlot);
-          recover(
-            new Error("Your weekly friendly-match list changed. Please select the team again."),
+          const opponent = challengePreview(parsed);
+          if (parsed.ranking !== preview.ranking || parsed.teamName !== preview.teamName) {
+            setPreview(opponent);
+            setError(
+              parsed.status === "played"
+                ? `Today's challenge was already played against ${parsed.teamName}.`
+                : `A challenge was already claimed today against ${parsed.teamName}. Review it and continue to play that same challenge.`,
+            );
+            return;
+          }
+          if (parsed.status === "played") {
+            setPreview(opponent);
+            setError("Today's challenge has already been played.");
+            return;
+          }
+          onChallenge(opponent);
+        } else {
+          const parsed = parseResponse(
+            data,
+            friendlySchema,
+            "Please reload to check the friendly match.",
           );
-          return;
+          if (parsed.kind === "limit") {
+            setFriendlyNextSlot(6);
+            setError("You have played all five friendly matches available this week.");
+            return;
+          }
+          if (parsed.kind === "stale") {
+            setFriendlyNextSlot(parsed.expectedSlot);
+            throw new Error(
+              "Your weekly friendly-match list changed. Please select the team again.",
+            );
+          }
+          setFriendlyNextSlot(6 - parsed.matchesRemaining);
+          if (parsed.ranking !== preview.ranking || parsed.teamName !== preview.teamName) {
+            setPreview({ ...parsed, kind: "preview", ranking: parsed.ranking });
+            setError(
+              "The friendly-match retry returned a different opponent. Review it and try again.",
+            );
+            return;
+          }
+          if (parsed.status === "played") {
+            setError(
+              "This weekly friendly-match slot was already played. Select the next available slot.",
+            );
+            return;
+          }
+          onChallenge({
+            ...parsed,
+            kind: "preview",
+            ranking: preview.ranking,
+            challengeSeed: parsed.seed,
+            friendlyMatchSlot: parsed.slot,
+            friendlyMatchesRemaining: parsed.matchesRemaining,
+            matchId: parsed.matchId,
+            opponentTeamId: parsed.opponentTeamId,
+          });
         }
-        setFriendlyNextSlot(6 - parsed.matchesRemaining);
-        if (parsed.ranking !== preview.ranking || parsed.teamName !== preview.teamName) {
-          setPreview({ ...parsed, kind: "preview", ranking: parsed.ranking });
-          setError(
-            "The friendly-match retry returned a different opponent. Review it and try again.",
-          );
-          return;
-        }
-        if (parsed.status === "played") {
-          setError(
-            "This weekly friendly-match slot was already played. Select the next available slot.",
-          );
-          return;
-        }
-        onChallenge({
-          ...parsed,
-          kind: "preview",
-          ranking: preview.ranking,
-          challengeSeed: parsed.seed,
-          friendlyMatchSlot: parsed.slot,
-          friendlyMatchesRemaining: parsed.matchesRemaining,
-          matchId: parsed.matchId,
-          opponentTeamId: parsed.opponentTeamId,
-        });
-      }
-    } catch (error_) {
-      if (isActiveRef.current) {
-        if (recover(error_)) {
-          return;
-        }
-        setError(error_ instanceof Error ? error_.message : "Could not verify this team.");
-      }
-    } finally {
-      startInProgressRef.current = false;
-      if (isActiveRef.current) {
-        setStartingMatch(false);
-      }
-    }
+      },
+      failure(error) {
+        setError(error instanceof Error ? error.message : "Could not verify this team.");
+      },
+    });
   }
 
   return (
@@ -502,7 +528,7 @@ export function MatchOpponentFlow({
               </p>
             )}
             <DialogFooter className="shrink-0 border-t border-slate-800 p-4 sm:p-6">
-              <Button variant="outline" onClick={() => setPreview(null)}>
+              <Button variant="outline" disabled={startingMatch} onClick={() => setPreview(null)}>
                 Cancel
               </Button>
               <Button

@@ -156,6 +156,9 @@ test("only the retired manager's local and tab data are removed and late reads p
   for (const store of stores) {
     expect(store.has(newer[0])).toBe(true);
     expect(store.has(clubScope(club) + "season-view:v3:today")).toBe(false);
+    expect(store.has(clubScope(club) + "today-match:today")).toBe(false);
+    expect(store.has(clubScope(club) + "dashboard:lineup")).toBe(true);
+    expect(store.has(clubScope({ ...club, id: "club2" }) + "today-match:today")).toBe(true);
   }
   cleanEstablishedClubCache(club.id, { ...club, createdAt: "2026-02-01T10:00:00.000Z" });
   for (const store of stores) {

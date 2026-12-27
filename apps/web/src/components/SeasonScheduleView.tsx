@@ -8,7 +8,7 @@ import { BotAvatar, TeamName } from "./BotAvatar";
 import { localDateTime, kickoffOptions, kickoffChangeDate, matchInstant } from "@/lib/local-time";
 import { useDayStart } from "@/lib/use-day-start";
 import { projectPendingKickoff } from "@/lib/fixture-kickoff";
-import { useDashboardClub, useDashboardRevision, useDashboardWrite } from "./DashboardRefresh";
+import { useDashboardClub, useFixtureRevision, useDashboardSave } from "./DashboardRefresh";
 import { clubScope, assertServiceResult } from "@/lib/manager-data";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
@@ -51,7 +51,6 @@ export interface SeasonScheduleViewProps {
   archives: ReadonlyArray<ArchivedSeasonItem>;
   onRefresh?: () => void | Promise<void>;
   onMatchesLoaded?: (matches: ReadonlyArray<SeasonMatchItem>) => void;
-  matchEventVersion?: number;
   completedId?: string;
 }
 
@@ -70,7 +69,6 @@ export function SeasonScheduleView({
   archives,
   onRefresh,
   onMatchesLoaded,
-  matchEventVersion = 0,
   completedId,
 }: SeasonScheduleViewProps) {
   const [selectedArchiveId, setSelectedArchiveId] = useState<string>(archives[0]?.id ?? "");
@@ -86,14 +84,14 @@ export function SeasonScheduleView({
   const queryKey = `${displayMode}:${myTeamId}:${seasonMonth}:${currentDivision}:${preferredMatchTimeGmt}`;
   const viewLoaded = loadedQueryKey === queryKey;
   const [kickoffError, setKickoffError] = useState<string | null>(null);
-  const [savingTime, setSavingTime] = useState<string | null>(null);
+  const kickoff = useDashboardSave("kickoff");
+  const savingTime = kickoff.pending;
   const isSavingTime = savingTime !== null;
   const persistedPreferredTime =
     pendingPreferredMatchTimeGmt || preferredMatchTimeGmt || DEFAULT_MATCH_TIME_GMT;
   const selectedTimeGmt = savingTime ?? persistedPreferredTime;
-  const revision = useDashboardRevision();
+  const revision = useFixtureRevision();
   const scope = clubScope(useDashboardClub());
-  useDashboardWrite(isSavingTime);
 
   const todayGmt = useDayStart("GMT", displayMode === "schedule" && showKickoffTimeControl);
   const changeDate = kickoffChangeDate(new Date(todayGmt));
@@ -117,7 +115,7 @@ export function SeasonScheduleView({
     // Reload when the active preference rolls over to replace projected times. The loader is deliberately
     // not a dependency because it closes over this exact query identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queryKey, scope, revision, matchEventVersion, completedId]);
+  }, [queryKey, scope, revision, completedId]);
 
   async function loadSeasonView(requestId?: number, force = false, attempt = 0) {
     const activeRequestId = requestId ?? loadRequestId.current;
@@ -204,38 +202,36 @@ export function SeasonScheduleView({
     }
   }
 
-  async function handleKickoffTimeChange(nextTime: string) {
-    setSavingTime(nextTime);
+  function handleKickoffTimeChange(nextTime: string) {
     setKickoffError(null);
-    try {
-      const client = await loadAmplifyDataClient();
-      const { data, errors } = await client.mutations.updatePreferredMatchTime({
-        managerProfileId: myTeamId,
-        preferredMatchTimeGmt: nextTime,
-        expectedRevision: kickoffRevision,
-        expectedEffectiveDateGmt: changeDate,
-      });
-      assertServiceResult(
-        errors,
-        "Could not confirm the kick-off time. Please reload.",
-        data === nextTime,
-      );
-    } catch (error) {
-      setSavingTime(null);
-      if (recover(error, () => handleKickoffTimeChange(nextTime))) {
-        return;
-      }
-      setKickoffError(error instanceof Error ? error.message : "Could not save the kickoff time.");
-      return;
-    }
-    // The mutation succeeded. Retrying a failed refresh must never repeat the write.
-    try {
-      await onRefresh?.();
-    } catch (error) {
-      recover(error, onRefresh);
-    } finally {
-      setSavingTime(null);
-    }
+    const input = {
+      managerProfileId: myTeamId,
+      preferredMatchTimeGmt: nextTime,
+      expectedRevision: kickoffRevision,
+      expectedEffectiveDateGmt: changeDate,
+    };
+    return kickoff.run({
+      key: nextTime,
+      policy: "retry",
+      async write(active) {
+        const client = await loadAmplifyDataClient();
+        if (!active()) {
+          return;
+        }
+        const { data, errors } = await client.mutations.updatePreferredMatchTime(input);
+        assertServiceResult(
+          errors,
+          "Could not confirm the kick-off time. Please reload.",
+          data === nextTime,
+        );
+      },
+      refresh: onRefresh,
+      failure(error) {
+        setKickoffError(
+          error instanceof Error ? error.message : "Could not save the kickoff time.",
+        );
+      },
+    });
   }
 
   const myFixtures = useMemo(

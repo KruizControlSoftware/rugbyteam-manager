@@ -59,6 +59,7 @@ export async function changeProfileDeletion(
         "alias",
         "deletionRevision",
         "deletionDate",
+        "orphanedAt",
         "deletionStartedAt",
       ],
     },
@@ -81,6 +82,7 @@ export async function changeProfileDeletion(
     (profile.deletionRevision ?? 0) !== expectedRevision ||
     (profile.deletionDate ?? null) !== currentDate ||
     profile.deletionStartedAt ||
+    profile.orphanedAt ||
     ("confirmationAlias" in input.data &&
       aliasKey(profile.alias) !== aliasKey(input.data.confirmationAlias))
   ) {
@@ -103,6 +105,7 @@ export async function changeProfileDeletion(
             { owner: { eq: profile.owner } },
             { createdAt: { eq: expectedCreatedAt } },
             { deletionStartedAt: { attributeExists: false } },
+            { orphanedAt: { attributeExists: false } },
             expectedRevision === 0
               ? {
                   or: [

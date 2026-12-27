@@ -8,6 +8,7 @@ import type {
   PriorityAttributeKey,
   VirtualPlayer,
 } from "@rugbyteam-manager/schemas";
+import type { DraftLineup } from "@rugbyteam-manager/schemas/dashboard-drafts";
 
 const numberedPositions = [...STARTING_POSITIONS].sort((a, b) => a.number - b.number);
 export type PlayerTemplateSelection = Pick<VirtualPlayer, "templatePosition" | "templateApplied">;
@@ -127,6 +128,23 @@ export function synergyTeammates(
 }
 
 export { autoAssignLineup, byCreationOrder, starterIds } from "@rugbyteam-manager/schemas";
+
+export function sameLineup(a: DraftLineup, b: DraftLineup) {
+  return (
+    numberedPositions.every(({ number }) => a.starters[number] === b.starters[number]) &&
+    a.replacementIds.length === b.replacementIds.length &&
+    a.replacementIds.every((id, index) => id === b.replacementIds[index])
+  );
+}
+
+// Partial lineups and bench-only edits also need protection. A synced private
+// draft can still differ from the published lineup.
+export function autoAssignAction(current: DraftLineup, saved: DraftLineup, proposed: DraftLineup) {
+  if (sameLineup(current, proposed)) {
+    return "unchanged";
+  }
+  return sameLineup(current, saved) ? "assign" : "confirm";
+}
 
 // Preserve creation order within ties. Custom players follow numbered templates.
 export function orderedRoster(players: ReadonlyArray<VirtualPlayer>) {

@@ -135,7 +135,8 @@ function pruneClubStorage(userId: string, id: string, current?: ClubIdentity) {
       const created = key.slice(prefix.length).split(":", 1)[0];
       return (
         created < encodeURIComponent(current.createdAt) ||
-        key.startsWith(clubScope(current) + "season-view:")
+        key.startsWith(clubScope(current) + "season-view:") ||
+        key.startsWith(clubScope(current) + "today-match:")
       );
     }
     return (

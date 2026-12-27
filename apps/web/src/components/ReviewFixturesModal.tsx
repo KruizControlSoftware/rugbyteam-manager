@@ -19,7 +19,7 @@ interface ReviewFixturesModalProps {
   matches: ReadonlyArray<SeasonMatchItem>;
   archives: ReadonlyArray<ArchivedSeasonItem>;
   onMatchesLoaded: (matches: ReadonlyArray<SeasonMatchItem>) => void;
-  onRefresh: () => void;
+  onRefresh: () => Promise<void> | void;
   onClose: () => void;
 }
 

@@ -4,7 +4,7 @@ import { viewRecovery } from "@/lib/recovery";
 import type { Retry } from "@/lib/recovery";
 import { RecoveryDialog } from "./RecoveryDialog";
 
-type Issue = NonNullable<ReturnType<typeof viewRecovery>> & { owner: symbol };
+type Issue = NonNullable<ReturnType<typeof viewRecovery>> & { owner: symbol; slot: string };
 const Context = createContext<Dispatch<SetStateAction<Array<Issue>>> | null>(null);
 
 const Pending = createContext(false);
@@ -31,14 +31,18 @@ export function useRecovery() {
   }, [owner, update]);
 
   return useCallback(
-    (error: unknown, retry?: Retry) => {
+    (error: unknown, retry?: Retry, slot = "") => {
       const next = viewRecovery(error, retry);
       if (!next || !update) {
         return false;
       }
       if (mounted.current) {
-        const issue = { ...next, owner };
-        update((issues) => [...issues.filter((entry) => entry.owner !== owner), issue]);
+        // A dashboard can have several independent draft fields awaiting retry.
+        const issue = { ...next, owner, slot };
+        update((issues) => [
+          ...issues.filter((entry) => entry.owner !== owner || entry.slot !== slot),
+          issue,
+        ]);
       }
       return true;
     },
@@ -64,7 +68,9 @@ export function RecoveryProvider({ children }: { children: ReactNode }) {
     } catch (error) {
       const next = viewRecovery(error, current.retry) ?? { sync: "reload" as const };
       update((queue) =>
-        queue.map((issue) => (issue === current ? { ...next, owner: current.owner } : issue)),
+        queue.map((issue) =>
+          issue === current ? { ...next, owner: current.owner, slot: current.slot } : issue,
+        ),
       );
     } finally {
       running.current = false;

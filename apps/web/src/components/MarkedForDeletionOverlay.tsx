@@ -1,8 +1,7 @@
 import { assertServiceResult } from "@/lib/manager-data";
-import { useRecovery } from "@/components/RecoveryProvider";
 import { localDateTime } from "@/lib/local-time";
 import { useState } from "react";
-import { useDashboardWrite } from "./DashboardRefresh";
+import { useDashboardSave } from "./DashboardRefresh";
 import { useRouter } from "@tanstack/react-router";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Button } from "@/components/ui/button";
@@ -22,37 +21,41 @@ export function MarkedForDeletionOverlay({
   started: boolean;
   onCancelled: () => void;
 }) {
-  const recover = useRecovery();
+  const account = useDashboardSave("profile");
   const router = useRouter();
-  const [isUndoing, setIsUndoing] = useState(false);
+  const isUndoing = account.pending === "undo";
   const [error, setError] = useState<string | null>(null);
-  useDashboardWrite(isUndoing);
 
   async function undo() {
     if (!profileId || started || isUndoing) {
       return;
     }
-    setIsUndoing(true);
     setError(null);
-    try {
-      const client = await loadAmplifyDataClient();
-      const { data, errors } = await client.mutations.cancelProfileDeletion({
-        managerProfileId: profileId,
-        expectedCreatedAt: createdAt,
-        expectedRevision: deletionRevision,
-        expectedDate: deletionDate,
-      });
-      assertServiceResult(errors, "Please reload to verify the deletion status.", data === true);
-      onCancelled();
-      void router.invalidate();
-    } catch (error_) {
-      if (recover(error_)) {
-        return;
-      }
-      setError(error_ instanceof Error ? error_.message : "Could not cancel profile deletion.");
-    } finally {
-      setIsUndoing(false);
-    }
+    return account.run({
+      key: "undo",
+      policy: "reload",
+      async write(active) {
+        const client = await loadAmplifyDataClient();
+        if (!active()) {
+          return;
+        }
+        const { data, errors } = await client.mutations.cancelProfileDeletion({
+          managerProfileId: profileId,
+          expectedCreatedAt: createdAt,
+          expectedRevision: deletionRevision,
+          expectedDate: deletionDate,
+        });
+        assertServiceResult(errors, "Please reload to verify the deletion status.", data === true);
+
+        if (active()) {
+          onCancelled();
+        }
+      },
+      refresh: () => router.invalidate(),
+      failure(error) {
+        setError(error instanceof Error ? error.message : "Could not cancel profile deletion.");
+      },
+    });
   }
 
   return (
@@ -84,7 +87,7 @@ export function MarkedForDeletionOverlay({
           className="mt-5"
           type="button"
           variant="outline"
-          disabled={isUndoing || started}
+          disabled={account.pending !== null || started}
           onClick={() => void undo()}
         >
           {isUndoing ? "Undoing…" : "Undo"}

@@ -4,7 +4,7 @@ import {
   draftConflict,
   publishedDraft,
 } from "@rugbyteam-manager/schemas/dashboard-drafts";
-import { dashboardEditor } from "../dashboard-draft";
+import { dashboardEditor, reusableEditor } from "../dashboard-draft";
 
 type Request = {
   field: string;
@@ -65,6 +65,49 @@ beforeEach(() => {
   save.mockReset().mockImplementation(async (args) => write(args));
 });
 afterEach(() => vi.unstubAllGlobals());
+
+test("a fresh loader result cannot create a second writer during draft sync or publication", async () => {
+  const editor = team();
+  const entry = { editor, snapshot: Symbol() };
+  const refreshed = Symbol();
+  expect(reusableEditor(entry, entry.snapshot, false)).toBe(editor);
+  editor.stage("Edited Team");
+  const pending = editor.flush();
+  const reopened = reusableEditor(entry, refreshed, false);
+  expect(reopened).toBe(editor);
+  await Promise.all([pending, reopened!.flush()]);
+  expect(save).toHaveBeenCalledOnce();
+  expect(reusableEditor(entry, refreshed, true)).toBe(editor);
+  editor.setBlocked(true);
+  expect(reusableEditor(entry, refreshed, false)).toBe(editor);
+  editor.setBlocked(false);
+  expect(reusableEditor(entry, refreshed, false)).toBeUndefined();
+});
+
+test("a draft that finishes after navigation only notifies the reopened panel", async () => {
+  const editor = team();
+  const old = vi.fn();
+  const current = vi.fn();
+  const leave = editor.subscribe(old);
+  editor.stage("Edited Team");
+  const flushing = editor.flush();
+  leave();
+  const close = editor.subscribe(current);
+  await flushing;
+  expect(old).not.toHaveBeenCalled();
+  expect(current).toHaveBeenCalledOnce();
+  expect(editor.pending()).toBe(false);
+  expect(editor.changed()).toBe(true);
+  const draft = editor.acknowledged()!;
+  server.set("teamName", publishedDraft("teamName", draft));
+  editor.finish({ draft, value: "Edited Team" });
+  expect(current).toHaveBeenCalledTimes(2);
+  expect(editor.changed()).toBe(false);
+  close();
+  editor.stage("Third Name");
+  await editor.flush();
+  expect(current).toHaveBeenCalledTimes(2);
+});
 
 test("incomplete text and a partial lineup recover in another private session without publishing", async () => {
   const name = team();
@@ -203,6 +246,91 @@ test("blocked browser storage leaves the private server draft available", async 
 });
 
 const rivalLineup = slots([...players].reverse());
+const assigned = JSON.stringify({
+  starters: Object.fromEntries(players.slice(0, 15).map((id, i) => [i + 1, id])),
+  replacementIds: players.slice(15),
+});
+
+test("a remote discard supersedes Auto-Assign feedback, but refreshing our own draft does not", async () => {
+  const editor = lineup();
+  editor.stage(assigned);
+  await editor.flush();
+  expect(editor.receive(slots(), "0", editor.acknowledged())).toBe(false);
+
+  const other = lineup();
+  other.discard();
+  await other.flush();
+  expect(editor.receive(slots(), "0", other.acknowledged())).toBe(true);
+  expect(editor.current()).toBe(slots());
+  expect(editor.changed()).toBe(false);
+  expect(editor.receive(slots(), "0", other.acknowledged())).toBe(false);
+  expect(save).toHaveBeenCalledTimes(2);
+});
+
+test("publication feedback survives its own refresh and expires on a remote bench edit", async () => {
+  const editor = lineup();
+  editor.stage(assigned);
+  await editor.flush();
+  editor.finish({ draft: editor.acknowledged(), value: assigned });
+  const published = editor.acknowledged()!;
+  server.set("lineup", published);
+  expect(editor.receive(assigned, "1", published)).toBe(false);
+
+  const other = lineup("1", assigned);
+  const edited = DraftLineupSchema.parse(JSON.parse(assigned));
+  edited.replacementIds.reverse();
+  other.stage(JSON.stringify(edited));
+  await other.flush();
+  expect(editor.receive(assigned, "1", other.acknowledged())).toBe(true);
+  expect(editor.current()).toBe(other.current());
+  expect(editor.saved()).toBe(assigned);
+  expect(editor.changed()).toBe(true);
+});
+
+test("another tab publishing the displayed draft supersedes its earlier feedback", async () => {
+  const editor = lineup();
+  editor.stage(assigned);
+  await editor.flush();
+  const other = lineup();
+  other.finish({ draft: other.acknowledged(), value: assigned });
+  expect(editor.receive(assigned, "1", other.acknowledged())).toBe(true);
+  expect(editor.current()).toBe(assigned);
+  expect(editor.changed()).toBe(false);
+});
+
+test.each([true, false])(
+  "a late publication cannot consume another edit, synced %s",
+  async (synced) => {
+    const editor = lineup();
+    editor.stage(partial);
+    await editor.flush();
+    const submitted = { draft: editor.acknowledged(), value: editor.current() };
+    editor.stage(rivalLineup);
+    if (synced) {
+      await editor.flush();
+    }
+    expect(() => editor.acknowledged(submitted.value)).toThrow(draftConflict);
+    expect(() => editor.finish(submitted)).toThrow(draftConflict);
+    expect(editor.current()).toBe(rivalLineup);
+    expect(editor.saved()).toBe(slots());
+    expect(editor.pending()).toBe(!synced);
+    expect(lineup().current()).toBe(rivalLineup);
+  },
+);
+
+test("only the exact submitted lineup can be marked as published", async () => {
+  const editor = lineup();
+  editor.stage(partial);
+  await editor.flush();
+  const draft = editor.acknowledged();
+  expect(editor.acknowledged(partial)).toBe(draft);
+  expect(() => editor.finish({ draft: null, value: partial })).toThrow(draftConflict);
+  expect(() => editor.finish({ draft, value: rivalLineup })).toThrow(draftConflict);
+  editor.finish({ draft, value: partial });
+  expect(editor.saved()).toBe(partial);
+  expect(editor.changed()).toBe(false);
+  expect(editor.acknowledged()).toBe(publishedDraft("lineup", draft!));
+});
 
 async function offlineConflict(field: "teamName" | "lineup") {
   const [open, mine, theirs] =

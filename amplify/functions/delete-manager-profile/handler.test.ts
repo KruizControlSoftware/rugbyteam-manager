@@ -18,11 +18,13 @@ vi.mock(import("../shared/onboarding-store"), async (actual) => ({
 afterEach(() => {
   vi.unstubAllEnvs();
 });
+type LoginRequest = { input: { Username: string; UserPoolId: string } };
 const client = vi.hoisted(() => ({
   models: {},
   graphql: vi.fn(),
   removeObject: vi.fn(),
-  removeLogin: vi.fn(),
+  removeLogin: vi.fn<(input: LoginRequest) => Promise<Record<string, never>>>(),
+  checkLogin: vi.fn<(input: LoginRequest) => Promise<{ Enabled: boolean }>>(),
 }));
 vi.mock("aws-amplify", () => ({ Amplify: { configure: vi.fn() } }));
 vi.mock("aws-amplify/data", () => ({ generateClient: () => client }));
@@ -32,7 +34,13 @@ vi.mock("@aws-amplify/backend/function/runtime", () => ({
 vi.mock("$amplify/env/delete-manager-profile", () => ({ env: { AVATAR_BUCKET_NAME: "mock" } }));
 vi.mock("@aws-sdk/client-cognito-identity-provider", () => ({
   CognitoIdentityProviderClient: class {
-    send = client.removeLogin;
+    send(request: LoginRequest) {
+      return "check" in request ? client.checkLogin(request) : client.removeLogin(request);
+    }
+  },
+  AdminGetUserCommand: class {
+    readonly check = true;
+    constructor(readonly input: unknown) {}
   },
   AdminDeleteUserCommand: class {
     constructor(readonly input: unknown) {}
@@ -49,17 +57,20 @@ vi.mock("@aws-sdk/client-s3", () => ({
 
 const request = { internalCleanup: true, managerProfileId: "club" };
 const empty = async () => ({ data: [] });
-function pendingDeletion() {
-  const owner = "club::test";
+const realSub = "11111111-2222-4333-8444-555555555555";
+function pendingDeletion(id = "club") {
+  const owner = id + "::test";
   const run = {
-    id: "club",
+    id,
     owner,
-    ownerSub: "club",
-    managerProfileId: "club",
-    avatarKey: "avatars/eu-central-1:12345678-1234-1234-1234-123456789012/club/avatar-current.jpg",
+    ownerSub: id,
+    managerProfileId: id,
+    avatarKey:
+      "avatars/eu-central-1:12345678-1234-1234-1234-123456789012/" + id + "/avatar-current.jpg",
   };
   db.rows.mockReset().mockReturnValue([]);
   client.removeLogin.mockReset().mockResolvedValue({});
+  client.checkLogin.mockReset().mockResolvedValue({ Enabled: true });
   vi.stubEnv("MANAGER_USER_POOL_ID", "test-pool");
   let exists = true;
   for (const name of [
@@ -99,7 +110,7 @@ function pendingDeletion() {
   client.removeObject.mockReset();
   client.models = {
     ManagerProfile: {
-      get: async () => ({ data: exists ? { id: "club", owner } : null }),
+      get: async () => ({ data: exists ? { id, owner } : null }),
       list: empty,
     },
     ProfileDeletionRun: { get: async () => ({ data: run }) },
@@ -115,7 +126,7 @@ function pendingDeletion() {
     Player: { listPlayersByManagerProfileId: empty },
     MatchHistory: { listMatchHistoryByManagerAndDate: empty },
     LeagueStanding: { listStandingsByTeamId: empty },
-    GlobalRanking: { delete: async () => ({ data: { id: "club" } }) },
+    GlobalRanking: { delete: async () => ({ data: { id } }) },
     SeasonArchive: { list: empty },
   };
   return { removeProfile, removeRun, home, run };
@@ -300,38 +311,140 @@ test("an identity-only legacy path cannot authorize a permanent deletion", async
   expect(client.removeObject).not.toHaveBeenCalled();
 });
 
-test("a replacement just before a deletion claim is captured in the recovery journal", async () => {
-  const { run, removeRun } = pendingDeletion();
-  const fresh = run.avatarKey.replace("current", "new");
-  const deletionDate = "2020-01-01";
-  const create = vi.fn(async (input: unknown) => ({ data: input }));
+function dueOrphan() {
+  pendingDeletion();
+  client.checkLogin.mockReset();
+  const id = realSub;
+  const profile = {
+    id,
+    owner: id + "::original",
+    createdAt: "2019-01-01T00:00:00Z",
+    orphanedAt: "2020-01-15T12:00:00Z",
+    deletionDate: "2020-02-01",
+    deletionRevision: 3,
+  };
   Object.assign(client.models, {
-    ProfileDeletionRun: { get: async () => ({ data: null }), create },
-    ManagerProfile: {
-      get: async () => ({
-        data: { id: run.id, owner: run.owner, deletionDate, avatarKey: run.avatarKey },
-      }),
-    },
+    ProfileDeletionRun: { get: async () => ({ data: null }) },
+    ManagerProfile: { get: async () => ({ data: { ...profile } }) },
   });
-  db.read.mockResolvedValueOnce({
-    owner: { S: run.owner },
-    deletionStartedAt: { S: "started" },
-    deletionDate: { S: deletionDate },
-    avatarKey: { S: fresh },
-    avatarCleanupKey: { S: run.avatarKey },
-  });
-  await expect(handler(request)).resolves.toBe("completed");
-  expect(create).toHaveBeenCalledWith(
-    expect.objectContaining({ avatarKey: fresh, avatarCleanupKey: run.avatarKey }),
+  return { profile, input: { ...request, managerProfileId: id } };
+}
+test("a present login, verification failure or shortened grace period cannot start cleanup", async () => {
+  const { profile, input } = dueOrphan();
+  client.checkLogin
+    .mockResolvedValueOnce({ Enabled: false })
+    .mockRejectedValueOnce(new Error("network"));
+  await expect(handler(input)).rejects.toThrow("paused");
+  await expect(handler(input)).rejects.toThrow("verified");
+  profile.orphanedAt = "2020-01-31T22:00:00Z";
+  client.checkLogin.mockRejectedValueOnce(
+    Object.assign(new Error("gone"), { name: "UserNotFoundException" }),
   );
-  expect(client.removeObject).toHaveBeenCalledTimes(2);
-  for (const Key of [fresh, run.avatarKey]) {
-    expect(client.removeObject).toHaveBeenCalledWith(
-      expect.objectContaining({ input: expect.objectContaining({ Key }) }),
-    );
-  }
-  expect(removeRun).toHaveBeenCalledTimes(1);
+  await expect(handler(input)).rejects.toThrow("paused");
+  expect(client.checkLogin).toHaveBeenCalledTimes(3);
+  expect(client.graphql).not.toHaveBeenCalled();
+  expect(client.removeLogin).not.toHaveBeenCalled();
+  expect(db.commit).not.toHaveBeenCalled();
 });
+test("a support deferral between login verification and cleanup blocks the stale claim", async () => {
+  const { profile, input } = dueOrphan();
+  client.checkLogin.mockRejectedValueOnce(
+    Object.assign(new Error("gone"), { name: "UserNotFoundException" }),
+  );
+  client.graphql.mockImplementationOnce(async () => {
+    profile.deletionDate = "2099-01-01";
+    profile.deletionRevision++;
+    return { errors: [{ message: "ConditionalCheckFailedException" }] };
+  });
+  await expect(handler(input)).resolves.toBe("not-due");
+  expect(client.checkLogin).toHaveBeenCalledWith(
+    expect.objectContaining({ input: { UserPoolId: "test-pool", Username: profile.id } }),
+  );
+  expect(client.graphql.mock.calls[0][0].variables.condition.and).toEqual(
+    expect.arrayContaining([
+      { owner: { eq: profile.owner } },
+      { createdAt: { eq: profile.createdAt } },
+      { deletionRevision: { eq: 3 } },
+      { orphanedAt: { eq: profile.orphanedAt } },
+      { deletionDate: { eq: "2020-02-01", le: expect.any(String) } },
+    ]),
+  );
+  await expect(handler(input)).resolves.toBe("not-due");
+  expect(client.checkLogin).toHaveBeenCalledTimes(1);
+  expect(client.removeLogin).not.toHaveBeenCalled();
+  expect(db.commit).not.toHaveBeenCalled();
+});
+
+test("external loss just before a voluntary deadline starts a recovery window instead", async () => {
+  const { profile, input } = dueOrphan();
+  const old = { ...profile, orphanedAt: undefined };
+  Object.assign(client.models, { ManagerProfile: { get: async () => ({ data: old }) } });
+  client.checkLogin.mockRejectedValueOnce(
+    Object.assign(new Error("gone"), { name: "UserNotFoundException" }),
+  );
+  await expect(handler(input)).resolves.toBe("not-due");
+  const update = client.graphql.mock.calls[0][0].variables.input;
+  expect(update).toMatchObject({
+    id: profile.id,
+    deletionRevision: 4,
+    orphanedAt: expect.any(String),
+    deletionDate: expect.any(String),
+  });
+  expect(update.deletionDate > update.orphanedAt).toBe(true);
+  expect(update).not.toHaveProperty("deletionStartedAt");
+  expect(db.commit).not.toHaveBeenCalled();
+  expect(client.removeLogin).not.toHaveBeenCalled();
+});
+
+test.each([false, true])(
+  "capture the latest avatar and complete the existing cleanup journal, orphan %s",
+  async (orphan) => {
+    const { run, removeRun } = pendingDeletion(realSub);
+    const orphanedAt = orphan ? "2019-12-01T00:00:00Z" : undefined;
+    if (orphan) {
+      const absent = Object.assign(new Error("gone"), { name: "UserNotFoundException" });
+      client.checkLogin.mockRejectedValueOnce(absent);
+      client.removeLogin.mockRejectedValueOnce(absent);
+    }
+    const fresh = run.avatarKey.replace("current", "new");
+    const deletionDate = "2020-01-01";
+    const create = vi.fn(async (input: unknown) => ({ data: input }));
+    Object.assign(client.models, {
+      ProfileDeletionRun: { get: async () => ({ data: null }), create },
+      ManagerProfile: {
+        get: async () => ({
+          data: {
+            id: run.id,
+            owner: run.owner,
+            createdAt: "2019-01-01T00:00:00Z",
+            deletionDate,
+            orphanedAt,
+            avatarKey: run.avatarKey,
+          },
+        }),
+      },
+    });
+    db.read.mockResolvedValueOnce({
+      owner: { S: run.owner },
+      deletionStartedAt: { S: "started" },
+      deletionDate: { S: deletionDate },
+      avatarKey: { S: fresh },
+      avatarCleanupKey: { S: run.avatarKey },
+    });
+    await expect(handler({ ...request, managerProfileId: realSub })).resolves.toBe("completed");
+    expect(client.checkLogin).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ avatarKey: fresh, avatarCleanupKey: run.avatarKey }),
+    );
+    expect(client.removeObject).toHaveBeenCalledTimes(2);
+    for (const Key of [fresh, run.avatarKey]) {
+      expect(client.removeObject).toHaveBeenCalledWith(
+        expect.objectContaining({ input: expect.objectContaining({ Key }) }),
+      );
+    }
+    expect(removeRun).toHaveBeenCalledTimes(1);
+  },
+);
 
 test("permanent deletion removes only the original login, then exchanges the leased journal for a temporary block", async () => {
   const { removeRun } = pendingDeletion();

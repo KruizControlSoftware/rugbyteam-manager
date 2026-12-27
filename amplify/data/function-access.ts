@@ -57,7 +57,7 @@ export const dataFields = {
   ],
   claimDailyChallenge: matchClaim,
   claimFriendlyMatch: matchClaim,
-  submitMatchCommand: ["createMatchCommand", "getManagerProfile", "getMatch", "getMatchCommand"],
+  submitMatchCommand: ["getManagerProfile", "getMatch", "updateMatchCommand"],
   getMatchSession: [
     "getManagerProfile",
     "getMatch",
@@ -154,7 +154,7 @@ export const dataFields = {
     "getMatchSimulation",
     "listMatchCommandsByMatchAndTime",
     "listPlayersByManagerProfileId",
-    "onCreateMatchCommand",
+    "onUpdateMatchCommand",
     "updateManagerProfile",
     "updateMatchSession",
   ],
@@ -247,7 +247,7 @@ function fieldArn(api: IGraphqlApi, field: string) {
   if (/^(create|update|delete)[A-Z]/.test(field)) {
     return base + "Mutation/fields/" + field;
   }
-  if (field === "onCreateMatchCommand") {
+  if (field === "onUpdateMatchCommand") {
     return base + "Subscription/fields/" + field;
   }
   throw new Error("Unknown AppSync operation: " + field);

@@ -1,9 +1,13 @@
-import { DEFAULT_TACTICS, SavedTacticSchema } from "@rugbyteam-manager/schemas/match-tactics";
+import {
+  DEFAULT_TACTICS,
+  SavedTacticSchema,
+  LIVE_MATCH_WINDOW_MS,
+} from "@rugbyteam-manager/schemas/match-tactics";
 import type { SavedTactic, TacticId } from "@rugbyteam-manager/schemas/match-tactics";
 import { z } from "zod";
 
 export const COUNTDOWN_WINDOW_MS = 300_000;
-export const LIVE_MATCH_WINDOW_MS = 240_000;
+export { LIVE_MATCH_WINDOW_MS };
 const WATCH_WINDOW_MS = 10_000;
 
 export function matchClock(
@@ -106,7 +110,9 @@ export function readMatchSnapshot(raw: unknown) {
   const progress = initialProgress(startedAtIso);
   progress.finished = status === "completed" || match.status === "completed";
   // A pre-start read with sequence zero must not consume the actual start event.
-  if (progress.finished || eventSequence > 0) {
+  if (status === "starting" && !progress.finished && eventSequence === 0) {
+    progress.sequence = -1;
+  } else if (progress.finished || eventSequence > 0) {
     progress.sequence = progress.finished ? 4 : eventSequence;
   }
   progress.homeScore = (progress.finished ? match.homeScore : null) ?? homeTries * 5;

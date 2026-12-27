@@ -6,6 +6,7 @@ type Row = typeof original & {
   deletionDate?: string | null;
   deletionRevision?: number;
   deletionStartedAt?: string;
+  orphanedAt?: string;
 };
 type Response =
   | { data: { updateManagerProfile: Row | null } }
@@ -154,6 +155,17 @@ test.each(["schedule", "undo"])("only one simultaneous %s wins", async (action) 
   expect(results.filter((x) => x.status === "fulfilled")).toHaveLength(1);
   expect(results.filter((x) => x.status === "rejected")).toHaveLength(1);
   expect(row.deletionRevision).toBe(action === "undo" ? 2 : 1);
+});
+test("a stale login cannot undo a confirmed orphan, including a race during Undo", async () => {
+  await confirm();
+  api.change.mockImplementationOnce(async (request) => {
+    row.orphanedAt = new Date().toISOString();
+    return apply(request);
+  });
+  await expect(cancel()).rejects.toThrow("updated elsewhere");
+  await expect(cancel()).rejects.toThrow("updated elsewhere");
+  expect(row.deletionDate).toBe(firstDate);
+  expect(api.change).toHaveBeenCalledTimes(2);
 });
 test("an intervening permanent deletion claim prevents Undo", async () => {
   await confirm();

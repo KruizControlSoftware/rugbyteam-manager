@@ -186,17 +186,16 @@ profile is needed to display another club's saved results.
 ## Permanent account deletion and registering again
 
 The game uses one scheduled path for deleting an account, its profile and
-the linked Cognito login. The manager can undo the request until cleanup
-claims it. The due date is the first UTC month boundary after the 32-day
-waiting period. Keep the existing result snapshots and standing positions.
+the linked Cognito login. For a voluntary request the manager can undo it
+until cleanup claims it. The normal due date is the first UTC month boundary
+after the 32-day waiting period. Keep result snapshots and standing positions.
 
 The cleanup worker verifies the profile key and owner against the deletion
 journal. It removes the club data and any verified avatars before calling
 [Cognito AdminDeleteUser](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminDeleteUser.html)
 with the original subject in this project's user pool. A missing login on
 retry is safe. Other failures leave the journal in place. Never retry by
-email, alias or a replacement profile's ID. Deleting a login directly in
-Cognito bypasses the game's workflow and can strand club data.
+email, alias or a replacement profile's ID.
 
 The last transaction replaces the leased journal with a 48-hour block
 in the setup draft table. It retains only the original subject key, a
@@ -213,6 +212,56 @@ A verified retirement clears that subject's copies in the current browser.
 A disconnected device can retain old bytes, but a new club never loads them.
 Older unscoped offline edits are ineligible for automatic recovery. Server
 drafts for current clubs remain available.
+
+### A login removed outside the game
+
+`ReconcileManagerLogins` runs once at the end of the midnight workflow.
+It reads only subject IDs from [Cognito ListUsers](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_ListUsers.html)
+and club IDs from the alias reservations. Keep the one-reservation-per-profile
+invariant described above, including during migrations. An incomplete club with
+a profile is covered. Pre-registration drafts retain their normal expiry.
+
+An omitted subject is only a candidate. The worker checks the profile owner
+and original subject, then requires an explicit `UserNotFoundException` from
+[AdminGetUser](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminGetUser.html).
+Disabled users, rejected requests and timeouts never prove deletion.
+Failure of one candidate does not skip the others. See the midnight failure
+queue if retries are exhausted. The job adds no browser traffic. The list
+and reservation reads scale with the directory and club counts. Individual
+lookups can contribute to active-user billing.
+
+The worker sets `orphanedAt` once, advances `deletionRevision` and uses
+the existing `deletionDate` index. The deadline is the first instant of the
+next UTC month unless less than 72 hours remain, in which case it moves one
+more month. Time runs from confirmed absence, which may be later than removal.
+For example, confirmation at 00:00 GMT on December 29 gives January 1.
+One second later gives February 1. A previously requested voluntary deletion
+also gets this protection if the login disappears before cleanup claims it.
+Cleanup verifies the subject again before starting. An interrupted, already
+claimed deletion resumes through its journal.
+
+### Future support recovery
+
+The club retains its original key, owner and alias while awaiting cleanup.
+An obsolete login session cannot cancel an orphan retirement. There is no
+public recovery endpoint. A new login with the same email has no claim on
+the old club.
+
+For a verified support case, before cleanup starts, a trusted operator can
+defer the deadline to a later first of the month. Use a single conditional
+update requiring the original profile key, owner, creation time, orphan
+timestamp, deletion date and revision to match and `deletionStartedAt` to be
+absent. Advance the revision in the same update. Preserve `orphanedAt`.
+Re-read and verify the deadline. Stop on conflict or a cleanup claim.
+Repeated checks respect the deferral. It keeps the club under the normal
+pending-deletion rules.
+
+The support process and verified ownership transfer remain future work.
+Registration and the browser's route checks both use the Cognito subject
+as the profile key. Changing only the owner would leave the club invisible
+to the new login and ownership of dependent data inconsistent. Plan that
+migration together with profile lookup, drafts, permissions, avatar access
+and the retirement checks. Never infer ownership from a reused email or alias.
 
 ## Draft and recent match retention
 

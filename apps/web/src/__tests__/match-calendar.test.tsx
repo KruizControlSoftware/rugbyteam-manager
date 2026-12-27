@@ -1,4 +1,4 @@
-import { DashboardClub } from "../components/DashboardRefresh";
+import { DashboardClub, DashboardSaveProvider } from "../components/DashboardRefresh";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test, vi } from "vite-plus/test";
 import {
@@ -321,17 +321,19 @@ const schedule = (pending: string | null) =>
   renderToStaticMarkup(
     <TooltipProvider>
       <DashboardClub.Provider value={{ id: "mine", createdAt: "2026-12-01T10:00:00.000Z" }}>
-        <SeasonScheduleView
-          displayMode="schedule"
-          myTeamId="mine"
-          currentDivision={1}
-          seasonMonth="2026-12"
-          preferredMatchTimeGmt="17:00"
-          pendingPreferredMatchTimeGmt={pending}
-          preferredMatchTimeEffectiveDateGmt="2026-12-28"
-          matches={[]}
-          archives={[]}
-        />
+        <DashboardSaveProvider>
+          <SeasonScheduleView
+            displayMode="schedule"
+            myTeamId="mine"
+            currentDivision={1}
+            seasonMonth="2026-12"
+            preferredMatchTimeGmt="17:00"
+            pendingPreferredMatchTimeGmt={pending}
+            preferredMatchTimeEffectiveDateGmt="2026-12-28"
+            matches={[]}
+            archives={[]}
+          />
+        </DashboardSaveProvider>
       </DashboardClub.Provider>
     </TooltipProvider>,
   );

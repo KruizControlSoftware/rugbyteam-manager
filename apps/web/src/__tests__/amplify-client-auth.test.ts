@@ -14,6 +14,7 @@ vi.mock("@/lib/load-amplify-data-client", () => ({
 }));
 
 import { GENERATE_SQUAD_DRAFT } from "@rugbyteam-manager/schemas";
+import { classifyFailure } from "../lib/recovery";
 import { checkManagerStep, loadOnboardingPlayers, loadSquadEditor } from "../routes/-onboarding";
 import { Route as AuthRoute } from "../routes/auth";
 import {
@@ -40,6 +41,7 @@ describe("client-side Amplify auth route flow", () => {
     await expect(loadAuthenticatedUserContext()).rejects.toMatchObject({
       options: { to: "/auth" },
     });
+    expect(mocks.loadAmplifyDataClient).not.toHaveBeenCalled();
   });
 
   test.each([
@@ -48,12 +50,10 @@ describe("client-side Amplify auth route flow", () => {
     [{ isPlayersLocked: true }, "/onboarding-chemistry"],
     [{ isSquadInitialized: true, isPlayersLocked: true }, "/"],
   ] as const)("resumes the saved step for %j", async (flags, destination) => {
-    const data = [
-      { owner: "other", isSquadInitialized: true },
-      ...(flags ? [{ owner: "me::name", ...flags }] : []),
-    ];
+    const data = flags ? { id: "me", owner: "me::name", ...flags } : null;
+    const get = vi.fn().mockResolvedValue({ data });
     mocks.loadAmplifyDataClient.mockResolvedValue({
-      models: { ManagerProfile: { list: vi.fn().mockResolvedValue({ data }) } },
+      models: { ManagerProfile: { get } },
     });
     for (const path of [
       "/",
@@ -64,22 +64,51 @@ describe("client-side Amplify auth route flow", () => {
     ]) {
       const result = checkManagerStep("me", path);
       if (path === destination || (path === "/about" && destination === "/")) {
-        await expect(result).resolves.toEqual(flags ? { profile: data[1] } : undefined);
+        await expect(result).resolves.toEqual(flags ? { profile: data } : undefined);
       } else {
         await expect(result).rejects.toMatchObject({ options: { to: destination, replace: true } });
       }
+      expect(get).toHaveBeenCalledExactlyOnceWith({ id: "me" });
+      get.mockClear();
     }
   });
 
-  test("fails closed on a profile read error", async () => {
+  test.each([
+    undefined,
+    { id: "other", owner: "me" },
+    { id: "me", owner: "other" },
+    { id: "me", owner: "me-too::name" },
+    { id: "me", owner: null },
+    { id: "me" },
+  ])("rejects incomplete or mismatched profile data %j without starting setup", async (data) => {
+    const get = vi.fn().mockResolvedValue({ data });
     mocks.loadAmplifyDataClient.mockResolvedValue({
-      models: {
-        ManagerProfile: {
-          list: vi.fn().mockResolvedValue({ data: [], errors: [{ message: "offline" }] }),
-        },
-      },
+      models: { ManagerProfile: { get } },
     });
-    await expect(checkManagerStep("me", "/")).rejects.toThrow("onboarding progress");
+    await expect(checkManagerStep("me", "/onboarding")).rejects.toThrow("onboarding progress");
+    expect(get).toHaveBeenCalledExactlyOnceWith({ id: "me" });
+  });
+
+  test.each([null, { id: "me", owner: "me", isSquadInitialized: true }])(
+    "keeps connection failures recoverable even when the response contains %j",
+    async (data) => {
+      const get = vi.fn().mockResolvedValue({ data, errors: [{ message: "offline" }] });
+      mocks.loadAmplifyDataClient.mockResolvedValue({
+        models: { ManagerProfile: { get } },
+      });
+      const result = checkManagerStep("me", "/");
+      await expect(result).rejects.toThrow("onboarding progress");
+      await expect(result.catch(classifyFailure)).resolves.toBe("connection");
+    },
+  );
+
+  test("checks the current club on every visit, including after registration", async () => {
+    const profile = { id: "me", owner: "me", isPlayersLocked: false };
+    const get = vi.fn().mockResolvedValueOnce({ data: null }).mockResolvedValue({ data: profile });
+    mocks.loadAmplifyDataClient.mockResolvedValue({ models: { ManagerProfile: { get } } });
+    await expect(checkManagerStep("me", "/onboarding")).resolves.toBeUndefined();
+    await expect(checkManagerStep("me", "/onboarding-squad")).resolves.toEqual({ profile });
+    expect(get).toHaveBeenCalledTimes(2);
   });
 
   test("counts every saved squad member across pages", async () => {
@@ -103,24 +132,18 @@ describe("client-side Amplify auth route flow", () => {
   });
 
   test("allows a signed-in visitor and loads only their profile and squad", async () => {
-    const user = { userId: "user-123", username: "manager@example.com" };
+    const user = { userId: "profile-own", username: "manager@example.com" };
     const ownProfile = {
       id: "profile-own",
-      owner: "user-123::identity",
+      createdAt: "2026-11-01T10:00:00Z",
+      owner: "profile-own::identity",
       alias: "manager",
       teamName: "North Stars",
       nationality: "NL",
       isSquadInitialized: true,
       preferredLanguage: "en",
     };
-    const otherProfile = {
-      id: "profile-other",
-      owner: "user-456::identity",
-      alias: "other",
-      teamName: "Other Team",
-      nationality: "BE",
-      isSquadInitialized: true,
-    };
+    const getProfile = vi.fn().mockResolvedValue({ data: ownProfile });
     const ownPlayer = {
       id: "player-own",
       managerProfileId: "profile-own",
@@ -148,15 +171,25 @@ describe("client-side Amplify auth route flow", () => {
       playerSynergies: {},
       availableTrainingPoints: 0,
     };
-    const listPlayersByManagerProfileId = vi.fn().mockResolvedValue({ data: [ownPlayer] });
+    const listPlayersByManagerProfileId = vi
+      .fn()
+      .mockResolvedValue({ data: [{ ...ownPlayer, lineupSlot: 11 }] });
+    const getManagerLineup = vi.fn().mockResolvedValue({
+      data: {
+        revision: 3,
+        draft: "latest draft",
+        players: [{ id: ownPlayer.id, status: "active", lineupSlot: 2 }],
+      },
+    });
     const listTrainingSchedulesByManagerAndWeek = vi
       .fn()
       .mockResolvedValueOnce({ data: [], nextToken: "another-page" })
       .mockResolvedValue({ data: [] });
     mocks.getCurrentUser.mockResolvedValue(user);
     mocks.loadAmplifyDataClient.mockResolvedValue({
+      queries: { getManagerLineup },
       models: {
-        ManagerProfile: { list: vi.fn().mockResolvedValue({ data: [otherProfile, ownProfile] }) },
+        ManagerProfile: { get: getProfile },
         Player: { listPlayersByManagerProfileId },
         TrainingOption: {
           listTrainingOptionsByManagerProfileId: vi.fn().mockResolvedValue({ data: [] }),
@@ -168,8 +201,10 @@ describe("client-side Amplify auth route flow", () => {
     });
 
     const guardResult = await loadAuthenticatedUserContext();
-    const step = await checkManagerStep(user.userId, "/");
-    const dashboard = await loadDashboardData(step!.profile);
+    const step = await checkManagerStep(guardResult.user.userId, "/");
+    expect(getProfile).toHaveBeenCalledExactlyOnceWith({ id: user.userId });
+    const sunday = Date.parse("2026-12-27T23:59:00Z");
+    const dashboard = await loadDashboardData(step!.profile, sunday);
 
     expect(listTrainingSchedulesByManagerAndWeek).toHaveBeenNthCalledWith(1, {
       managerProfileId: "profile-own",
@@ -181,11 +216,32 @@ describe("client-side Amplify auth route flow", () => {
       weekNumber: { eq: 1 },
       nextToken: "another-page",
     });
+    const monday = Date.parse("2026-12-28T00:03:00Z");
+    const previous = {
+      ...step!.profile,
+      lastProcessedGmtDate: "2026-12-27",
+      lastTrainingWeekStart: "2026-12-21",
+      currentWeek: 7,
+    };
+    const waiting = await loadDashboardData(previous, monday);
+    expect(waiting.trainingWeek).toBe("pending");
+    expect(waiting.profile.lastTrainingWeekStart).toBe("2026-12-21");
+    expect(listTrainingSchedulesByManagerAndWeek).toHaveBeenCalledTimes(2);
+    const next = await loadDashboardData(
+      { ...previous, currentWeek: 8, lastTrainingWeekStart: "2026-12-28" },
+      monday + 60_000,
+    );
+    expect(next.trainingWeek).toBe("ready");
+    expect(listTrainingSchedulesByManagerAndWeek).toHaveBeenLastCalledWith({
+      managerProfileId: "profile-own",
+      weekNumber: { eq: 8 },
+      nextToken: undefined,
+    });
     listTrainingSchedulesByManagerAndWeek.mockResolvedValueOnce({
       data: [],
       errors: [{ message: "private details" }],
     });
-    await expect(loadDashboardData({ ...step!.profile, currentWeek: 7 })).rejects.toThrow(
+    await expect(loadDashboardData({ ...step!.profile, currentWeek: 7 }, sunday)).rejects.toThrow(
       "load your weekly training schedule",
     );
     expect(listTrainingSchedulesByManagerAndWeek).toHaveBeenLastCalledWith({
@@ -193,13 +249,18 @@ describe("client-side Amplify auth route flow", () => {
       weekNumber: { eq: 7 },
       nextToken: undefined,
     });
+    expect(getManagerLineup).toHaveBeenCalledWith({ managerProfileId: "profile-own" });
+    expect(dashboard.profile.lineupRevision).toBe(3);
+    expect(dashboard.profile.editDrafts.lineupEditDraft).toBe("latest draft");
+    expect(dashboard.players[0].lineupSlot).toBe(2);
+    getManagerLineup.mockResolvedValueOnce({ data: { revision: 4, draft: null, players: [] } });
+    await expect(loadDashboardData(step!.profile, sunday)).rejects.toThrow("load your squad");
     expect(guardResult).toEqual({ user });
     expect(listPlayersByManagerProfileId).toHaveBeenCalledWith({ managerProfileId: "profile-own" });
     expect(dashboard).toMatchObject({
       profile: { id: "profile-own", alias: "manager", teamName: "North Stars" },
       players: [{ id: "player-own", name: "Own Player" }],
     });
-    expect(JSON.stringify(dashboard)).not.toContain("profile-other");
   });
 });
 
@@ -249,12 +310,11 @@ test("a failed request never opens an empty generated squad or consumes a manual
   expect(generateInitialSquad).toHaveBeenCalledTimes(1);
 });
 
-test("repeated profile and player continuation tokens stop instead of looping", async () => {
+test("repeated player continuation tokens stop instead of looping", async () => {
   const list = vi.fn().mockResolvedValue({ data: [], nextToken: "again" });
   mocks.loadAmplifyDataClient.mockResolvedValue({
-    models: { ManagerProfile: { list }, Player: { listPlayersByManagerProfileId: list } },
+    models: { Player: { listPlayersByManagerProfileId: list } },
   });
-  await expect(checkManagerStep("me", "/")).rejects.toThrow("incomplete");
   await expect(loadOnboardingPlayers("me")).rejects.toThrow("incomplete");
-  expect(list).toHaveBeenCalledTimes(4);
+  expect(list).toHaveBeenCalledTimes(2);
 });

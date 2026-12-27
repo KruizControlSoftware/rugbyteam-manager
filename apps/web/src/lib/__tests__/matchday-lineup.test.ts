@@ -1,6 +1,6 @@
 import { expect, test } from "vite-plus/test";
 import { VirtualPlayerSchema } from "@rugbyteam-manager/schemas";
-import { autoAssignLineup, orderedRoster } from "../roster";
+import { autoAssignAction, autoAssignLineup, orderedRoster } from "../roster";
 
 function player(id: string, templatePosition: number | null, lineupSlot: number | null = null) {
   return VirtualPlayerSchema.parse({
@@ -20,6 +20,34 @@ const replacements = [1, 2, 3, 4, 7, 9, 10, 11, 13, 15].map((number) =>
 const youth = [1, 2, 3, 5, 6, 9, 10, 12, 14, 15].map((number) =>
   VirtualPlayerSchema.parse({ ...player("Youth " + number, number), status: "youth" }),
 );
+
+test("the first auto-assignment can proceed and an identical draft needs no new write", () => {
+  const generated = autoAssignLineup([...startingXV, ...replacements]);
+  const empty = {
+    starters: Object.fromEntries(positions.map((number) => [number, null])),
+    replacementIds: [...startingXV, ...replacements].map((p) => p.id),
+  };
+  expect(autoAssignAction(structuredClone(empty), empty, generated)).toBe("assign");
+  expect(autoAssignAction(structuredClone(generated), empty, generated)).toBe("unchanged");
+  expect(autoAssignAction(generated, generated, generated)).toBe("unchanged");
+  const partial = {
+    starters: { ...empty.starters, 1: startingXV[0].id },
+    replacementIds: empty.replacementIds.slice(1),
+  };
+  expect(autoAssignAction(partial, empty, generated)).toBe("confirm");
+});
+
+test("auto-assignment protects changes to either starters or bench even when it would clear the draft", () => {
+  const published = autoAssignLineup([...startingXV, ...replacements]);
+  const edited = structuredClone(published);
+  [edited.starters[1], edited.starters[2]] = [edited.starters[2], edited.starters[1]];
+  const reordered = { ...published, replacementIds: [...published.replacementIds].reverse() };
+  expect(autoAssignAction(edited, published, published)).toBe("confirm");
+  expect(autoAssignAction(reordered, published, published)).toBe("confirm");
+  expect(autoAssignAction(edited, published, reordered)).toBe("confirm");
+  expect(autoAssignAction(reordered, published, structuredClone(reordered))).toBe("unchanged");
+  expect(autoAssignAction(published, published, reordered)).toBe("assign");
+});
 
 test("the generated A-side keeps all 15 original starters and the ten replacements in order", () => {
   const squad = [...startingXV, ...replacements, ...youth];

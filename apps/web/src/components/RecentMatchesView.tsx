@@ -20,13 +20,7 @@ function competitionLabel(match: HistoryMatch) {
   return match.competitionType === "challenge" ? "Challenge" : "Friendly";
 }
 
-export function RecentMatchesView({
-  managerProfileId,
-  matchEventVersion = 0,
-}: {
-  managerProfileId: string;
-  matchEventVersion?: number;
-}) {
+export function RecentMatchesView({ managerProfileId }: { managerProfileId: string }) {
   const [matches, setMatches] = useState<Array<HistoryMatch>>([]);
   const revision = useDashboardRevision();
   const club = useDashboardClub();
@@ -43,12 +37,7 @@ export function RecentMatchesView({
       setLoading(true);
       setError(null);
       try {
-        let nextMatches = readDailyCache(
-          prefix,
-          cacheKey,
-          matchHistorySchema,
-          revision > 0 || matchEventVersion > 0,
-        );
+        let nextMatches = readDailyCache(prefix, cacheKey, matchHistorySchema, revision > 0);
         if (!nextMatches) {
           nextMatches = await loadMatchHistory(managerProfileId, () => active);
           if (!active) {
@@ -76,7 +65,7 @@ export function RecentMatchesView({
     return () => {
       active = false;
     };
-  }, [club, managerProfileId, recover, revision, matchEventVersion, day]);
+  }, [club, managerProfileId, recover, revision, day]);
 
   const visibleMatches = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();

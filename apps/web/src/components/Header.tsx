@@ -1,9 +1,8 @@
 import { useRecovery } from "@/components/RecoveryProvider";
 import { Menu } from "lucide-react";
 import { AppMenu, AppMenuItem } from "./ui/app-menu";
-import { useEffect } from "react";
 import type { ReactNode } from "react";
-import { Link, useRouter, useRouterState } from "@tanstack/react-router";
+import { Link, useRouterState } from "@tanstack/react-router";
 import { signOut } from "aws-amplify/auth";
 const navigation = [
   { label: "Home", view: "home" },
@@ -23,13 +22,6 @@ export default function Header({
 }) {
   const recover = useRecovery();
   const currentHref = useRouterState({ select: (state) => state.location.href });
-  const router = useRouter();
-  useEffect(() => {
-    const refresh = () => void router.invalidate();
-    window.addEventListener("profile-avatar-updated", refresh);
-    return () => window.removeEventListener("profile-avatar-updated", refresh);
-  }, [router]);
-
   const currentView = new URLSearchParams(currentHref.split("?")[1] ?? "").get("view") ?? "home";
 
   async function handleSignOut() {

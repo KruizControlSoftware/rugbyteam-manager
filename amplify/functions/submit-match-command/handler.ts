@@ -1,3 +1,4 @@
+import { recordCommand } from "./record";
 import { instructionVersion, parseTactic, savedTactic } from "../shared/match-tactics";
 import { matchSubject, ownsTeam } from "../shared/match-identity";
 import { Amplify } from "aws-amplify";
@@ -62,64 +63,38 @@ export async function handler(event: {
   }
 
   const id = `${matchId}-${managerProfileId}-${commandId}`;
-  function previousReceipt(row: {
-    matchId: unknown;
-    managerProfileId: unknown;
-    commandType: unknown;
-    payload: unknown;
-    submittedAtIso: unknown;
-  }) {
-    if (
-      row.matchId !== matchId ||
-      row.managerProfileId !== managerProfileId ||
-      row.commandType !== commandType
-    ) {
-      throw new Error("This command reference is already used.");
-    }
-    return {
-      accepted: true,
+  const record = await recordCommand(
+    {
+      id,
+      matchId,
+      managerProfileId,
       commandId,
-      duplicate: true,
-      engineApplied: false,
-      tactic:
-        commandType === "strategy"
-          ? savedTactic(row.payload, instructionVersion(id, row.submittedAtIso))
-          : undefined,
-    };
-  }
-  const existing = await client.models.MatchCommand.get({ id });
-  if (existing.errors?.length) {
-    throw new Error(existing.errors[0]?.message ?? "Could not inspect the previous command.");
-  }
-  if (existing.data) {
-    return previousReceipt(existing.data);
-  }
+      commandType,
+      payload: tactic ? JSON.stringify(tactic) : serializedPayload,
+    },
+    String(match.liveStartedAtIso ?? ""),
+    match.homeTeamId === managerProfileId,
+  );
 
-  const expiresAt = Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 35;
-  const submittedAtIso = new Date().toISOString();
-  const created = await client.models.MatchCommand.create({
-    id,
-    matchId,
-    managerProfileId,
-    commandId,
-    commandType,
-    payload: tactic ? JSON.stringify(tactic) : serializedPayload,
-    submittedAtIso,
-    expiresAt,
-  });
-  if (created.errors?.length || !created.data) {
-    const recovered = await client.models.MatchCommand.get({ id });
-    if (recovered.errors?.length || !recovered.data) {
-      throw new Error(created.errors?.[0]?.message ?? "Could not accept the match command.");
+  if (!record.duplicate) {
+    // Direct transactional writes do not publish subscription events. Echo
+    // the same expiry through AppSync to wake the worker. A lost notification
+    // cannot undo acceptance or prevent full-time reconciliation.
+    const wake = await client.models.MatchCommand.update({ id, expiresAt: record.expiresAt }).catch(
+      () => undefined,
+    );
+    if (!wake?.data || wake.errors?.length) {
+      console.error("Match command notification unavailable. Using saved instructions.");
     }
-    return previousReceipt(recovered.data);
   }
 
   return {
     accepted: true,
-    tactic: tactic ? { ...tactic, version: instructionVersion(id, submittedAtIso) } : undefined,
+    tactic: tactic
+      ? savedTactic(record.payload, instructionVersion(id, record.submittedAtIso))
+      : undefined,
     commandId,
-    duplicate: false,
+    duplicate: record.duplicate,
     engineApplied: false,
     note:
       commandType === "trigger"

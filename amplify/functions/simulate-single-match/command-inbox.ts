@@ -18,7 +18,7 @@ export interface MatchCommandEnvelope {
 }
 
 interface MatchCommandSubscriptionData {
-  onCreateMatchCommand?: {
+  onUpdateMatchCommand?: {
     id?: unknown;
     matchId?: unknown;
     managerProfileId?: unknown;
@@ -30,7 +30,7 @@ interface MatchCommandSubscriptionData {
 
 const MATCH_COMMAND_SUBSCRIPTION = /* GraphQL */ `
   subscription MatchCommandForMatch($filter: ModelSubscriptionMatchCommandFilterInput) {
-    onCreateMatchCommand(filter: $filter) {
+    onUpdateMatchCommand(filter: $filter) {
       id
       matchId
       managerProfileId
@@ -101,7 +101,7 @@ export function createMatchCommandInbox(client: Client, matchId: string, enabled
     console.error("Live match command subscription unavailable. Checking saved commands.");
   }
 
-  function enqueue(command: MatchCommandSubscriptionData["onCreateMatchCommand"]) {
+  function enqueue(command: MatchCommandSubscriptionData["onUpdateMatchCommand"]) {
     if (
       command?.matchId === matchId &&
       typeof command.id === "string" &&
@@ -140,11 +140,11 @@ export function createMatchCommandInbox(client: Client, matchId: string, enabled
             }
             const hasErrors =
               "errors" in message && Array.isArray(message.errors) && message.errors.length > 0;
-            if (hasErrors || !message.data?.onCreateMatchCommand) {
+            if (hasErrors || !message.data?.onUpdateMatchCommand) {
               switchToPolling();
               return;
             }
-            enqueue(message.data.onCreateMatchCommand);
+            enqueue(message.data.onUpdateMatchCommand);
             wakeWaiter?.();
           },
           error: switchToPolling,
@@ -207,6 +207,7 @@ export function createMatchCommandInbox(client: Client, matchId: string, enabled
   return {
     loadBacklog,
     waitUntil,
+    enqueue,
     drain() {
       const commands = Array.from(pending.values());
       pending.clear();

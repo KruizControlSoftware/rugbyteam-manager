@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
+import type { readTogether } from "../shared/read-together";
 import { handler } from "./handler";
 import { handler as options } from "../get-friendly-match-options/handler";
 import { handler as claim } from "../claim-friendly-match/handler";
 import { blocksAdHocMatch, fixtureDateRange } from "../shared/list-live-match-participants";
 
-const { client, start, commit } = vi.hoisted(() => ({
+const { client, start, commit, together } = vi.hoisted(() => ({
+  together: vi.fn<typeof readTogether>(),
   start: vi.fn(),
   commit: vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>(),
   client: {
@@ -34,6 +36,7 @@ vi.mock("$amplify/env/get-friendly-match-options", () => ({ env: {} }));
 vi.mock("$amplify/env/claim-friendly-match", () => ({
   env: { MATCH_SIMULATOR_STATE_MACHINE_ARN: "test" },
 }));
+vi.mock(import("../shared/read-together"), () => ({ readTogether: together }));
 vi.mock(import("../shared/onboarding-store"), async (original) => ({
   ...(await original()),
   commit,
@@ -92,6 +95,20 @@ beforeEach(() => {
   vi.resetAllMocks();
   GlobalRanking.get.mockResolvedValue({ data: ranks[0] });
   Player.listPlayersByManagerProfileId.mockResolvedValue({ data: [] });
+  together.mockImplementation(async ([club, ...players]) => [
+    {
+      id: { S: club.id },
+      owner: { S: club.id },
+      isSquadInitialized: { BOOL: true },
+      playersRolledCount: { N: String(players.length) },
+    },
+    ...players.map(({ id }) => ({
+      id: { S: id },
+      owner: { S: club.id },
+      managerProfileId: { S: club.id },
+      status: { S: id === "academy" ? "youth" : "active" },
+    })),
+  ]);
   ManagerProfile.get.mockImplementation(async ({ id }: { id: string }) => ({
     data: id === "own" ? own : other,
   }));
@@ -300,6 +317,8 @@ test("preview and claim share the ordered public lineup but handle a failed read
     { name: "Hooker", position: "Front Row", lineupSlot: 2 },
   ];
   expect((await preview()).lineup).toEqual(lineup);
+  expect(together).toHaveBeenCalledTimes(1);
+  expect(together.mock.calls[0][0][0].fields).not.toContain("lineupEditDraft");
   const result = await play();
   expect("lineup" in result && result.lineup).toEqual(lineup);
   Player.listPlayersByManagerProfileId.mockResolvedValue({
@@ -307,6 +326,43 @@ test("preview and claim share the ordered public lineup but handle a failed read
   });
   await expect(preview()).rejects.toThrow("Lineup failed");
   await expect(play()).resolves.toMatchObject({ kind: "claim", lineup: [] });
+});
+
+test("a mixed index cannot change the matching preview or expose private fields", async () => {
+  const members = Array.from({ length: 15 }, (_, i) => ({
+    id: "member-" + i,
+    name: "Player " + i,
+    positionGroup: "Front Row",
+    status: "active",
+    lineupSlot: i + 1,
+    templatePosition: i + 1,
+    createdAt: "2026-12-01",
+  }));
+  Player.listPlayersByManagerProfileId.mockResolvedValue({ data: members });
+  together.mockResolvedValue([
+    {
+      id: { S: other.id },
+      owner: { S: "owner" },
+      isSquadInitialized: { BOOL: true },
+      playersRolledCount: { N: "15" },
+      lineupRevision: { N: "9" },
+    },
+    ...members.map(({ id }, index) => ({
+      id: { S: id },
+      owner: { S: "owner" },
+      managerProfileId: { S: other.id },
+      status: { S: "active" },
+      lineupSlot: { N: String(15 - index) },
+    })),
+  ]);
+  const lineup = [...members].reverse().map(({ name, positionGroup }, index) => ({
+    name,
+    position: positionGroup,
+    lineupSlot: index + 1,
+  }));
+  expect((await preview()).lineup).toEqual(lineup);
+  expect(await play()).toMatchObject({ kind: "claim", lineup });
+  expect(together).toHaveBeenCalledTimes(2);
 });
 
 function sundayRanking(current: number, positions: Array<number>) {

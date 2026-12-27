@@ -1,4 +1,4 @@
-import { latestTactics } from "@rugbyteam-manager/schemas/match-tactics";
+import { latestTactics, matchCommandsOpen } from "@rugbyteam-manager/schemas/match-tactics";
 import { expect, test } from "vite-plus/test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
@@ -63,6 +63,18 @@ test("cup notice appears five minutes before kick-off, unlocks Watch at ten seco
   expect(notice(250_000, true)).toBe("");
 });
 
+test("the tactical controls close at zero even before the full-time event arrives", () => {
+  expect(matchCommandsOpen(null, kickoff, false)).toBe(false);
+  expect(matchCommandsOpen(started, started - 1, false)).toBe(false);
+  expect(matchCommandsOpen(started, started, false)).toBe(true);
+  expect(matchCommandsOpen(started, started + 239_999, false)).toBe(true);
+  expect(matchCommandsOpen(started, started + 1, true)).toBe(false);
+  for (const elapsed of [240_000, 240_150]) {
+    expect(matchClock(started + elapsed, kickoff, started, false).time).toBe("00:00");
+    expect(matchCommandsOpen(started, started + elapsed, false)).toBe(false);
+  }
+});
+
 test("clock switches from scheduled countdown to the actual start and handles delayed and skipped ticks", () => {
   expect(matchClock(kickoff - 1, kickoff, null, false).time).toBe("00:01");
   expect(matchClock(kickoff, kickoff, null, false)).toMatchObject({
@@ -85,6 +97,16 @@ test("clock switches from scheduled countdown to the actual start and handles de
     visible: false,
     canWatch: false,
   });
+});
+
+test("the clock can start before instructions are enabled by the worker", () => {
+  const waiting = readMatchSnapshot({ ...session, status: "starting", eventSequence: 0 }).progress;
+  expect(waiting).toMatchObject({ started, sequence: -1 });
+  expect(applyMatchEvent(waiting, "home", 0, "started", { startedAtIso }).sequence).toBe(0);
+  expect(
+    mergeMatchSnapshot(waiting, readMatchSnapshot({ ...session, eventSequence: 0 }).progress)
+      .sequence,
+  ).toBe(0);
 });
 
 test("a scheduled snapshot at sequence zero allows the later start event", () => {

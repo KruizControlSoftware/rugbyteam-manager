@@ -119,6 +119,8 @@ const schema = a
         lastTrainedSkills: a.json(),
         players: a.hasMany("Player", "managerProfileId"),
         currentWeek: a.integer().default(1),
+        // The weekly transaction writes this GMT Monday alongside the new schedule.
+        lastTrainingWeekStart: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         currentTrainingDay: a.integer().default(1),
         lineupRevision: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
         trainingRevision: a.string().authorization((allow) => [allow.owner().to(["read"])]),
@@ -143,6 +145,9 @@ const schema = a
         // Missing on existing profiles until their next Schedule or Undo.
         deletionRevision: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
         deletionDate: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        // Confirmed loss of the original login. Only a trusted recovery process
+        // may defer this deletion or arrange a verified transfer before cleanup.
+        orphanedAt: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         deletionStartedAt: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         // This is a daily idempotency claim only. The fake match score and event log
         // remain client-only until the real match engine owns match creation/results.
@@ -350,6 +355,13 @@ const schema = a
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(createPlayer)),
 
+    getManagerLineup: a
+      .query()
+      .arguments({ managerProfileId: a.id().required() })
+      .returns(a.json())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(saveManagerLineup)),
+
     saveManagerLineup: a
       .mutation()
       .arguments({
@@ -543,6 +555,9 @@ const schema = a
         awayTries: a.integer().default(0),
         eventSequence: a.integer().default(0),
         tryWinnersJson: a.string().default("[]"),
+        // Per-side storage remaining for receipts and checkpointed commands.
+        homeCommandBytesLeft: a.integer(),
+        awayCommandBytesLeft: a.integer(),
         engineLeaseToken: a.string(),
         engineLeaseUntilEpochSeconds: a.integer(),
         challengeRankingSettledAtIso: a.string(),

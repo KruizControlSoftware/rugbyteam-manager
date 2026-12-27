@@ -7,6 +7,7 @@ import { publishedDraft } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import { env } from "$amplify/env/save-manager-lineup";
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import type { Schema } from "../../data/resource";
+import { readPublishedLineup } from "../shared/lineup-snapshot";
 import { listAllPages } from "../shared/list-all-pages";
 import {
   commit,
@@ -61,7 +62,10 @@ function parseAssignments(raw: unknown) {
 
 export async function handler(event: {
   identity?: unknown;
-  arguments: Parameters<Schema["saveManagerLineup"]["functionHandler"]>[0]["arguments"];
+  fieldName?: string;
+  arguments:
+    | Parameters<Schema["getManagerLineup"]["functionHandler"]>[0]["arguments"]
+    | Parameters<Schema["saveManagerLineup"]["functionHandler"]>[0]["arguments"];
 }) {
   const identity = event.identity;
   if (
@@ -74,6 +78,36 @@ export async function handler(event: {
     throw new Error("Unauthorized");
   }
   const id = z.string().min(1).parse(event.arguments.managerProfileId);
+  const profile = await read("ManagerProfile", id);
+  const owner = profile?.owner?.S;
+  if (!owner || !(owner === identity.sub || owner.startsWith(identity.sub + "::"))) {
+    throw new Error("Not authorized to access this lineup.");
+  }
+  const readLineup = () =>
+    readPublishedLineup(
+      id,
+      () =>
+        listAllPages(
+          (nextToken) =>
+            client.models.Player.listPlayersByManagerProfileId(
+              { managerProfileId: id, nextToken },
+              { selectionSet: ["id"] },
+            ),
+          "Could not load the complete squad. Please reload.",
+        ),
+      owner,
+    );
+  if (event.fieldName === "getManagerLineup") {
+    const { players, revision, draft } = await readLineup();
+    return {
+      players: players.map(({ id, status, lineupSlot }) => ({ id, status, lineupSlot })),
+      revision,
+      draft,
+    };
+  }
+  if (!("assignments" in event.arguments)) {
+    throw new Error("Missing lineup assignments.");
+  }
   const expected = event.arguments.expectedRevision;
   if (typeof expected !== "number" || !Number.isSafeInteger(expected) || expected < 0) {
     throw new Error(conflict);
@@ -83,11 +117,6 @@ export async function handler(event: {
     z.string().max(16_384).nullish().parse(event.arguments.expectedDraft) ?? null;
   const marker = expectedDraft === null ? null : publishedDraft("lineup", expectedDraft);
   const assignments = parseAssignments(event.arguments.assignments);
-  const profile = await read("ManagerProfile", id);
-  const owner = profile?.owner?.S;
-  if (!owner || !(owner === identity.sub || owner.startsWith(identity.sub + "::"))) {
-    throw new Error("Not authorized to save this lineup.");
-  }
   if (
     !profile.isSquadInitialized?.BOOL ||
     profile.deletionDate?.S ||
@@ -95,23 +124,30 @@ export async function handler(event: {
   ) {
     throw new Error("This squad is unavailable. Please reload.");
   }
-  const players = await listAllPages(
-    (nextToken) =>
-      client.models.Player.listPlayersByManagerProfileId(
-        { managerProfileId: id, nextToken },
-        { selectionSet: ["id", "owner", "managerProfileId", "status"] },
-      ),
-    "Could not load the complete squad. Please reload.",
+  const current = Number(profile.lineupRevision?.N ?? 0);
+  if (current !== revision && current !== revision + 1) {
+    throw new Error(conflict);
+  }
+  const snapshot = await readLineup();
+  const slots = new Map(
+    snapshot.players.filter((p) => p.status === "active").map((p) => [p.id, p.lineupSlot]),
   );
-  const active = players.filter((p) => p.status === "active");
-  const ids = new Set(active.map((p) => p.id));
   // Retirements can leave a smaller bench. All remaining players must be assigned.
-  if (
-    players.some((p) => p.owner !== owner || p.managerProfileId !== id) ||
-    active.length !== assignments.length ||
-    assignments.some((a) => !ids.has(a.playerId))
-  ) {
+  if (slots.size !== assignments.length || assignments.some((a) => !slots.has(a.playerId))) {
     throw new Error("The squad has changed. Please reload.");
+  }
+  const canWrite = current === revision && snapshot.revision === revision;
+  if (canWrite) {
+    if (assignments.some((a) => slots.get(a.playerId) !== a.previousSlot)) {
+      throw new Error(conflict);
+    }
+    // A repeat of the current lineup must leave its revision and private draft intact.
+    if (assignments.every((a) => a.lineupSlot === a.previousSlot)) {
+      if (snapshot.draft !== expectedDraft) {
+        throw new Error(conflict);
+      }
+      return true;
+    }
   }
 
   // Verify a lost response with a read-only condition on EVERY requested slot.
@@ -182,7 +218,7 @@ export async function handler(event: {
         },
       };
       items.push(
-        verifyOnly
+        verifyOnly || previousSlot === lineupSlot
           ? { ConditionCheck: check }
           : {
               Update: {
@@ -200,11 +236,7 @@ export async function handler(event: {
     await commit(items);
   }
 
-  const current = Number(profile.lineupRevision?.N ?? 0);
-  if (current !== revision && current !== revision + 1) {
-    throw new Error(conflict);
-  }
-  if (current === revision) {
+  if (canWrite) {
     try {
       await submit(false);
       return true;

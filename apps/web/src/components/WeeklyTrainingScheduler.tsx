@@ -1,7 +1,7 @@
 import { assertServiceResult } from "@/lib/manager-data";
-import { useDashboardWrite } from "./DashboardRefresh";
+import { useDashboardSave } from "./DashboardRefresh";
 import { useRecovery } from "@/components/RecoveryProvider";
-import { useRef, useState } from "react";
+import { useState } from "react";
 import {
   DAYS_PER_TRAINING_WEEK,
   MAX_TRAINING_LANES_PER_DAY,
@@ -141,10 +141,9 @@ export function WeeklyTrainingScheduler({
     lane: number;
   } | null>(null);
   const [addingPlayerToEntryId, setAddingPlayerToEntryId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const writing = useRef(false);
+  const training = useDashboardSave("training");
+  const busy = training.pending !== null;
   const recover = useRecovery();
-  useDashboardWrite(busy);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const optionMap = new Map(trainingOptions.map((o) => [o.id, o]));
@@ -164,30 +163,26 @@ export function WeeklyTrainingScheduler({
 
   // Retries keep the original version and payload, including through a lost
   // acknowledgement. Once confirmed, only the read may need retrying.
-  async function save(
+  function save(
     write: (client: Awaited<ReturnType<typeof loadAmplifyDataClient>>) => Promise<void>,
   ) {
-    if (writing.current) {
-      return;
-    }
-    writing.current = true;
-    setBusy(true);
     setErrorMsg(null);
-    let saved = false;
-    try {
-      await write(await loadAmplifyDataClient());
-      saved = true;
-      await onRefresh();
-    } catch (error) {
-      if (!recover(error, saved ? onRefresh : () => save(write))) {
+    return training.run({
+      key: "schedule",
+      policy: "retry",
+      async write(active) {
+        const client = await loadAmplifyDataClient();
+        if (active()) {
+          await write(client);
+        }
+      },
+      refresh: onRefresh,
+      failure(error) {
         setErrorMsg(
           error instanceof Error ? error.message : "Could not save your training changes.",
         );
-      }
-    } finally {
-      writing.current = false;
-      setBusy(false);
-    }
+      },
+    });
   }
 
   function handleSelectDrillForCell(option: TrainingOption) {
@@ -207,7 +202,7 @@ export function WeeklyTrainingScheduler({
         trainingLanes: option.trainingLanes,
         participantIds: JSON.stringify([]),
       });
-      assertServiceResult(errors, "Could not place drill.", data === true);
+      assertServiceResult(errors, "Please reload to verify the training schedule.", data === true);
       setSelectedCell(null);
     });
   }
@@ -233,11 +228,11 @@ export function WeeklyTrainingScheduler({
           ...target,
           participantIds: JSON.stringify(nextIds),
         });
-        assertServiceResult(errors, "Could not change players.", data === true);
+        assertServiceResult(errors, "Please reload to verify the participants.", data === true);
         return;
       }
       const { data, errors } = await client.mutations.removeOwnedTrainingSchedule(target);
-      assertServiceResult(errors, "Could not delete drill.", data === true);
+      assertServiceResult(errors, "Please reload to verify the training schedule.", data === true);
       setSelectedCell({ day: entry.startDay, lane: entry.laneIndex });
       setAddingPlayerToEntryId(null);
     });

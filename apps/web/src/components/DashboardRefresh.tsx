@@ -1,16 +1,13 @@
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { createContext, useContext, useLayoutEffect, useMemo, useState } from "react";
 import type { ClubIdentity } from "@/lib/manager-data";
-import type { dashboardEditor } from "@/lib/dashboard-draft";
+import type { CachedDraft } from "@/lib/dashboard-draft";
 import type { ReactNode } from "react";
-import { watchDashboardResume } from "@/lib/dashboard-resume";
+import { createDashboardResume } from "@/lib/dashboard-resume";
+import { createDashboardSave } from "@/lib/dashboard-save";
+import { createLineupPublication } from "@/lib/lineup-publication";
+import { createAnnouncedMatches } from "@/lib/announced-matches";
+import { createDashboardRollover } from "@/lib/dashboard-rollover";
+import type { DashboardSnapshot, RolloverReady } from "@/lib/dashboard-rollover";
 import { useRecovery, useRecoveryPending } from "./RecoveryProvider";
 
 export const DashboardClub = createContext<ClubIdentity | null>(null);
@@ -23,79 +20,176 @@ export function useDashboardClub() {
 }
 
 const Revision = createContext(0);
-const Drafts = createContext<Map<string, ReturnType<typeof dashboardEditor>> | null>(null);
+const FixtureRevision = createContext(0);
+const Announcements = createContext<ReturnType<typeof createAnnouncedMatches> | null>(null);
+const Drafts = createContext<{
+  fields: Map<string, CachedDraft>;
+  version: symbol;
+  recover: ReturnType<typeof useRecovery>;
+} | null>(null);
 
 export function useDashboardEditors() {
-  return useContext(Drafts);
+  const drafts = useContext(Drafts);
+  if (!drafts) {
+    throw new Error("Please reload to verify the current drafts.");
+  }
+  return drafts;
 }
-const Writes = createContext<(() => () => void) | null>(null);
+const Writes = createContext<() => () => void>(() => () => {});
+
+const LineupSave = createContext<{
+  publication: ReturnType<typeof createLineupPublication>;
+  isSaving: boolean;
+} | null>(null);
+
+export function useLineupSave() {
+  const save = useContext(LineupSave);
+  if (!save) {
+    throw new Error("Please reload to verify the current lineup.");
+  }
+  return save;
+}
+
+function useSaveOwner() {
+  const beginWrite = useDashboardWrite();
+  const recover = useRecovery();
+  const [pending, setPending] = useState<string | null>(null);
+  const [owner] = useState(() => createDashboardSave(beginWrite, recover, setPending));
+  useLayoutEffect(() => owner.mount(), [owner]);
+  return useMemo(() => ({ ...owner, pending }), [owner, pending]);
+}
+
+type SaveGroup = "profile" | "training" | "kickoff" | "match";
+const Saves = createContext<Record<SaveGroup, ReturnType<typeof useSaveOwner>> | null>(null);
+
+export function useDashboardSave(group: SaveGroup) {
+  const saves = useContext(Saves);
+  if (!saves) {
+    throw new Error("Please reload to verify the current club.");
+  }
+  return saves[group];
+}
+
+export function DashboardSaveProvider({ children }: { children: ReactNode }) {
+  const beginWrite = useDashboardWrite();
+  const recover = useRecovery();
+  const [isSaving, setSaving] = useState(false);
+  const [publication] = useState(() => createLineupPublication(beginWrite, recover, setSaving));
+  useLayoutEffect(() => publication.mount(), [publication]);
+  const value = useMemo(() => ({ publication, isSaving }), [publication, isSaving]);
+  const profile = useSaveOwner();
+  const training = useSaveOwner();
+  const kickoff = useSaveOwner();
+  const match = useSaveOwner();
+  const saves = useMemo(
+    () => ({ profile, training, kickoff, match }),
+    [profile, training, kickoff, match],
+  );
+  return (
+    <Saves.Provider value={saves}>
+      <LineupSave.Provider value={value}>{children}</LineupSave.Provider>
+    </Saves.Provider>
+  );
+}
 
 // Independent reads should include this value in their effect dependencies.
 export function useDashboardRevision() {
   return useContext(Revision);
 }
 
-export function useDashboardWrite(busy: boolean) {
-  const pause = useContext(Writes);
-  useEffect(() => (busy ? pause?.() : undefined), [busy, pause]);
+export function useFixtureRevision() {
+  return useDashboardRevision() + useContext(FixtureRevision);
 }
 
-export function DashboardRefresh<T extends { profile: ClubIdentity }>({
+export function useAnnouncedMatches() {
+  const announcements = useContext(Announcements);
+  if (!announcements) {
+    throw new Error("Please reload to verify the current club.");
+  }
+  return announcements;
+}
+
+// Use busy for pending edits. For an async save, hold the returned guard
+// through its finally block even when the initiating panel unmounts.
+export function useDashboardWrite(busy = false) {
+  const beginWrite = useContext(Writes);
+  useLayoutEffect(() => (busy ? beginWrite() : undefined), [busy, beginWrite]);
+  return beginWrite;
+}
+
+export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubIdentity }>({
   baseline,
   read,
   children,
 }: {
   baseline: T;
-  read: () => Promise<T>;
-  children: (data: T) => ReactNode;
+  read: (ready: RolloverReady) => Promise<T | null>;
+  children: (data: T, requestRefresh: () => void) => ReactNode;
 }) {
   const recover = useRecovery();
+  const recoverDraft = useRecovery();
   const [snapshot, setSnapshot] = useState<{ baseline: T; value: T }>();
   const [revision, setRevision] = useState(0);
-  // Tabs unmount inactive panels. Keep their writers only for this manager's
-  // current dashboard snapshot, including writes still finishing on navigation.
+  // The dashboard is keyed by club. Keep at most one writer per field until
+  // switching clubs, including when a different save refreshes the loader.
+  const [fields] = useState(() => new Map<string, CachedDraft>());
   const editors = useMemo(
     () => ({
       active: snapshot && snapshot.baseline === baseline ? snapshot.value : baseline,
-      fields: new Map<string, ReturnType<typeof dashboardEditor>>(),
+      fields,
+      version: Symbol(),
+      recover: recoverDraft,
     }),
-    [snapshot, baseline],
+    [snapshot, baseline, fields, recoverDraft],
   );
-  const writes = useRef({ active: 0, epoch: 0 });
-  const pause = useCallback(() => {
-    writes.current.active++;
-    writes.current.epoch++;
-    return () => {
-      writes.current.active--;
-    };
-  }, []);
+  const [resume] = useState(() => createDashboardResume<T | null>());
+  const [fixtureRevision, setFixtureRevision] = useState(0);
+  const [announcements] = useState(() =>
+    createAnnouncedMatches(baseline.profile.id, resume.requestFixtures, () => {
+      setFixtureRevision((version) => version + 1);
+    }),
+  );
+  useLayoutEffect(() => announcements.clear, [announcements]);
+  const [rollover] = useState(() => createDashboardRollover(baseline, resume.request));
+  useLayoutEffect(() => rollover.watch(), [rollover]);
   const pending = useRecoveryPending();
-  const blocked = useRef(false);
-  useEffect(() => {
-    blocked.current = pending;
-  }, [pending]);
+  useLayoutEffect(() => {
+    resume.setBlocked(pending);
+  }, [pending, resume]);
 
-  useEffect(() => {
-    return watchDashboardResume(
-      read,
-      (value) => {
+  useLayoutEffect(() => {
+    return resume.watch({
+      read: () => read(rollover.ready),
+      apply(value) {
+        rollover.checked(value);
+        if (!value) {
+          // A pending rollover skips the full read. A live match can still start.
+          announcements.schedulePending();
+          return;
+        }
         setSnapshot({ baseline, value });
         setRevision((value) => value + 1);
       },
-      (error, retry) => {
+      failure(error, retry) {
         if (!recover(error, retry)) {
           recover(new Error("Please reload to verify the latest club data.", { cause: error }));
         }
       },
-      () => (writes.current.active ? null : writes.current.epoch),
-      () => blocked.current,
-    );
-  }, [baseline, read, recover]);
+    });
+  }, [announcements, baseline, read, recover, resume, rollover]);
   return (
-    <Writes.Provider value={pause}>
+    <Writes.Provider value={resume.beginWrite}>
       <Revision.Provider value={revision}>
         <DashboardClub.Provider value={editors.active.profile}>
-          <Drafts.Provider value={editors.fields}>{children(editors.active)}</Drafts.Provider>
+          <Drafts.Provider value={editors}>
+            <Announcements.Provider value={announcements}>
+              <FixtureRevision.Provider value={fixtureRevision}>
+                <DashboardSaveProvider>
+                  {children(editors.active, resume.request)}
+                </DashboardSaveProvider>
+              </FixtureRevision.Provider>
+            </Announcements.Provider>
+          </Drafts.Provider>
         </DashboardClub.Provider>
       </Revision.Provider>
     </Writes.Provider>

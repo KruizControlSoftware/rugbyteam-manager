@@ -23,14 +23,22 @@ import { updatePreferredMatchTime } from "./functions/update-preferred-match-tim
 import { dailyMatchDispatcher } from "./functions/daily-match-dispatcher/resource";
 import { recordManagerHeartbeat } from "./functions/record-manager-heartbeat/resource";
 import { simulateSingleMatch } from "./functions/simulate-single-match/resource";
+import {
+  LEASE_RETRY,
+  MATCH_BUSY_ERROR,
+  MATCH_WORKER_RETRY_ERROR,
+} from "./functions/shared/match-recovery";
 import { POST_MATCH_RETRY_ERROR } from "./functions/shared/match-settlement";
 import { weeklyTrainingCycle } from "./functions/weekly-training-cycle/resource";
 import { recomputeLeagueStandings } from "./functions/recompute-league-standings/resource";
 import { weeklyCupDraw } from "./functions/weekly-cup-draw/resource";
+import { lineupClubFields, lineupPlayerFields } from "./functions/shared/lineup-fields";
 import { saveManagerLineup } from "./functions/save-manager-lineup/resource";
 import { getManagerSeasonView } from "./functions/get-manager-season-view/resource";
 import { getTodayMatchState } from "./functions/get-today-match-state/resource";
 import { deleteManagerProfile } from "./functions/delete-manager-profile/resource";
+import { reconcileManagerLogins } from "./functions/reconcile-manager-logins/resource";
+import { managerIdentityFields } from "./functions/reconcile-manager-logins/fields";
 import { deleteTrainingSchedule } from "./functions/delete-training-schedule/resource";
 import { createTrainingOption } from "./functions/create-training-option/resource";
 import { createTrainingSchedule } from "./functions/create-training-schedule/resource";
@@ -70,6 +78,7 @@ const backend = defineBackend({
   getManagerSeasonView,
   getTodayMatchState,
   deleteManagerProfile,
+  reconcileManagerLogins,
   deleteTrainingSchedule,
   createTrainingOption,
   createTrainingSchedule,
@@ -123,7 +132,15 @@ backend.deleteManagerProfile.addEnvironment("MANAGER_USER_POOL_ID", managerPool.
 backend.deleteManagerProfile.resources.lambda.addToRolePolicy(
   new iam.PolicyStatement({
     resources: [managerPool.userPoolArn],
-    actions: ["cognito-idp:AdminDeleteUser"],
+    actions: ["cognito-idp:AdminDeleteUser", "cognito-idp:AdminGetUser"],
+  }),
+);
+const loginCheck = backend.reconcileManagerLogins;
+loginCheck.addEnvironment("MANAGER_USER_POOL_ID", managerPool.userPoolId);
+loginCheck.resources.lambda.addToRolePolicy(
+  new iam.PolicyStatement({
+    resources: [managerPool.userPoolArn],
+    actions: ["cognito-idp:ListUsers", "cognito-idp:AdminGetUser"],
   }),
 );
 backend.deleteManagerProfile.addEnvironment(
@@ -246,7 +263,7 @@ tableAccess(
 );
 tableAccess(backend.deleteManagerProfile, "ClubDraft", ["PutItem"], inTransaction);
 
-// Registration checks one owner's key. Only avatar cleanup checks other profiles.
+// Registration checks one owner's key. Only avatar cleanup scans the profile table.
 function projectedRead(attributes: Array<string>) {
   return {
     "ForAllValues:StringEquals": { "dynamodb:Attributes": attributes },
@@ -254,6 +271,12 @@ function projectedRead(attributes: Array<string>) {
     StringEqualsIfExists: { "dynamodb:Select": "SPECIFIC_ATTRIBUTES" },
   };
 }
+tableAccess(loginCheck, "ManagerAlias", ["Scan"], projectedRead(["managerProfileId"]));
+tableAccess(loginCheck, "ManagerProfile", ["GetItem"], projectedRead(managerIdentityFields));
+tableAccess(loginCheck, "ManagerProfile", ["UpdateItem"], {
+  ...projectedRead([...managerIdentityFields, "updatedAt"]),
+  StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
+});
 tableAccess(
   backend.createInitialSquad,
   "ManagerProfile",
@@ -317,6 +340,29 @@ tableAccess(backend.dailyNeglectDecay, "ManagerProfile", [
   "ConditionCheckItem",
 ]);
 tableAccess(backend.saveManagerLineup, "Player", ["UpdateItem", "ConditionCheckItem"]);
+
+// Read the same slot assignments for the owner, opponent previews and kick-off.
+// No access to private drafts through these additional grants.
+function lineupRead(fields: Array<string>) {
+  return {
+    ...projectedRead(fields),
+    StringEquals: { "dynamodb:EnclosingOperation": "TransactGetItems" },
+  };
+}
+for (const fn of [
+  backend.simulateSingleMatch,
+  backend.getFriendlyMatchOptions,
+  backend.claimFriendlyMatch,
+  backend.claimDailyChallenge,
+  backend.saveManagerLineup,
+]) {
+  tableAccess(fn, "Player", ["GetItem"], lineupRead(lineupPlayerFields));
+}
+// Claim and save handlers already have GetItem on ManagerProfile.
+for (const fn of [backend.simulateSingleMatch, backend.getFriendlyMatchOptions]) {
+  tableAccess(fn, "ManagerProfile", ["GetItem"], lineupRead(lineupClubFields));
+}
+
 tableAccess(backend.dailyNeglectDecay, "Player", ["UpdateItem"]);
 tableAccess(backend.dailyNeglectDecay, "DailySettlement", ["GetItem", "PutItem", "UpdateItem"]);
 tableAccess(backend.dailyNeglectDecay, "TrainingSchedule", ["GetItem", "UpdateItem"]);
@@ -396,6 +442,29 @@ for (const fn of [backend.claimFriendlyMatch, backend.claimDailyChallenge]) {
 tableAccess(backend.dailyMatchDispatcher, "Match", ["GetItem", "UpdateItem", "ConditionCheckItem"]);
 tableAccess(backend.simulateSingleMatch, "Match", ["GetItem", "UpdateItem"]);
 tableAccess(backend.simulateSingleMatch, "ManagerProfile", ["UpdateItem"]);
+
+// A command and its receipt must always commit together. The worker only needs
+// the command table for strongly consistent catch-up at the end of play.
+tableAccess(backend.submitMatchCommand, "MatchCommand", ["PutItem"], inTransaction);
+tableAccess(backend.submitMatchCommand, "MatchCommand", ["GetItem"]);
+tableAccess(backend.submitMatchCommand, "MatchSession", ["UpdateItem"], {
+  ...inTransaction,
+  StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
+  "ForAllValues:StringEquals": {
+    "dynamodb:Attributes": [
+      "id",
+      "matchId",
+      "startedAtIso",
+      "status",
+      "commandsClosed",
+      "acceptedCommandIds",
+      "homeCommandBytesLeft",
+      "awayCommandBytesLeft",
+    ],
+  },
+  Null: { "dynamodb:Attributes": "false" },
+});
+tableAccess(backend.simulateSingleMatch, "MatchCommand", ["BatchGetItem"]);
 
 const globalRankingTable = backend.data.resources.tables.GlobalRanking;
 const matchSessionTable = backend.data.resources.tables.MatchSession;
@@ -481,14 +550,28 @@ simulateMatchTask.addRetry({
     "Lambda.SdkClientException",
     "Lambda.TooManyRequestsException",
     "Lambda.Unknown",
+    "Lambda.ClientExecutionTimeoutException",
+    "Runtime.ExitError",
+    "Runtime.OutOfMemory",
     "Sandbox.Timedout",
     "States.Timeout",
     POST_MATCH_RETRY_ERROR,
+    MATCH_WORKER_RETRY_ERROR,
   ],
   interval: Duration.seconds(5),
   backoffRate: 2,
   maxAttempts: 4,
   maxDelay: Duration.seconds(30),
+});
+
+// A hard stop can leave the entire lease outstanding. Give contention its
+// own budget so recovery still runs after expiry, even on the last task retry.
+simulateMatchTask.addRetry({
+  errors: [MATCH_BUSY_ERROR],
+  interval: Duration.seconds(LEASE_RETRY.intervalSeconds),
+  backoffRate: LEASE_RETRY.backoffRate,
+  maxAttempts: LEASE_RETRY.maxAttempts,
+  maxDelay: Duration.seconds(LEASE_RETRY.maxDelaySeconds),
 });
 
 // Match side effects are serialized so dependent fixture work observes prior writes.
@@ -630,10 +713,13 @@ const cupDrawTask = createMidnightTask(
   backend.weeklyCupDraw.resources.lambda,
   sfn.TaskInput.fromObject({ scheduledTime: "{% $states.input.scheduledTime %}" }),
 );
+// Check once a day after the competition jobs. An unavailable directory
+// must not postpone today's matches, training or Cup draw.
+const loginCheckTask = createMidnightTask("ReconcileManagerLogins", loginCheck.resources.lambda);
 // A transient read, transaction conflict or unfinished result needs another
 // pass even when the Lambda service itself was reachable. Allow enough time
 // for a four-minute game. Exhausted retries use the existing failure queue.
-for (const task of [leagueStandingsTask, cupDrawTask]) {
+for (const task of [leagueStandingsTask, cupDrawTask, loginCheckTask]) {
   task.addRetry({
     errors: ["States.ALL"],
     interval: Duration.seconds(30),
@@ -653,8 +739,9 @@ const isFirstOfMonth = sfn.Condition.jsonata(
 );
 
 const cupDrawChoice = new sfn.Choice(midnightJobsStack, "IsMondayForCupDraw")
-  .when(isMonday, cupDrawTask)
-  .otherwise(succeeded);
+  .when(isMonday, cupDrawTask.next(loginCheckTask))
+  .otherwise(loginCheckTask);
+loginCheckTask.next(succeeded);
 const standingsChoice = new sfn.Choice(midnightJobsStack, "IsTuesdayThroughSundayForStandings")
   .when(isStandingsDay, leagueStandingsTask.next(cupDrawChoice))
   .otherwise(cupDrawChoice);
@@ -687,6 +774,7 @@ for (const lambdaFunction of [
   backend.weeklyTrainingCycle.resources.lambda,
   backend.recomputeLeagueStandings.resources.lambda,
   backend.weeklyCupDraw.resources.lambda,
+  loginCheck.resources.lambda,
 ]) {
   lambdaFunction.grantInvoke(midnightSeasonStateMachine);
 }

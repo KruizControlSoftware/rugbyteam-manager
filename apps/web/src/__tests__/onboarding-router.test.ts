@@ -18,7 +18,7 @@ import { saveDraft } from "../lib/onboarding-draft";
 import { routeTree } from "../routeTree.gen";
 
 const mocks = vi.hoisted(() => ({
-  profiles: vi.fn(),
+  getProfile: vi.fn(),
   players: vi.fn(),
   current: vi.fn(async (): Promise<{ userId: string } | null> => ({ userId: "me" })),
   signOut: vi.fn(),
@@ -30,7 +30,7 @@ vi.mock("../lib/load-amplify-data-client", () => ({
   loadAmplifyDataClient: async () => ({
     queries: { getClubDraft: mocks.getClubDraft },
     models: {
-      ManagerProfile: { list: mocks.profiles },
+      ManagerProfile: { get: mocks.getProfile },
       Player: { listPlayersByManagerProfileId: mocks.players },
     },
   }),
@@ -46,20 +46,18 @@ test.each([
   ["/onboarding-chemistry", false, "/onboarding-squad"],
   ["/onboarding-squad", true, "/onboarding-chemistry"],
 ] as const)("restores a signed-in window at %s", async (initial, isPlayersLocked, expected) => {
-  mocks.profiles.mockResolvedValue({
-    data: [
-      {
-        id: "club",
-        owner: "me",
-        createdAt: "2026-01-01T10:00:00.000Z",
-        teamName: "Test",
-        isPlayersLocked,
-      },
-    ],
+  mocks.getProfile.mockResolvedValue({
+    data: {
+      id: "me",
+      owner: "me",
+      createdAt: "2026-01-01T10:00:00.000Z",
+      teamName: "Test",
+      isPlayersLocked,
+    },
   });
   mocks.players.mockResolvedValue({
     data: isPlayersLocked
-      ? Array.from({ length: 35 }, (_, i) => ({ id: String(i), managerProfileId: "club" }))
+      ? Array.from({ length: 35 }, (_, i) => ({ id: String(i), managerProfileId: "me" }))
       : [],
   });
   const router = createRouter({
@@ -286,16 +284,14 @@ test("custom cards preserve the selected position for editing, including older s
 });
 
 test("refreshing after Generate All preserves numeric slot order and editable roles", async () => {
-  mocks.profiles.mockResolvedValue({
-    data: [
-      {
-        id: "club",
-        owner: "me",
-        createdAt: "2026-01-01T10:00:00.000Z",
-        teamName: "Test",
-        isPlayersLocked: false,
-      },
-    ],
+  mocks.getProfile.mockResolvedValue({
+    data: {
+      id: "me",
+      owner: "me",
+      createdAt: "2026-01-01T10:00:00.000Z",
+      teamName: "Test",
+      isPlayersLocked: false,
+    },
   });
   mocks.players.mockResolvedValue({ data: [] });
   const router = createRouter({
@@ -307,8 +303,8 @@ test("refreshing after Generate All preserves numeric slot order and editable ro
   });
   await router.load();
   const players = Array.from({ length: 35 }, (_, slot) => ({
-    id: "initial-club-" + slot,
-    managerProfileId: "club",
+    id: "initial-me-" + slot,
+    managerProfileId: "me",
     name: "Player " + slot,
     createdAt: "2026-12-23T00:00:00.000Z",
     status: slot < 25 ? "active" : "youth",
@@ -332,19 +328,17 @@ test("refreshing after Generate All preserves numeric slot order and editable ro
 test.each([true, false])(
   "retirement redirects an old tab and protects a replacement sign-in, same login %s",
   async (same) => {
-    mocks.profiles
+    mocks.getProfile
       .mockReset()
-      .mockResolvedValueOnce({ data: [] })
+      .mockResolvedValueOnce({ data: null })
       .mockResolvedValue({
-        data: [
-          {
-            id: "other",
-            owner: "other",
-            teamName: "New",
-            createdAt: "2026-02-01T10:00:00.000Z",
-            isPlayersLocked: false,
-          },
-        ],
+        data: {
+          id: "other",
+          owner: "other",
+          teamName: "New",
+          createdAt: "2026-02-01T10:00:00.000Z",
+          isPlayersLocked: false,
+        },
       });
     mocks.players.mockResolvedValue({ data: [] });
     mocks.getClubDraft.mockResolvedValue({ data: "retired" });
@@ -365,6 +359,10 @@ test.each([true, false])(
         expect(router.state.location.pathname).toBe(same ? "/auth" : "/onboarding-squad"),
       );
       expect(mocks.signOut).toHaveBeenCalledTimes(same ? 1 : 0);
+      expect(mocks.getProfile).toHaveBeenCalledWith({ id: "me" });
+      if (!same) {
+        expect(mocks.getProfile).toHaveBeenLastCalledWith({ id: "other" });
+      }
     } finally {
       mocks.current.mockResolvedValue({ userId: "me" });
     }

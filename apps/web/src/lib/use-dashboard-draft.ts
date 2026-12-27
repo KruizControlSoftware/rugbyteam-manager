@@ -4,41 +4,50 @@ import { clubScope } from "./manager-data";
 import {
   useDashboardClub,
   useDashboardEditors,
+  useDashboardSave,
   useDashboardWrite,
 } from "@/components/DashboardRefresh";
-import { dashboardEditor } from "./dashboard-draft";
+import { dashboardEditor, reusableEditor } from "./dashboard-draft";
 import type { DraftChoice } from "./dashboard-draft";
-import { useRecovery } from "@/components/RecoveryProvider";
+
+type DraftOptions = {
+  base?: string;
+  publishing?: () => boolean;
+  onReplace?: () => void;
+};
 
 export function useDashboardDraft(
   id: string,
   field: DashboardField,
   saved: string,
   raw: string | null,
-  base = saved,
+  { base = saved, publishing, onReplace }: DraftOptions = {},
 ) {
-  const recover = useRecovery();
-  const cache = useDashboardEditors();
+  const { busy } = useDashboardSave("profile");
+  const savingDetails = useCallback(() => busy("details"), [busy]);
+  const isPublishing = publishing ?? savingDetails;
+  const { fields, version, recover } = useDashboardEditors();
   const club = useDashboardClub();
   if (club.id !== id) {
     throw new Error("Please reload to verify the current club.");
   }
   const key = clubScope(club) + field;
   const [editor] = useState(
-    () => cache?.get(key) ?? dashboardEditor(club, field, saved, base, raw),
+    () =>
+      reusableEditor(fields.get(key), version, isPublishing()) ??
+      dashboardEditor(club, field, saved, base, raw),
   );
   const seen = useRef({ saved, raw, base });
   const [sequence, render] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => editor.subscribe(render), [editor]);
   const timer = useRef<number | undefined>(undefined);
   const explicit = useRef(false);
-  const blocked = useRef(false);
-  const mounted = useRef(false);
   const pending = editor.pending();
   const review = editor.review();
-  useDashboardWrite(pending);
+  const beginWrite = useDashboardWrite(pending);
 
   useEffect(() => {
-    cache?.set(key, editor);
+    fields.set(key, { editor, snapshot: version });
     editor.prune();
     const old = seen.current;
     if (old.saved === saved && old.raw === raw && old.base === base) {
@@ -46,43 +55,49 @@ export function useDashboardDraft(
     }
     seen.current = { saved, raw, base };
     try {
-      editor.receive(saved, base, raw);
-      render();
+      if (editor.receive(saved, base, raw)) {
+        onReplace?.();
+        render();
+      }
     } catch (error) {
-      blocked.current = true;
-      recover(error);
+      editor.setBlocked(true);
+      recover(error, undefined, field);
     }
-  }, [cache, key, saved, raw, base, editor, recover]);
+  }, [fields, version, key, saved, raw, base, editor, recover, field, onReplace]);
 
   const sync = useCallback(
     async function synchronize() {
       window.clearTimeout(timer.current);
-      if (!editor.pending() || explicit.current || blocked.current) {
+      if (!editor.pending() || explicit.current || editor.blocked() || isPublishing()) {
         return;
       }
+      // A panel can unmount while its last draft is still being flushed.
+      const endWrite = beginWrite();
       try {
         await editor.flush();
-        if (mounted.current) {
-          render();
-        }
       } catch (error) {
-        if (mounted.current && !explicit.current && !blocked.current) {
+        if (!explicit.current && !editor.blocked() && !isPublishing()) {
           // Hiding or leaving the page must not act as a click on Retry.
-          blocked.current = true;
+          editor.setBlocked(true);
           const retry = () => {
-            blocked.current = false;
+            editor.setBlocked(false);
             return synchronize();
           };
-          if (!recover(error, retry)) {
-            recover(new Error("Please reload to check your draft.", { cause: error }));
+          if (!recover(error, retry, field)) {
+            recover(
+              new Error("Please reload to check your draft.", { cause: error }),
+              undefined,
+              field,
+            );
           }
         }
+      } finally {
+        endWrite();
       }
     },
-    [editor, recover],
+    [beginWrite, editor, recover, isPublishing, field],
   );
   useEffect(() => {
-    mounted.current = true;
     const leave = () => void sync();
     const hide = () => {
       if (document.hidden) {
@@ -92,7 +107,6 @@ export function useDashboardDraft(
     document.addEventListener("visibilitychange", hide);
     window.addEventListener("pagehide", leave);
     return () => {
-      mounted.current = false;
       document.removeEventListener("visibilitychange", hide);
       window.removeEventListener("pagehide", leave);
       void sync();
@@ -120,8 +134,8 @@ export function useDashboardDraft(
         editor.resolve(choice);
         render();
       } catch (error) {
-        blocked.current = true;
-        recover(error);
+        editor.setBlocked(true);
+        recover(error, undefined, field);
       }
     },
     set: (next: string) => {
@@ -132,24 +146,24 @@ export function useDashboardDraft(
       editor.discard();
       render();
     },
-    async flush() {
+    async flush(submittedValue?: string) {
       window.clearTimeout(timer.current);
-      blocked.current = false;
+      editor.setBlocked(false);
       explicit.current = true;
+      const endWrite = beginWrite();
       try {
         await editor.flush();
-        render();
-        return editor.acknowledged();
+        return editor.acknowledged(submittedValue);
       } catch (error) {
-        blocked.current = true;
+        editor.setBlocked(true);
         throw error;
       } finally {
         explicit.current = false;
+        endWrite();
       }
     },
-    finish() {
-      editor.finish();
-      render();
+    finish(submitted?: { draft: string | null; value: string }) {
+      editor.finish(submitted);
     },
   };
 }

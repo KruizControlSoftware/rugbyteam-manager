@@ -1,6 +1,7 @@
 import { effectiveMatchLineup } from "@rugbyteam-manager/schemas";
 import type { generateClient } from "aws-amplify/data";
 import type { Schema } from "../../data/resource";
+import { readPublishedLineup } from "./lineup-snapshot";
 import { lineupPlayer } from "./lineup-player";
 import { listAllPages } from "./list-all-pages";
 import {
@@ -77,24 +78,24 @@ export async function readOpponentLineup(
     }
   }
   try {
-    const players = await listAllPages(
-      (nextToken) =>
-        client.models.Player.listPlayersByManagerProfileId(
-          { managerProfileId: opponentTeamId, limit: 100, nextToken },
-          {
-            selectionSet: [
-              "id",
-              "status",
-              "createdAt",
-              "templatePosition",
-              "templateApplied",
-              "lineupSlot",
-              "name",
-              "positionGroup",
-            ],
-          },
-        ),
-      "Could not load the selected team's lineup.",
+    const { players } = await readPublishedLineup(opponentTeamId, () =>
+      listAllPages(
+        (nextToken) =>
+          client.models.Player.listPlayersByManagerProfileId(
+            { managerProfileId: opponentTeamId, limit: 100, nextToken },
+            {
+              selectionSet: [
+                "id",
+                "createdAt",
+                "templatePosition",
+                "templateApplied",
+                "name",
+                "positionGroup",
+              ],
+            },
+          ),
+        "Could not load the selected team's lineup.",
+      ),
     );
     return effectiveMatchLineup(players.map(lineupPlayer)).map(({ player, lineupSlot }) => ({
       name: String(player.row.name),

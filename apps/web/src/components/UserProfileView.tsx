@@ -2,12 +2,11 @@ import { assertServiceResult } from "@/lib/manager-data";
 import type { DashboardDrafts } from "@/lib/dashboard-draft";
 import { useDashboardDraft } from "@/lib/use-dashboard-draft";
 import { profileChanges } from "@/lib/profile-update";
-import { useDashboardWrite } from "./DashboardRefresh";
+import { useDashboardSave } from "./DashboardRefresh";
 import { OfflineDraftReview } from "./OfflineDraftReview";
-import { useRecovery } from "@/components/RecoveryProvider";
 import { aliasTakenMessage, clubFormSchema } from "@/lib/club-validation";
 import { ValidatedField } from "@/components/ui/validated-field";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { fetchAuthSession, getCurrentUser } from "aws-amplify/auth";
 import { uploadData } from "aws-amplify/storage";
 import { z } from "zod";
@@ -108,6 +107,7 @@ interface UserProfileViewProps {
     editDrafts?: DashboardDrafts;
   };
   onClose: () => void;
+  onRefresh: () => Promise<void>;
   deletionRevision: number;
   deletionPending: boolean;
   onDeletionScheduled: (date: string, revision: number) => void;
@@ -116,6 +116,7 @@ interface UserProfileViewProps {
 export function UserProfileView({
   profile,
   onClose,
+  onRefresh,
   onDeletionScheduled,
   deletionRevision,
   deletionPending,
@@ -182,9 +183,15 @@ export function UserProfileView({
   const validation = clubFormSchema.safeParse(details);
   const errorsByField =
     attempt && validation.error ? z.flattenError(validation.error).fieldErrors : undefined;
-  const [isSaving, setIsSaving] = useState(false);
-  const [isSavingAvatar, setIsSavingAvatar] = useState(false);
-  const recover = useRecovery();
+  const account = useDashboardSave("profile");
+  const busy = account.pending !== null;
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [error, setError] = useState<string | null>(null);
   // Capture what was displayed when the dialog opened. A background refresh
   // must never silently renew permission to delete.
@@ -194,23 +201,14 @@ export function UserProfileView({
     expectedRevision: number;
     expectedCreatedAt: string;
   }>();
-  const [isSchedulingDeletion, setIsSchedulingDeletion] = useState(false);
-  useDashboardWrite(isSaving || isSavingAvatar || isSchedulingDeletion);
+  const isSchedulingDeletion = account.pending === "delete";
   const fileInputRef = useRef<HTMLInputElement>(null);
-
-  const saving = useRef(false);
-
-  function avatarSaved(image: Blob, key: string) {
-    // A second selection can precede the refreshed profile from the router.
-    setAvatarPreview({ image, previousKey: profile.avatarKey, key });
-    window.dispatchEvent(new Event("profile-avatar-updated"));
-  }
 
   async function chooseAvatar(file: File | undefined) {
     if (!file) {
       return;
     }
-    if (saving.current) {
+    if (account.busy()) {
       return;
     }
     setAvatarAttempt((count) => count + 1);
@@ -222,64 +220,69 @@ export function UserProfileView({
       setAvatarError("Please select a valid image file.");
       return;
     }
-    saving.current = true;
-    setIsSavingAvatar(true);
     setError(null);
-    let permanentAvatarKey: string | undefined;
-    let resizedAvatar: Blob | undefined;
+    let changed = false;
     try {
-      const currentUser = await getCurrentUser();
-      const session = await fetchAuthSession();
-      if (!session.identityId) {
-        setError("We could not finish updating your avatar. Please try again later.");
-        return;
-      }
-      try {
-        resizedAvatar = await resizeImageTo128Jpeg(file);
-      } catch {
-        setAvatarError("Could not read the avatar. Please choose another image.");
-        return;
-      }
-      const uploadedAvatarKey = `avatar-staging/${session.identityId}/${currentUser.userId}/avatar-${crypto.randomUUID()}.jpg`;
-      await uploadData({
-        path: uploadedAvatarKey,
-        data: resizedAvatar,
-        options: { contentType: "image/jpeg" },
-      }).result;
-      permanentAvatarKey = uploadedAvatarKey.replace(/^avatar-staging\//, "avatars/");
-      const client = await loadAmplifyDataClient();
-      const { data, errors } = await client.mutations.updateUserProfile({
-        managerProfileId: profile.id,
-        avatarKey: uploadedAvatarKey,
-        expectedAvatarKey: preview?.key ?? profile.avatarKey ?? "",
-      });
-      assertServiceResult(errors, "Avatar save failed.", data === true);
-      avatarSaved(resizedAvatar, permanentAvatarKey);
-    } catch (error) {
-      let avatarWasPersisted = false;
-      if (permanentAvatarKey) {
-        try {
+      await account.run({
+        key: "avatar",
+        policy: "reload",
+        async write(active) {
+          const user = await getCurrentUser();
+          const session = await fetchAuthSession();
+          if (!active()) {
+            return;
+          }
+          if (!session.identityId || user.userId !== profile.id) {
+            throw new Error("Please reload to verify the current manager.");
+          }
+          let image: Blob;
+          try {
+            image = await resizeImageTo128Jpeg(file);
+          } catch {
+            setAvatarError("Could not read the avatar. Please choose another image.");
+            return;
+          }
+          if (!active()) {
+            return;
+          }
+          const path = `avatar-staging/${session.identityId}/${user.userId}/avatar-${crypto.randomUUID()}.jpg`;
+          await uploadData({ path, data: image, options: { contentType: "image/jpeg" } }).result;
+          const key = path.replace(/^avatar-staging\//, "avatars/");
           const client = await loadAmplifyDataClient();
-          const { data: currentProfile, errors } = await client.models.ManagerProfile.get({
-            id: profile.id,
-          });
-          avatarWasPersisted = !errors?.length && currentProfile?.avatarKey === permanentAvatarKey;
-          // A lost reply can race the copy. Let staging expire instead of removing its source.
-        } catch {
-          // Retain an uncertain object rather than risk deleting the active avatar.
-        }
-      }
-      if (avatarWasPersisted && resizedAvatar && permanentAvatarKey) {
-        avatarSaved(resizedAvatar, permanentAvatarKey);
-        return;
-      }
-      if (recover(error)) {
-        return;
-      }
-      setError("We could not finish updating your avatar. Please try again later.");
+          if (!active()) {
+            return;
+          }
+          try {
+            const { data, errors } = await client.mutations.updateUserProfile({
+              managerProfileId: profile.id,
+              avatarKey: path,
+              expectedAvatarKey: preview?.key ?? profile.avatarKey ?? "",
+            });
+            assertServiceResult(errors, "Please reload to verify your avatar.", data === true);
+          } catch (error) {
+            // A lost reply can race the copy. Check the exact destination, never
+            // replay the upload or remove an object the server may still need.
+            if (!active()) {
+              return;
+            }
+            const result = await client.models.ManagerProfile.get({ id: profile.id }).catch(
+              () => undefined,
+            );
+            if (!result || result.errors?.length || result.data?.avatarKey !== key) {
+              throw error;
+            }
+          }
+          changed = true;
+          if (mounted.current) {
+            setAvatarPreview({ image, previousKey: profile.avatarKey, key });
+          }
+        },
+        refresh: () => (changed ? onRefresh() : undefined),
+        failure() {
+          setError("We could not finish updating your avatar. Please try again later.");
+        },
+      });
     } finally {
-      saving.current = false;
-      setIsSavingAvatar(false);
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
       }
@@ -287,7 +290,7 @@ export function UserProfileView({
   }
 
   async function saveAndClose() {
-    if (saving.current || review) {
+    if (account.busy() || review) {
       return;
     }
     setError(null);
@@ -307,82 +310,108 @@ export function UserProfileView({
     if (hasChanges && (!validation.success || aliasError)) {
       return;
     }
-    saving.current = true;
-    setIsSaving(true);
-    try {
-      // Trim-only edits and explicit reversions still have to clear their draft.
-      const expectedDrafts = Object.fromEntries(
-        await Promise.all(
-          ProfileDraftFields.map(async (field) => {
-            const editor = drafts[field];
-            if (!(field in changes) && editor.dirty) {
-              editor.discard();
+    // A retry must reuse the original field values and draft versions, even
+    // when the profile was closed and reopened while a reply was in flight.
+    let versions: Record<string, string | null> | undefined;
+    return account.run({
+      key: "details",
+      policy: "retry",
+      async write(active) {
+        if (!versions) {
+          const results = await Promise.allSettled(
+            ProfileDraftFields.map(async (field) => {
+              const editor = drafts[field];
+              if (!(field in changes) && editor.dirty) {
+                editor.discard();
+              }
+              return [
+                field,
+                await editor.flush(field in changes ? editor.value : editor.saved),
+              ] as const;
+            }),
+          );
+          const entries = results.map((result) => {
+            if (result.status === "rejected") {
+              throw result.reason;
             }
-            return [field, await editor.flush()] as const;
-          }),
-        ),
-      );
-      if (!hasChanges) {
-        onClose();
-        return;
-      }
-      const client = await loadAmplifyDataClient();
-      const { data, errors } = await client.mutations.updateUserProfile({
-        managerProfileId: profile.id,
-        ...changes,
-        expectedDrafts: JSON.stringify(expectedDrafts),
-      });
-      assertServiceResult(errors, "Could not save your profile.", data === true);
-      for (const field of ProfileDraftFields) {
-        if (field in changes) {
-          drafts[field].finish();
+            return result.value;
+          });
+          versions = Object.fromEntries(entries);
         }
-      }
-
-      onClose();
-    } catch (saveError) {
-      if (saveError instanceof Error && saveError.message.includes(aliasTakenMessage)) {
-        setAliasError(aliasTakenMessage);
-      } else {
-        if (recover(saveError, saveAndClose)) {
+        if (!hasChanges || !active()) {
           return;
         }
-        setError(saveError instanceof Error ? saveError.message : "Could not save your profile.");
-      }
-    } finally {
-      saving.current = false;
-      setIsSaving(false);
-    }
+        const client = await loadAmplifyDataClient();
+        if (!active()) {
+          return;
+        }
+        const { data, errors } = await client.mutations.updateUserProfile({
+          managerProfileId: profile.id,
+          ...changes,
+          expectedDrafts: JSON.stringify(versions),
+        });
+        assertServiceResult(errors, "Please reload to verify your profile.", data === true);
+        if (!active()) {
+          return;
+        }
+        for (const field of ProfileDraftFields) {
+          if (field in changes) {
+            drafts[field].finish({ draft: versions[field] ?? null, value: drafts[field].value });
+          }
+        }
+      },
+      async refresh() {
+        await onRefresh();
+        if (mounted.current) {
+          onClose();
+        }
+      },
+      failure(saveError) {
+        if (saveError instanceof Error && saveError.message.includes(aliasTakenMessage)) {
+          setAliasError(aliasTakenMessage);
+        } else {
+          setError(saveError instanceof Error ? saveError.message : "Could not save your profile.");
+        }
+      },
+    });
   }
 
   async function scheduleDeletion() {
     if (!confirmation || isSchedulingDeletion || deletionPending) {
       return;
     }
-    setIsSchedulingDeletion(true);
     setError(null);
-    try {
-      const client = await loadAmplifyDataClient();
-      const { data, errors } = await client.mutations.scheduleProfileDeletion(confirmation);
-      assertServiceResult(
-        errors,
-        "Please reload to verify the deletion status.",
-        z.iso.date().safeParse(data).success,
-      );
-      setConfirmation(undefined);
-      onDeletionScheduled(String(data), confirmation.expectedRevision + 1);
-    } catch (scheduleError) {
-      if (recover(scheduleError)) {
-        return;
-      }
-      setError(
-        scheduleError instanceof Error
-          ? scheduleError.message
-          : "Could not schedule account deletion.",
-      );
-    } finally {
-      setIsSchedulingDeletion(false);
-    }
+    return account.run({
+      key: "delete",
+      policy: "reload",
+      async write(active) {
+        const client = await loadAmplifyDataClient();
+        if (!active()) {
+          return;
+        }
+        const { data, errors } = await client.mutations.scheduleProfileDeletion(confirmation);
+        assertServiceResult(
+          errors,
+          "Please reload to verify the deletion status.",
+          z.iso.date().safeParse(data).success,
+        );
+        if (active()) {
+          setConfirmation(undefined);
+          onDeletionScheduled(String(data), confirmation.expectedRevision + 1);
+          if (mounted.current) {
+            onClose();
+          }
+        }
+      },
+      refresh: onRefresh,
+      failure(scheduleError) {
+        setError(
+          scheduleError instanceof Error
+            ? scheduleError.message
+            : "Could not schedule account deletion.",
+        );
+      },
+    });
   }
 
   return (
@@ -411,7 +440,7 @@ export function UserProfileView({
               size="sm"
               type="button"
               variant="outline"
-              disabled={isSaving || isSavingAvatar}
+              disabled={busy}
               onClick={() => {
                 for (const editor of Object.values(drafts)) {
                   editor.discard();
@@ -429,14 +458,10 @@ export function UserProfileView({
             variant="ghost"
             size="icon"
             aria-label="Save changes and close User Profile"
-            disabled={isSaving || isSavingAvatar}
+            disabled={busy}
             onClick={() => void saveAndClose()}
           >
-            {isSaving || isSavingAvatar ? (
-              <span className="text-xs">Saving</span>
-            ) : (
-              <X aria-hidden="true" />
-            )}
+            {busy ? <span className="text-xs">Saving</span> : <X aria-hidden="true" />}
           </Button>
         </div>
       </header>
@@ -451,7 +476,7 @@ export function UserProfileView({
                   id="user-profile-alias"
                   maxLength={30}
                   value={alias}
-                  disabled={isSaving || isSavingAvatar}
+                  disabled={busy}
                   onChange={(event) => {
                     setAliasError(undefined);
                     setAlias(event.currentTarget.value);
@@ -466,18 +491,14 @@ export function UserProfileView({
                   id="user-profile-team"
                   maxLength={32}
                   value={teamName}
-                  disabled={isSaving || isSavingAvatar}
+                  disabled={busy}
                   onChange={(event) => setTeamName(event.currentTarget.value)}
                 />
               </ValidatedField>
             </div>
             <div className="space-y-2">
               <Label htmlFor="user-profile-nationality">Nationality</Label>
-              <Select
-                value={nationality}
-                disabled={isSaving || isSavingAvatar}
-                onValueChange={setNationality}
-              >
+              <Select value={nationality} disabled={busy} onValueChange={setNationality}>
                 <ValidatedField message={errorsByField?.nationality?.[0]} attempt={attempt}>
                   <SelectTrigger id="user-profile-nationality" className="w-full">
                     <SelectValue />
@@ -496,7 +517,7 @@ export function UserProfileView({
               <Label htmlFor="user-profile-language">Language</Label>
               <Select
                 value={preferredLanguage}
-                disabled={isSaving || isSavingAvatar}
+                disabled={busy}
                 onValueChange={(value) => {
                   const parsed = SupportedLanguageSchema.safeParse(value);
                   if (parsed.success) {
@@ -535,7 +556,7 @@ export function UserProfileView({
                 shortsColor={shortsColor}
                 onJerseyChange={setJerseyColor}
                 onShortsChange={setShortsColor}
-                disabled={isSaving || isSavingAvatar}
+                disabled={busy}
               />
             </section>
             <div className="flex items-center gap-4 rounded-lg border border-slate-800 bg-card p-4 sm:col-span-2">
@@ -556,7 +577,7 @@ export function UserProfileView({
                     type="file"
                     accept="image/*"
                     className="max-w-full text-xs"
-                    disabled={isSaving || isSavingAvatar}
+                    disabled={busy}
                     onChange={(event) => void chooseAvatar(event.currentTarget.files?.[0])}
                   />
                 </ValidatedField>
@@ -571,7 +592,7 @@ export function UserProfileView({
             <Button
               type="button"
               variant="destructive"
-              disabled={isSaving || isSavingAvatar || isSchedulingDeletion || deletionPending}
+              disabled={busy || deletionPending}
               onClick={() =>
                 setConfirmation({
                   managerProfileId: profile.id,

@@ -22,6 +22,27 @@ const pendingSchema = z.strictObject({
 
 export type DashboardDrafts = Partial<Record<DraftColumn, string | null>>;
 
+export type CachedDraft = {
+  editor: ReturnType<typeof dashboardEditor>;
+  snapshot: symbol;
+};
+
+// An unrelated save can replace the dashboard data while a panel is closed.
+// Only a settled writer may be replaced by a fresh copy from a new snapshot.
+export function reusableEditor(
+  entry: CachedDraft | undefined,
+  snapshot: symbol,
+  publishing: boolean,
+) {
+  if (!entry) {
+    return;
+  }
+  const { editor } = entry;
+  return entry.snapshot === snapshot || publishing || editor.pending() || editor.blocked()
+    ? editor
+    : undefined;
+}
+
 export function dashboardDrafts(
   profile: Pick<Schema["ManagerProfile"]["type"], DraftColumn>,
 ): DashboardDrafts {
@@ -124,6 +145,15 @@ export function dashboardEditor(
   let value = usable(field, latest, base, saved);
   let ignored = value === undefined;
   let running: Promise<void> | undefined;
+  // Draft sync outlives the initiating panel. Notify the current editor on
+  // completion and keep automatic sync paused across remounts until Retry.
+  let blocked = false;
+  const listeners = new Set<() => void>();
+  function notify() {
+    for (const listener of listeners) {
+      listener();
+    }
+  }
   // A competing edit is for review only. Never put it in the upload queue
   // until the user has seen the current version and explicitly chosen it.
   function compareOfflineCopy(): DraftReview | undefined {
@@ -189,13 +219,34 @@ export function dashboardEditor(
       }
     }
   }
+
+  function acknowledged(submittedValue?: string) {
+    if (
+      submittedValue !== undefined &&
+      (latest !== remote || (value ?? saved) !== submittedValue)
+    ) {
+      throw new Error(draftConflict);
+    }
+    return remote;
+  }
+
   return {
     current: () => value ?? saved,
     saved: () => saved,
     changed: () => ignored || (value ?? saved) !== saved,
     ignored: () => ignored,
     pending: () => remote !== latest,
-    acknowledged: () => remote,
+    blocked: () => blocked,
+    setBlocked(paused: boolean) {
+      blocked = paused;
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    acknowledged,
     review: () => review,
     resolve(choice: DraftChoice) {
       if (!review || !cached || (choice === "offline" && !review.compatible)) {
@@ -224,12 +275,18 @@ export function dashboardEditor(
       this.stage(saved);
     },
     flush() {
-      running ??= drain().finally(() => {
-        running = undefined;
-      });
+      running ??= drain()
+        .then(notify)
+        .finally(() => {
+          running = undefined;
+        });
       return running;
     },
-    finish() {
+    finish(submitted?: { draft: string | null; value: string }) {
+      if (submitted && acknowledged(submitted.value) !== submitted.draft) {
+        // A delayed acknowledgement must never consume a different edit.
+        throw new Error(draftConflict);
+      }
       // The final mutation consumed this version. Never clear another tab's cache.
       removeIfOwned(remote);
       if (remote) {
@@ -238,10 +295,13 @@ export function dashboardEditor(
       latest = remote;
       saved = value ?? saved;
       base = field === "lineup" ? String(Number(base) + 1) : saved;
+      notify();
     },
-    receive(nextSaved: string, nextBase: string, nextRemote: string | null) {
+    // Only signal a replacement when a refresh actually supersedes the editor.
+    // The first refresh after a local draft save or publication can echo our own write.
+    receive(nextSaved: string, nextBase: string, nextRemote: string | null): boolean {
       if (nextRemote === remote && nextBase === base && nextSaved === saved) {
-        return;
+        return false;
       }
       if (this.pending()) {
         if (
@@ -249,7 +309,7 @@ export function dashboardEditor(
           nextSaved === saved &&
           ((sending !== null && nextRemote === sending) || nextRemote === latest)
         ) {
-          return;
+          return false;
         }
         throw new Error(draftConflict);
       }
@@ -265,6 +325,7 @@ export function dashboardEditor(
           removeIfOwned(cached.next);
         }
       }
+      return true;
     },
   };
 }

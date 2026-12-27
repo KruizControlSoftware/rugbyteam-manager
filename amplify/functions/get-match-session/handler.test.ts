@@ -1,4 +1,6 @@
 import { beforeEach, expect, test, vi } from "vite-plus/test";
+import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
+import { attributes } from "../shared/match-admission";
 import { handler as read } from "./handler";
 import { handler as send } from "../submit-match-command/handler";
 
@@ -6,14 +8,16 @@ const db = vi.hoisted(() => ({
   session: vi.fn(),
   match: vi.fn(),
   profile: vi.fn(),
-  create:
-    vi.fn<
-      (
-        command: ReturnType<typeof stored>,
-      ) => Promise<{ data?: object; errors?: Array<{ message: string }> }>
-    >(),
+  submit: vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>(),
+  notify: vi.fn(),
   previousCommand: vi.fn(),
   commands: vi.fn(),
+}));
+vi.mock("../shared/onboarding-store", async (original) => ({
+  ...(await original<object>()),
+  commit: db.submit,
+  read: db.previousCommand,
+  table: (name: string) => name,
 }));
 vi.mock("aws-amplify", () => ({ Amplify: { configure: vi.fn() } }));
 vi.mock("@aws-amplify/backend/function/runtime", () => ({
@@ -28,14 +32,20 @@ vi.mock("aws-amplify/data", () => ({
       ManagerProfile: { get: db.profile },
       MatchSession: { get: db.session },
       MatchCommand: {
-        get: db.previousCommand,
-        create: db.create,
+        update: db.notify,
         listMatchCommandsByMatchAndTime: db.commands,
       },
     },
   }),
 }));
-const game = { homeTeamId: "home", awayTeamId: "away", status: "live" };
+const game = {
+  get liveStartedAtIso() {
+    return new Date(Date.now() - 1000).toISOString();
+  },
+  homeTeamId: "home",
+  awayTeamId: "away",
+  status: "live",
+};
 const plan = ["away", "home", "away"];
 const session = {
   status: "live",
@@ -63,8 +73,7 @@ beforeEach(() => {
   }));
   db.match.mockResolvedValue({ data: game });
   db.session.mockResolvedValue({ data: { ...session, eventSequence: 0 } });
-  db.previousCommand.mockResolvedValue({ data: null });
-  db.create.mockResolvedValue({ data: {} });
+  db.notify.mockResolvedValue({ data: {} });
   db.commands.mockResolvedValue({ data: [] });
 });
 
@@ -90,9 +99,16 @@ test.each([
   const input = request(sub, id);
   await expect(read(input)).rejects.toThrow();
   await expect(send(input)).rejects.toThrow();
-  expect(db.create).not.toHaveBeenCalled();
+  expect(db.submit).not.toHaveBeenCalled();
   expect(db.commands).not.toHaveBeenCalled();
 });
+test("admission without a worker session keeps the clock and reports starting", async () => {
+  db.session.mockResolvedValueOnce({ data: null });
+  const result = await read(request("home", "home"));
+  expect(result.status).toBe("starting");
+  expect(Date.parse(result.startedAtIso)).toBeGreaterThan(0);
+});
+
 test("only the correct live team can submit a command", async () => {
   await expect(send(request("home", "home"))).resolves.toMatchObject({ accepted: true });
   db.match.mockResolvedValue({ data: { ...game, awayIsBot: true } });
@@ -101,7 +117,7 @@ test("only the correct live team can submit a command", async () => {
     data: { ...game, status: "completed", homeScore: 5, awayScore: 10 },
   });
   await expect(send(request("home", "home"))).rejects.toThrow();
-  expect(db.create).toHaveBeenCalledTimes(1);
+  expect(db.submit).toHaveBeenCalledTimes(1);
   expect((await read(request("away", "away"))).status).toBe("completed");
 });
 test.each([
@@ -181,10 +197,17 @@ test("a reconnect returns only each manager's switches and catches accepted comm
   expect(JSON.stringify([home, away])).not.toContain("private-");
 });
 
+test("the away manager is charged only against the away team's available space", async () => {
+  await expect(send(request("away", "away"))).resolves.toMatchObject({ accepted: true });
+  const update = db.submit.mock.calls[0][0][1].Update;
+  expect(update?.ExpressionAttributeNames?.["#bytes"]).toBe("awayCommandBytesLeft");
+  expect(Number(update?.ExpressionAttributeValues?.[":cost"]?.N)).toBeGreaterThan(0);
+});
+
 test("a newer saved switch wins over an older command page and a duplicate returns the original receipt", async () => {
   const input = request("home", "home");
   const receipt = await send(input);
-  const [command] = db.create.mock.calls[0];
+  const command = db.submit.mock.calls[0][0][0].Put?.Item;
   expect(receipt.tactic).toEqual({
     switchId: "wideTempo",
     enabled: true,
@@ -203,17 +226,16 @@ test("a newer saved switch wins over an older command page and a duplicate retur
     data: [{ ...stored("earlier", false), submittedAtIso: "2020-01-01T00:00:00.000Z" }],
   });
   expect((await read(input)).managerStrategy).toEqual([receipt.tactic]);
-  db.previousCommand.mockResolvedValue({ data: command });
+  db.submit.mockRejectedValueOnce(new Error("duplicate"));
+  db.previousCommand.mockResolvedValue(command);
   input.arguments.payload = JSON.stringify({ switchId: "wideTempo", enabled: false });
   expect(await send(input)).toMatchObject({ duplicate: true, tactic: receipt.tactic });
-  expect(db.create).toHaveBeenCalledTimes(1);
+  expect(db.notify).toHaveBeenCalledTimes(1);
 });
 
 test("a lost response recovers the original stored setting instead of the resubmitted value", async () => {
-  db.create.mockResolvedValue({ errors: [{ message: "write interrupted" }] });
-  db.previousCommand
-    .mockResolvedValueOnce({ data: null })
-    .mockResolvedValueOnce({ data: stored("test-command", false) });
+  db.submit.mockRejectedValueOnce(new Error("write interrupted"));
+  db.previousCommand.mockResolvedValueOnce(attributes(stored("test-command", false)));
   expect(await send(request("home", "home"))).toMatchObject({
     accepted: true,
     duplicate: true,
@@ -269,5 +291,5 @@ test.each([
   const input = request("home", "home");
   input.arguments.payload = payload;
   await expect(send(input)).rejects.toThrow("valid tactical switch");
-  expect(db.create).not.toHaveBeenCalled();
+  expect(db.submit).not.toHaveBeenCalled();
 });

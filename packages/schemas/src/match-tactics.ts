@@ -1,5 +1,12 @@
 import { z } from "zod";
 
+// The placeholder engine runs four minutes from the actual server start.
+export const LIVE_MATCH_WINDOW_MS = 240_000;
+
+export function matchCommandsOpen(started: number | null, now: number, finished: boolean) {
+  return !finished && started !== null && now >= started && now < started + LIVE_MATCH_WINDOW_MS;
+}
+
 export const TacticSchema = z.object({
   switchId: z.enum([
     "blitzDefense",

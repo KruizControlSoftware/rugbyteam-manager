@@ -1,7 +1,7 @@
-import { latestTactics } from "@rugbyteam-manager/schemas/match-tactics";
+import { latestTactics, matchCommandsOpen } from "@rugbyteam-manager/schemas/match-tactics";
 import type { SavedTactic, TacticId } from "@rugbyteam-manager/schemas/match-tactics";
 import { assertServiceResult } from "@/lib/manager-data";
-import { useDashboardRevision } from "./DashboardRefresh";
+import { useDashboardRevision, useDashboardWrite } from "./DashboardRefresh";
 import { useRecovery, useRecoveryPending } from "@/components/RecoveryProvider";
 import { BotAvatar, TeamName } from "./BotAvatar";
 import { localDateTime } from "@/lib/local-time";
@@ -391,8 +391,12 @@ function MatchSession({
   const recover = useRecovery();
   const recovering = useRecoveryPending();
   const revision = useDashboardRevision();
+  const beginWrite = useDashboardWrite();
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [progress, setProgress] = useState(() => initialProgress(candidateMatch.liveStartedAtIso));
+  const [progress, setProgress] = useState(() => ({
+    ...initialProgress(candidateMatch.liveStartedAtIso),
+    sequence: -1,
+  }));
   const {
     homeScore: displayHomeScore,
     awayScore: displayAwayScore,
@@ -411,6 +415,7 @@ function MatchSession({
   const [pending, setPending] = useState<Partial<Record<TacticId, boolean>>>({});
   const [tacticsReady, setTacticsReady] = useState(false);
   const switches = displayedTactics(settings, pending);
+  const controlsReady = tacticsReady && progress.sequence >= 0;
 
   // Draggable splitter percentages
   const [leftColPct, setLeftColPct] = useState<number>(64);
@@ -588,7 +593,7 @@ function MatchSession({
       return;
     }
     const age = nowMs - (started ?? kickoff);
-    const missingStart = started === null;
+    const missingStart = started === null || progress.sequence < 0;
     const nextEvent = missingStart ? 0 : (progress.sequence + 1) * 60_000;
     const missedTry = progress.tries.length < progress.sequence;
     if (!missedTry && age < nextEvent + 2000) {
@@ -662,14 +667,23 @@ function MatchSession({
   }, []);
 
   async function toggleTactic(switchId: TacticId) {
-    if (started === null || isMatchFinished || !tacticsReady || pending[switchId] !== undefined) {
+    if (
+      !matchCommandsOpen(started, Date.now(), isMatchFinished) ||
+      !controlsReady ||
+      pending[switchId] !== undefined
+    ) {
       return;
     }
     const enabled = !switches[switchId];
+    const endWrite = beginWrite();
     setPending((current) => ({ ...current, [switchId]: enabled }));
     setCommandError(null);
     try {
       const client = await loadAmplifyDataClient();
+      // Loading the data client can take us past the last second of play.
+      if (!matchCommandsOpen(started, Date.now(), isMatchFinished)) {
+        return;
+      }
       const commandId = crypto.randomUUID();
       const result = await client.mutations.submitMatchCommand({
         matchId,
@@ -687,6 +701,7 @@ function MatchSession({
         setCommandError(error instanceof Error ? error.message : "Could not save this tactic.");
       }
     } finally {
+      endWrite();
       setPending((current) => {
         const next = { ...current };
         delete next[switchId];
@@ -948,9 +963,8 @@ function MatchSession({
                               aria-checked={isOn}
                               aria-label={instr.label}
                               disabled={
-                                started === null ||
-                                isMatchFinished ||
-                                !tacticsReady ||
+                                !matchCommandsOpen(started, nowMs, isMatchFinished) ||
+                                !controlsReady ||
                                 pending[instr.id] !== undefined
                               }
                               aria-busy={pending[instr.id] !== undefined}

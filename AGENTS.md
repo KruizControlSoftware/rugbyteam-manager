@@ -63,17 +63,23 @@ Use the shared blocking recovery dialog for connection failures and stale data i
 - Use `RecoveryDialog` directly for a controlled draft flow. Keep the dialog blocking, with one action and no dismissal by Escape or outside click. Do not add independent reload buttons or inline sync warnings.
 - Keep field validation, eligibility messages and nonblocking background work separate. Test connection loss, stale data and recovery before shipping a new network-backed view.
 
-## Refresh on return to the dashboard
+## Dashboard refresh on return and at rollover
 
 Keep all current and future signed-in dashboard views under `DashboardRefresh`. Read saved data from the refreshed dashboard props. For independent queries, include `useDashboardRevision()` in the loading effect, bypass stale caches on return and ignore superseded responses. Use the shared activation listener without polling or relying on shared browser storage. Activation must only read data. Never replay mutations or start a match on return.
 
-Use `useDashboardWrite(busy)` during saves and `useDashboardDraft` for editable copies of saved fields. Preserve filters, tabs and unsaved edits. Use shared recovery for conflicting edits and interrupted reads. Test private windows, rapid switching, a concurrent save, and offline retry.
+Use the shared GMT rollover check for daily, weekly and monthly dashboard data. Derive week and season labels from the same accepted snapshot as their rows. Leave live clocks and local time formatting independent. Keep rollover checks bounded, defer them during saves or recovery, and catch up when a hidden tab becomes visible.
+
+For async saves, get `const beginWrite = useDashboardWrite()` at component level. Call `const endWrite = beginWrite()` before starting the save and call `endWrite()` in `finally`, even if the panel unmounts. Use `useDashboardWrite(busy)` for pending local work and `useDashboardDraft` for editable copies of saved fields. A return overlapping one or more saves must trigger one fresh read after the last save settles. Keep recovery dialogs blocking and retry only the read after a successful save. Preserve filters, tabs and unsaved edits. Test private windows, rapid switching, overlapping saves, panel changes and offline retry.
 
 ## Amplify sandbox validation
 
-For an explicitly authorized Frankfurt rugbytest deployment, use `vp run sandbox`.
-It runs `vp check` after Amplify finishes generating function environment types.
+The user has given standing approval to update the existing Frankfurt
+`rugbytest` sandbox in `eu-central-1` after testing. Use `vp run sandbox`
+without asking again for deployment approval. The script runs `vp check`
+after Amplify finishes generating function environment types.
 Do not run separate lint or type checks concurrently with Amplify synthesis.
+This approval does not cover manual game data changes, starting matches,
+teardown or other environments.
 
 <!-- BEGIN AWS Agent Toolkit rules -->
 
@@ -161,7 +167,8 @@ Leave commits to the user by default. Only commit when the user explicitly reque
 The user requests an internet and AWS sign-in check before each new instruction or
 question. Follow the AWS skill lookup above first. Use a minimal read-only identity
 check in the selected Region. Report unavailable checks and continue independent local
-work. Keep live signups, game writes, deployments and teardown within explicit approval.
+work. Keep live signups, game writes, deployments and teardown within explicit approval,
+including the standing sandbox approval above.
 
 Record decisions, remarks, intentions, reservations, open work, test results and explicit
 handoff requests in HANDOFF-NOTES.md as the work progresses. Append new dated bullets

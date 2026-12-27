@@ -5,36 +5,29 @@ import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { GENERATE_SQUAD_DRAFT, TOTAL_INITIAL_SQUAD_SIZE } from "@rugbyteam-manager/schemas";
 
 export async function checkManagerStep(userId: string, path: string) {
+  // Club registration uses the authenticated Cognito subject as the profile key.
+  // Read it afresh so another tab can advance onboarding or change the session.
   const client = await loadAmplifyDataClient();
-  const tokens = new Set<string>();
-  let nextToken: string | null | undefined;
-  do {
-    const page = await client.models.ManagerProfile.list(nextToken ? { nextToken } : {});
-    if (page.errors?.length) {
-      throw new Error("Unable to check onboarding progress. Please retry.");
-    }
-    const profile = page.data.find(
-      (p) => p.owner === userId || String(p.owner ?? "").startsWith(userId + "::"),
-    );
-    if (profile) {
-      cleanEstablishedClubCache(userId, profile);
-      const to = onboardingPath(profile);
-      if (path !== to && !(path === "/about" && to === "/")) {
-        throw redirect({ to, replace: true });
-      }
-      return { profile };
-    }
-    nextToken = page.nextToken;
-    if (nextToken) {
-      if (tokens.has(nextToken)) {
-        throw new Error("Onboarding data is incomplete. Please reload.");
-      }
-      tokens.add(nextToken);
-    }
-  } while (nextToken);
-  if (path !== "/onboarding") {
-    throw redirect({ to: "/onboarding", replace: true });
+  const { data: profile, errors } = await client.models.ManagerProfile.get({ id: userId });
+  if (errors?.length || profile === undefined) {
+    throw new Error("Unable to check onboarding progress. Please reload.", { cause: { errors } });
   }
+  if (profile !== null) {
+    const owner = profile.owner;
+    if (
+      profile.id !== userId ||
+      typeof owner !== "string" ||
+      (owner !== userId && !owner.startsWith(userId + "::"))
+    ) {
+      throw new Error("Unable to check onboarding progress. Please reload.");
+    }
+    cleanEstablishedClubCache(userId, profile);
+  }
+  const to = onboardingPath(profile);
+  if (path !== to && !(path === "/about" && to === "/")) {
+    throw redirect({ to, replace: true });
+  }
+  return profile ? { profile } : undefined;
 }
 
 async function readPlayers(profileId: string) {

@@ -1,3 +1,4 @@
+import { DashboardSaveProvider } from "../components/DashboardRefresh";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vite-plus/test";
 import {
@@ -73,16 +74,18 @@ test("calendar weeks reset each month and advance on Mondays", () => {
 test("the planner displays the calendar week independently of the stored schedule key", () => {
   const html = renderToStaticMarkup(
     <TooltipProvider>
-      <WeeklyTrainingScheduler
-        trainingRevision="initial"
-        currentWeek={1}
-        displayWeek={4}
-        managerProfileId="me"
-        players={[]}
-        trainingOptions={[]}
-        scheduleEntries={[]}
-        onRefresh={() => undefined}
-      />
+      <DashboardSaveProvider>
+        <WeeklyTrainingScheduler
+          trainingRevision="initial"
+          currentWeek={1}
+          displayWeek={4}
+          managerProfileId="me"
+          players={[]}
+          trainingOptions={[]}
+          scheduleEntries={[]}
+          onRefresh={() => undefined}
+        />
+      </DashboardSaveProvider>
     </TooltipProvider>,
   );
   expect(html).toContain("Week 4");

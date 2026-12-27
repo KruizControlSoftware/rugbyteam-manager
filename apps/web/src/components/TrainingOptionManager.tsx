@@ -1,5 +1,5 @@
 import { assertServiceResult } from "@/lib/manager-data";
-import { useDashboardWrite } from "./DashboardRefresh";
+import { useDashboardSave } from "./DashboardRefresh";
 import { useRecovery } from "@/components/RecoveryProvider";
 import { ValidatedField } from "@/components/ui/validated-field";
 import { useEffect, useState } from "react";
@@ -42,7 +42,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 interface TrainingOptionManagerProps {
   managerProfileId: string;
   options: ReadonlyArray<TrainingOption>;
-  onRefresh: () => void;
+  onRefresh: () => Promise<void> | void;
 }
 
 const TEAM_BENEFIT_KEYS: ReadonlyArray<keyof TeamTrainingBenefit> = [
@@ -95,9 +95,10 @@ export function TrainingOptionManager({
   const [playerBenefit, setPlayerBenefit] = useState<PlayerTrainingBenefit>({});
 
   const recover = useRecovery();
-  const [isSaving, setIsSaving] = useState(false);
-  const [isSeeding, setIsSeeding] = useState(false);
-  useDashboardWrite(isSaving || isSeeding);
+  const training = useDashboardSave("training");
+  const isSaving = training.pending === "option";
+  const isSeeding = training.pending === "seed";
+  const busy = training.pending !== null;
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const [editingVersion, setEditingVersion] = useState<string>();
@@ -141,55 +142,59 @@ export function TrainingOptionManager({
     setIsDialogOpen(true);
   }
 
-  async function handleSeedDefaults() {
-    setIsSeeding(true);
+  function handleSeedDefaults() {
     setFeedback(null);
-    try {
-      const client = await loadAmplifyDataClient();
-      const existingNames = new Set(options.map((o) => o.name.trim().toLowerCase()));
-      const missing = DEFAULT_TRAINING_OPTIONS.filter(
-        (d) => !existingNames.has(d.name.trim().toLowerCase()),
-      );
+    const existingNames = new Set(options.map((o) => o.name.trim().toLowerCase()));
+    const missing = DEFAULT_TRAINING_OPTIONS.filter(
+      (d) => !existingNames.has(d.name.trim().toLowerCase()),
+    );
 
-      if (missing.length === 0) {
-        setFeedback("All default training drills already exist in the database.");
-        return;
-      }
-
-      const created = await Promise.all(
-        missing.map((drill) =>
-          client.mutations.createTrainingOptionForManager({
-            managerProfileId,
-            name: drill.name,
-            description: drill.description,
-            level: drill.level,
-            eligible: drill.eligible,
-            maxParticipants: drill.maxParticipants,
-            durationDays: drill.durationDays,
-            trainingLanes: drill.trainingLanes,
-            teamBenefit: JSON.stringify(drill.teamBenefit),
-            playerBenefit: JSON.stringify(drill.playerBenefit),
-          }),
-        ),
-      );
-      for (const result of created) {
-        assertServiceResult(
-          result.errors,
-          "Failed to create every default drill.",
-          result.data === true,
-        );
-      }
-
-      setFeedback(`Seeded ${missing.length} default training drills to DynamoDB.`);
-      onRefresh();
-    } catch (error) {
-      if (recover(error)) {
-        return;
-      }
-      setFeedback(error instanceof Error ? error.message : "Failed to seed default drills.");
-    } finally {
-      setIsSeeding(false);
+    if (missing.length === 0) {
+      setFeedback("All default training drills already exist in the database.");
+      return;
     }
+
+    return training.run({
+      key: "seed",
+      policy: "reload",
+      async write(active) {
+        const client = await loadAmplifyDataClient();
+        if (!active()) {
+          return;
+        }
+        // One failed request must not release the refresh while other drills are still saving.
+        const created = await Promise.allSettled(
+          missing.map(async (drill) => {
+            const result = await client.mutations.createTrainingOptionForManager({
+              managerProfileId,
+              name: drill.name,
+              description: drill.description,
+              level: drill.level,
+              eligible: drill.eligible,
+              maxParticipants: drill.maxParticipants,
+              durationDays: drill.durationDays,
+              trainingLanes: drill.trainingLanes,
+              teamBenefit: JSON.stringify(drill.teamBenefit),
+              playerBenefit: JSON.stringify(drill.playerBenefit),
+            });
+            assertServiceResult(
+              result.errors,
+              "Failed to create every default drill.",
+              result.data === true,
+            );
+          }),
+        );
+        const failure = created.find((result) => result.status === "rejected");
+
+        if (failure) {
+          throw new Error("Please reload to check which drills were saved.", {
+            cause: failure.reason,
+          });
+        }
+        setFeedback(`Seeded ${missing.length} default training drills to DynamoDB.`);
+      },
+      refresh: onRefresh,
+    });
   }
 
   const [attempt, setAttempt] = useState(0);
@@ -218,38 +223,43 @@ export function TrainingOptionManager({
     if (!parsed.success) {
       return;
     }
-    setIsSaving(true);
-    try {
-      const client = await loadAmplifyDataClient();
-      const payload = {
-        managerProfileId,
-        name: parsed.data.name,
-        description: parsed.data.description,
-        level: parsed.data.level,
-        eligible: parsed.data.eligible,
-        maxParticipants: parsed.data.maxParticipants,
-        durationDays: parsed.data.durationDays,
-        trainingLanes: parsed.data.trainingLanes,
-        teamBenefit: JSON.stringify(parsed.data.teamBenefit),
-        playerBenefit: JSON.stringify(parsed.data.playerBenefit),
-      };
+    return training.run({
+      key: "option",
+      policy: "reload",
+      async write(active) {
+        const client = await loadAmplifyDataClient();
+        if (!active()) {
+          return;
+        }
+        const payload = {
+          managerProfileId,
+          name: parsed.data.name,
+          description: parsed.data.description,
+          level: parsed.data.level,
+          eligible: parsed.data.eligible,
+          maxParticipants: parsed.data.maxParticipants,
+          durationDays: parsed.data.durationDays,
+          trainingLanes: parsed.data.trainingLanes,
+          teamBenefit: JSON.stringify(parsed.data.teamBenefit),
+          playerBenefit: JSON.stringify(parsed.data.playerBenefit),
+        };
 
-      const { errors, data } = await client.mutations.createTrainingOptionForManager({
-        ...payload,
-        optionId: editingId ?? undefined,
-      });
-      assertServiceResult(errors, "Could not save the drill.", data === true);
-      setIsDialogOpen(false);
-      onRefresh();
-    } catch (error) {
-      if (recover(error)) {
-        return;
-      }
-      setFeedback(error instanceof Error ? error.message : "Could not save training option.");
-    } finally {
-      setIsSaving(false);
-    }
+        const { errors, data } = await client.mutations.createTrainingOptionForManager({
+          ...payload,
+          optionId: editingId ?? undefined,
+        });
+        assertServiceResult(errors, "Please reload to verify the training option.", data === true);
+        setIsDialogOpen(false);
+      },
+      refresh: onRefresh,
+      failure(error) {
+        setFeedback(
+          error instanceof Error ? error.message : "Could not save your training option.",
+        );
+      },
+    });
   }
+
   return (
     <Card className="border-slate-800">
       <CardHeader className="flex flex-col gap-4 border-b border-slate-800 md:flex-row md:items-center md:justify-between">
@@ -267,7 +277,7 @@ export function TrainingOptionManager({
             type="button"
             variant="outline"
             size="sm"
-            disabled={isSeeding}
+            disabled={busy}
             onClick={() => {
               void handleSeedDefaults();
             }}
@@ -277,6 +287,7 @@ export function TrainingOptionManager({
           <Button
             type="button"
             size="sm"
+            disabled={busy}
             onClick={openCreateDialog}
             className="bg-sky-600 text-white hover:bg-sky-500"
           >
@@ -388,6 +399,7 @@ export function TrainingOptionManager({
                       size="sm"
                       variant="outline"
                       className="h-7 px-2.5 text-xs"
+                      disabled={busy}
                       onClick={() => openEditDialog(opt)}
                     >
                       Edit Drill
@@ -401,7 +413,14 @@ export function TrainingOptionManager({
       </CardContent>
 
       {/* Create / Edit Training Option Dialog */}
-      <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
+      <Dialog
+        open={isDialogOpen}
+        onOpenChange={(open) => {
+          if (!busy) {
+            setIsDialogOpen(open);
+          }
+        }}
+      >
         <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto border-slate-800 bg-slate-900 text-slate-100">
           <DialogHeader>
             <DialogTitle className="text-lg font-bold">
@@ -419,6 +438,7 @@ export function TrainingOptionManager({
           )}
 
           <form
+            inert={busy}
             noValidate
             onSubmit={(e) => {
               e.preventDefault();
@@ -653,7 +673,7 @@ export function TrainingOptionManager({
               <Button type="button" variant="outline" onClick={() => setIsDialogOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={isSaving}>
+              <Button type="submit" disabled={busy}>
                 {isSaving ? "Saving..." : "Save Training Option"}
               </Button>
             </div>

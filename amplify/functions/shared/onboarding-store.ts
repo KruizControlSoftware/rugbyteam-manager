@@ -7,7 +7,7 @@ import {
 import type { AttributeValue, TransactWriteItem } from "@aws-sdk/client-dynamodb";
 
 declare const process: { env: Record<string, string | undefined> };
-const db = new DynamoDBClient({});
+export const db = new DynamoDBClient({});
 export type Row = Record<string, AttributeValue>;
 export function table(model: string) {
   const name = process.env["ONBOARDING_" + model];
@@ -19,7 +19,7 @@ export function table(model: string) {
 export function key(id: string) {
   return { id: { S: id } };
 }
-function projection(fields: Array<string>) {
+export function projection(fields: Array<string>) {
   return {
     ProjectionExpression: fields.map((_, i) => "#f" + i).join(", "),
     ExpressionAttributeNames: Object.fromEntries(fields.map((f, i) => ["#f" + i, f])),
