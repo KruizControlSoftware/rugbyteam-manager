@@ -4,21 +4,24 @@ import { handler } from "./handler";
 
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import type { Row } from "../shared/onboarding-store";
-const profiles = vi.hoisted(() => ({ list: vi.fn() }));
+
 const db = vi.hoisted(() => ({
+  scan: vi.fn<() => Array<Row>>(),
   commit: vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>(),
-  read: vi.fn<(model: string, id: string) => Promise<Row | undefined>>(),
+  read: vi.fn<(model: string, id: string, fields?: Array<string>) => Promise<Row | undefined>>(),
 }));
 vi.mock(import("../shared/onboarding-store"), async (original) => ({
   ...(await original()),
   read: db.read,
+  async *scan() {
+    yield* db.scan();
+  },
   commit: db.commit,
 }));
 vi.mock("aws-amplify", () => ({ Amplify: { configure: vi.fn() } }));
 vi.mock("aws-amplify/data", () => ({
   generateClient: () => ({
     models: {
-      ManagerProfile: profiles,
       ProfileDeletionRun: { listProfileDeletionRunsByOwnerSub: async () => ({ data: [] }) },
     },
   }),
@@ -30,13 +33,14 @@ vi.mock("$amplify/env/create-initial-squad", () => ({ env: {} }));
 
 beforeEach(() => {
   vi.resetAllMocks();
-  profiles.list.mockResolvedValue({ data: [] });
-  for (const model of ["ClubDraft", "ManagerProfile", "ProfileDeletionRun"]) {
+  db.scan.mockReturnValue([]);
+  for (const model of ["ClubDraft", "ManagerProfile", "ProfileDeletionRun", "ManagerAlias"]) {
     vi.stubEnv("ONBOARDING_" + model, model);
   }
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
 });
 
@@ -59,7 +63,14 @@ test.each([true, false])(
   "stores kit and kickoff on registration, automatic squad %s",
   async (autoGenerateSquad) => {
     await expect(register({ autoGenerateSquad })).resolves.toBe(true);
-    const [guard, profile, cleanup] = db.commit.mock.calls[0][0];
+    expect(db.read).toHaveBeenCalledExactlyOnceWith("ManagerProfile", "owner", ["id", "owner"]);
+    expect(db.scan).not.toHaveBeenCalled();
+    const [guard, profile, cleanup, claim] = db.commit.mock.calls[0][0];
+    expect(claim.Put).toMatchObject({
+      TableName: "ManagerAlias",
+      Item: { id: { S: "manager" }, managerProfileId: { S: "owner" } },
+      ConditionExpression: "attribute_not_exists(id) OR managerProfileId = :manager",
+    });
     expect(guard.ConditionCheck?.TableName).toBe("ProfileDeletionRun");
     expect(profile.Put?.TableName).toBe("ManagerProfile");
     expect(profile.Put?.ConditionExpression).toBe("attribute_not_exists(id)");
@@ -80,7 +91,7 @@ test.each([true, false])(
     );
     expect(cleanup.Delete).toMatchObject({
       TableName: "ClubDraft",
-      ConditionExpression: "attribute_not_exists(id)",
+      ConditionExpression: "attribute_not_exists(id) OR expiresAt <= :now",
     });
   },
 );
@@ -100,17 +111,22 @@ test("invalid colors and fractional GMT hours are rejected before creating a clu
   expect(db.commit).not.toHaveBeenCalled();
 });
 
-test("repeating registration cannot queue generation for an existing profile", async () => {
-  profiles.list.mockResolvedValue({ data: [{ id: "owner", owner: "owner" }] });
-  await expect(register({ autoGenerateSquad: true })).resolves.toBe(true);
-  expect(db.commit).not.toHaveBeenCalled();
-});
+test.each(["owner", "owner::name"])(
+  "repeating registration cannot queue generation for %s",
+  async (owner) => {
+    db.read.mockResolvedValue({ id: { S: "owner" }, owner: { S: owner } });
+    await expect(register({ autoGenerateSquad: true })).resolves.toBe(true);
+    expect(db.scan).not.toHaveBeenCalled();
+    expect(db.commit).not.toHaveBeenCalled();
+  },
+);
 
-test("a conflicting alias on a later page prevents registration", async () => {
-  profiles.list
-    .mockResolvedValueOnce({ data: [], nextToken: "more" })
-    .mockResolvedValueOnce({ data: [{ id: "someone", owner: "someone", alias: "MANAGER" }] });
-  await expect(register({})).rejects.toThrow("alias is already taken");
+test("a missing or mismatched owner cannot turn a key collision into successful registration", async () => {
+  db.read
+    .mockResolvedValueOnce({ id: { S: "owner" } })
+    .mockResolvedValueOnce({ id: { S: "owner" }, owner: { S: "owner2::name" } });
+  await expect(register({})).rejects.toThrow("Unauthorized");
+  await expect(register({})).rejects.toThrow("Unauthorized");
   expect(db.commit).not.toHaveBeenCalled();
 });
 
@@ -165,9 +181,9 @@ test("drafts preserve partial names and cannot create a profile or race registra
   expect(items[2].Put).toMatchObject({
     TableName: "ClubDraft",
     Item: { id: { S: "owner" }, draft: { S: draft } },
-    ConditionExpression: "attribute_not_exists(id)",
+    ConditionExpression: "attribute_not_exists(id) OR expiresAt <= :now",
   });
-  expect(profiles.list).not.toHaveBeenCalled();
+  expect(db.scan).not.toHaveBeenCalled();
 });
 test("unknown fields, malformed drafts and invalid kit colors are never saved", async () => {
   for (const nextDraft of [
@@ -200,10 +216,65 @@ test("registration deletes the exact draft in the same transaction and rejects s
   expect(db.commit.mock.calls[0][0][2].Delete).toMatchObject({
     Key: { id: { S: "owner" } },
     TableName: "ClubDraft",
-    ConditionExpression: "#draft = :expected",
+    ConditionExpression:
+      "#draft = :expected AND (attribute_not_exists(expiresAt) OR expiresAt > :now)",
     ExpressionAttributeValues: { ":expected": { S: draft } },
   });
-  profiles.list.mockResolvedValueOnce({ data: [{ owner: "owner" }] });
+  db.read.mockResolvedValueOnce({ id: { S: "owner" }, owner: { S: "owner" } });
   await expect(handler(request)).rejects.toThrow("ConditionalCheckFailed");
   expect(db.commit).toHaveBeenCalledTimes(1);
+});
+
+test("the server renews a club draft for 30 days only on a saved edit", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-26T14:00:00Z"));
+  await handler(write);
+  const first = db.commit.mock.calls[0][0][2].Put!;
+  expect(first.Item?.expiresAt.N).toBe(String(Date.parse("2027-01-25T14:00:00Z") / 1000));
+  vi.setSystemTime(new Date("2027-01-25T13:59:59Z"));
+  db.read.mockResolvedValue(first.Item);
+  await expect(handler({ ...write, fieldName: "getClubDraft" })).resolves.toBe(draft);
+  expect(db.commit).toHaveBeenCalledTimes(1);
+  const nextDraft = JSON.stringify({ ...JSON.parse(draft), revision: "different" });
+  await handler({ ...write, arguments: { ...write.arguments, expectedDraft: draft, nextDraft } });
+  const second = db.commit.mock.calls[1][0][2].Put!;
+  expect(second.Item?.expiresAt.N).toBe(String(Date.parse("2027-02-24T13:59:59Z") / 1000));
+  expect(second.ConditionExpression).toBe(
+    "#draft = :expected AND (attribute_not_exists(expiresAt) OR expiresAt > :now)",
+  );
+  expect(second.ExpressionAttributeValues?.[":now"].N).toBe(String(Date.now() / 1000));
+  expect(second.ExpressionAttributeValues?.[":expected"].S).toBe(draft);
+});
+
+test("expired drafts cannot be restored by reads or a lost save acknowledgement while TTL is pending", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2027-01-01T00:00:00Z"));
+  const read = { ...write, fieldName: "getClubDraft" };
+  const row = { draft: { S: draft } };
+  db.read
+    .mockResolvedValueOnce(row)
+    .mockResolvedValueOnce({ ...row, expiresAt: { S: "invalid" } })
+    .mockResolvedValue({ ...row, expiresAt: { N: String(Date.now() / 1000) } });
+  await expect(handler(read)).resolves.toBe(draft);
+  await expect(handler(read)).rejects.toThrow("verify");
+  await expect(handler(read)).resolves.toBe("null");
+  db.commit.mockRejectedValue(stale);
+  await expect(handler(write)).rejects.toThrow("ConditionalCheckFailed");
+  const put = db.commit.mock.calls[0][0][2].Put!;
+  expect(put.ExpressionAttributeValues?.[":now"].N).toBe(String(Date.now() / 1000));
+});
+
+test("a retired subject never receives a setup draft and other subjects can register", async () => {
+  const marker = {
+    retired: { BOOL: true },
+    expiresAt: { N: String(Math.floor(Date.now() / 1000) + 48 * 3600) },
+  };
+  db.read.mockImplementation(async (model, id) =>
+    model === "ClubDraft" && id === "owner" ? marker : undefined,
+  );
+  await expect(handler({ ...write, fieldName: "getClubDraft" })).resolves.toBe("retired");
+  await expect(
+    handler({ identity: { sub: "new-sub" }, arguments: { ...registration } }),
+  ).resolves.toBe(true);
+  expect(db.commit.mock.calls[0][0][2].Delete?.Key).toEqual({ id: { S: "new-sub" } });
 });

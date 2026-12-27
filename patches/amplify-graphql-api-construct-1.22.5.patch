@@ -1,0 +1,26 @@
+diff --git a/node_modules/@aws-amplify/graphql-auth-transformer/lib/graphql-auth-transformer.js b/node_modules/@aws-amplify/graphql-auth-transformer/lib/graphql-auth-transformer.js
+--- a/node_modules/@aws-amplify/graphql-auth-transformer/lib/graphql-auth-transformer.js
++++ b/node_modules/@aws-amplify/graphql-auth-transformer/lib/graphql-auth-transformer.js
+@@ -121,9 +121,4 @@
+                 parent.name.value === context.output.getMutationTypeName() ||
+                 parent.name.value === context.output.getSubscriptionTypeName();
+-            if (isParentTypeBuiltinType) {
+-                console.warn('Be careful when using @auth directives on a field in a root type. @auth directives on field definitions use the source ' +
+-                    'object to perform authorization logic and the source will be an empty object for fields on root types. ' +
+-                    'Static group authorization should perform as expected.');
+-            }
+             const modelDirective = (_a = parent.directives) === null || _a === void 0 ? void 0 : _a.find((dir) => dir.name.value === 'model');
+             const typeName = parent.name.value;
+@@ -132,4 +127,12 @@
+             const getAuthRulesOptions = (0, lodash_1.merge)({ isField: true, isSqlDataSource }, (0, graphql_transformer_core_1.generateGetArgumentsInput)(context.transformParameters));
+             const rules = (0, utils_1.getAuthDirectiveRules)(new graphql_transformer_core_1.DirectiveWrapper(directive), getAuthRulesOptions);
++            // A single signed-in user-pool rule on a Lambda query or mutation uses identity only.
++            const authenticatedFunction = rules.length === 1 && rules[0].allow === 'private' && rules[0].provider === 'userPools' &&
++                parent.name.value !== context.output.getSubscriptionTypeName() && field.directives.some((d) => d.name.value === 'function');
++            if (isParentTypeBuiltinType && !authenticatedFunction) {
++                console.warn('Be careful when using @auth directives on a field in a root type. @auth directives on field definitions use the source ' +
++                    'object to perform authorization logic and the source will be an empty object for fields on root types. ' +
++                    'Static group authorization should perform as expected.');
++            }
+             (0, utils_1.validateFieldRules)(new graphql_transformer_core_1.DirectiveWrapper(directive), isParentTypeBuiltinType, modelDirective !== undefined, field.name.value, context.transformParameters, parent, context);
+             (0, utils_1.validateRules)(rules, this.configuredAuthProviders, field.name.value, context);

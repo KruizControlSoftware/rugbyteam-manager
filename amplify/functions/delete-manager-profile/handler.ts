@@ -1,4 +1,12 @@
+import { isOwnedAvatarPath } from "../shared/avatar-path";
 import { deleteMatchSessionData } from "../shared/match-cleanup";
+import { requireScore } from "../shared/competition-job";
+import { releaseAlias } from "../shared/manager-alias";
+import { commit, key as rowKey, read, scan, table, valueOf } from "../shared/onboarding-store";
+import {
+  AdminDeleteUserCommand,
+  CognitoIdentityProviderClient,
+} from "@aws-sdk/client-cognito-identity-provider";
 import { DeleteObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
@@ -11,6 +19,8 @@ import type { Schema } from "../../data/resource";
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
+declare const process: { env: Record<string, string | undefined> };
+const cognito = new CognitoIdentityProviderClient({});
 const s3Client = new S3Client({});
 
 const CONDITIONAL_PROFILE_UPDATE = `
@@ -251,19 +261,6 @@ function parseArchiveStandings(value: unknown): Array<LeagueStandingRow> {
   return parsed.data;
 }
 
-function isSafeAvatarKey(key: string, userSub: string): boolean {
-  const parts = key.split("/");
-  if (parts[0] !== "avatars" || !parts[1] || !parts.at(-1)) {
-    return false;
-  }
-  // New uploads bind the object path to the user-pool subject. The exact legacy
-  // key shape was only produced by the previous onboarding upload flow.
-  return (
-    (parts.length === 4 && parts[2] === userSub) ||
-    (parts.length === 3 && parts[2] === "avatar-128.jpg")
-  );
-}
-
 async function deleteMatchAndSimulation(matchId: string): Promise<void> {
   const { data: match, errors: matchErrors } = await client.models.Match.get({ id: matchId });
   if (matchErrors?.length) {
@@ -274,7 +271,15 @@ async function deleteMatchAndSimulation(matchId: string): Promise<void> {
       `Match ${matchId} is still live; profile cleanup must retry after it finishes.`,
     );
   }
-  await deleteMatchSessionData(client, matchId);
+  // A side index can expose a fixture that the month index missed. Future
+  // bookings can be cancelled, but a prior-season result must be preserved.
+  const cancellable =
+    match?.status === "scheduled" &&
+    (match.seasonMonth ?? "") >= new Date().toISOString().slice(0, 7);
+  if (match && !cancellable) {
+    requireScore(match);
+  }
+  await deleteMatchSessionData(client, matchId, Boolean(match));
 
   const { data: simulation, errors: simulationErrors } = await client.models.MatchSimulation.get({
     id: matchId,
@@ -423,180 +428,314 @@ async function deleteTeamStandings(managerProfileId: string): Promise<void> {
   );
 }
 
-async function scrubChallengeReferences(deletedTeamId: string): Promise<void> {
-  // These references are stored on other profiles rather than indexed as
-  // separate records. Read and update one page at a time to keep cleanup
-  // memory bounded, and fence each update on the exact claim values read.
-  await forEachPage(
-    (nextToken) => client.models.ManagerProfile.list({ nextToken }),
-    async (profiles) => {
-      for (const profile of profiles) {
-        const profileId = String(profile.id);
-        if (profileId === deletedTeamId) {
-          continue;
+// Check references to files and challenges in one consistent, projected pass.
+async function scrubProfileReferences(deletedTeamId: string, disposable: Set<string>) {
+  for await (const profile of scan("ManagerProfile", [
+    "id",
+    "avatarKey",
+    "avatarCleanupKey",
+    "dailyChallengeOpponentTeamId",
+    "friendlyMatchClaimsJson",
+  ])) {
+    const profileId = profile.id?.S;
+    if (!profileId) {
+      throw new Error("Cannot verify a manager reference.");
+    }
+    if (profileId === deletedTeamId) {
+      continue;
+    }
+    for (const file of [profile.avatarKey?.S, profile.avatarCleanupKey?.S]) {
+      if (file) {
+        disposable.delete(file);
+      }
+    }
+    if (
+      profile.dailyChallengeOpponentTeamId?.S !== deletedTeamId &&
+      !profile.friendlyMatchClaimsJson?.S
+    ) {
+      continue;
+    }
+    // A changed claim must be read again before conditionally editing it.
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const currentResult = await client.models.ManagerProfile.get({ id: profileId });
+      if (currentResult.errors?.length) {
+        throw new Error(
+          currentResult.errors[0]?.message ?? "Could not inspect challenge references.",
+        );
+      }
+      const current = currentResult.data;
+      if (!current) {
+        break;
+      }
+
+      const oldClaims =
+        typeof current.friendlyMatchClaimsJson === "string"
+          ? current.friendlyMatchClaimsJson
+          : null;
+      let nextClaims = oldClaims;
+      if (oldClaims) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(oldClaims) as unknown;
+        } catch {
+          throw new Error("A friendly-match claim is malformed and cannot be safely cleaned.");
         }
-        for (let attempt = 0; attempt < 4; attempt += 1) {
-          const currentResult = await client.models.ManagerProfile.get({ id: profileId });
-          if (currentResult.errors?.length) {
-            throw new Error(
-              currentResult.errors[0]?.message ?? "Could not inspect challenge references.",
-            );
+        if (!Array.isArray(parsed)) {
+          throw new Error("A friendly-match claim is invalid and cannot be safely cleaned.");
+        }
+        let changed = false;
+        const sanitized: Array<FriendlyMatchCleanupClaim> = [];
+        for (const item of parsed as Array<unknown>) {
+          if (
+            typeof item !== "object" ||
+            item === null ||
+            !("slot" in item) ||
+            !("opponentTeamId" in item) ||
+            !("teamName" in item) ||
+            !("ranking" in item) ||
+            !("division" in item) ||
+            !("botControlled" in item) ||
+            !("seed" in item) ||
+            !("status" in item) ||
+            typeof item.slot !== "number" ||
+            typeof item.opponentTeamId !== "string" ||
+            typeof item.teamName !== "string" ||
+            typeof item.ranking !== "number" ||
+            typeof item.division !== "number" ||
+            typeof item.botControlled !== "boolean" ||
+            typeof item.seed !== "number" ||
+            (item.status !== "claimed" && item.status !== "played")
+          ) {
+            throw new Error("A friendly-match claim is invalid and cannot be safely cleaned.");
           }
-          const current = currentResult.data;
-          if (!current) {
-            break;
-          }
-
-          const oldClaims =
-            typeof current.friendlyMatchClaimsJson === "string"
-              ? current.friendlyMatchClaimsJson
-              : null;
-          let nextClaims = oldClaims;
-          if (oldClaims) {
-            let parsed: unknown;
-            try {
-              parsed = JSON.parse(oldClaims) as unknown;
-            } catch {
-              throw new Error("A friendly-match claim is malformed and cannot be safely cleaned.");
-            }
-            if (!Array.isArray(parsed)) {
-              throw new Error("A friendly-match claim is invalid and cannot be safely cleaned.");
-            }
-            let changed = false;
-            const sanitized: Array<FriendlyMatchCleanupClaim> = [];
-            for (const item of parsed as Array<unknown>) {
-              if (
-                typeof item !== "object" ||
-                item === null ||
-                !("slot" in item) ||
-                !("opponentTeamId" in item) ||
-                !("teamName" in item) ||
-                !("ranking" in item) ||
-                !("division" in item) ||
-                !("botControlled" in item) ||
-                !("seed" in item) ||
-                !("status" in item) ||
-                typeof item.slot !== "number" ||
-                typeof item.opponentTeamId !== "string" ||
-                typeof item.teamName !== "string" ||
-                typeof item.ranking !== "number" ||
-                typeof item.division !== "number" ||
-                typeof item.botControlled !== "boolean" ||
-                typeof item.seed !== "number" ||
-                (item.status !== "claimed" && item.status !== "played")
-              ) {
-                throw new Error("A friendly-match claim is invalid and cannot be safely cleaned.");
-              }
-              if (item.opponentTeamId !== deletedTeamId) {
-                sanitized.push({
-                  slot: item.slot,
-                  opponentTeamId: item.opponentTeamId,
-                  teamName: item.teamName,
-                  ranking: item.ranking,
-                  division: item.division,
-                  botControlled: item.botControlled,
-                  seed: item.seed,
-                  status: item.status,
-                });
-                continue;
-              }
-              changed = true;
-              sanitized.push({
-                slot: item.slot,
-                opponentTeamId: "__deleted_team__",
-                teamName: "Unavailable team",
-                ranking: item.ranking,
-                division: item.division,
-                botControlled: true,
-                seed: item.seed,
-                // Preserve the consumed weekly slot, but prevent a stale,
-                // claimed opponent snapshot from starting another match.
-                status: "played",
-              });
-            }
-            if (changed) {
-              nextClaims = JSON.stringify(sanitized);
-            }
-          }
-
-          const hasDailyReference = current.dailyChallengeOpponentTeamId === deletedTeamId;
-          if (!hasDailyReference && nextClaims === oldClaims) {
-            break;
-          }
-
-          const input: ProfileReferenceCleanupInput = { id: profileId };
-          const conditions: Array<ProfileReferenceCleanupCondition> = [];
-          if (hasDailyReference) {
-            Object.assign(input, {
-              dailyChallengeGmtDate: null,
-              dailyChallengeOpponentTeamId: null,
-              dailyChallengeOpponentName: null,
-              dailyChallengeOpponentDivision: null,
-              dailyChallengeOpponentBotControlled: null,
-              dailyChallengeOpponentRanking: null,
-              dailyChallengeSeed: null,
-              dailyChallengeStatus: null,
+          if (item.opponentTeamId !== deletedTeamId) {
+            sanitized.push({
+              slot: item.slot,
+              opponentTeamId: item.opponentTeamId,
+              teamName: item.teamName,
+              ranking: item.ranking,
+              division: item.division,
+              botControlled: item.botControlled,
+              seed: item.seed,
+              status: item.status,
             });
-            conditions.push({ dailyChallengeOpponentTeamId: { eq: deletedTeamId } });
+            continue;
           }
-          if (nextClaims !== oldClaims) {
-            input.friendlyMatchClaimsJson = nextClaims;
-            conditions.push({ friendlyMatchClaimsJson: { eq: oldClaims } });
-          }
-          const result = await client.graphql({
-            query: CONDITIONAL_PROFILE_REFERENCE_UPDATE,
-            variables: {
-              input,
-              condition: { and: conditions },
-            },
+          changed = true;
+          sanitized.push({
+            slot: item.slot,
+            opponentTeamId: "__deleted_team__",
+            teamName: "Unavailable team",
+            ranking: item.ranking,
+            division: item.division,
+            botControlled: true,
+            seed: item.seed,
+            // Preserve the consumed weekly slot, but prevent a stale,
+            // claimed opponent snapshot from starting another match.
+            status: "played",
           });
-          if (!("errors" in result) || !result.errors?.length) {
-            break;
-          }
-          if (attempt === 3) {
-            throw new Error(
-              result.errors[0]?.message ?? "Could not remove a deleted team challenge reference.",
-            );
-          }
+        }
+        if (changed) {
+          nextClaims = JSON.stringify(sanitized);
         }
       }
-    },
-    "Could not load challenge references for cleanup.",
-  );
+
+      const hasDailyReference = current.dailyChallengeOpponentTeamId === deletedTeamId;
+      if (!hasDailyReference && nextClaims === oldClaims) {
+        break;
+      }
+
+      const input: ProfileReferenceCleanupInput = { id: profileId };
+      const conditions: Array<ProfileReferenceCleanupCondition> = [];
+      if (hasDailyReference) {
+        Object.assign(input, {
+          dailyChallengeGmtDate: null,
+          dailyChallengeOpponentTeamId: null,
+          dailyChallengeOpponentName: null,
+          dailyChallengeOpponentDivision: null,
+          dailyChallengeOpponentBotControlled: null,
+          dailyChallengeOpponentRanking: null,
+          dailyChallengeSeed: null,
+          dailyChallengeStatus: null,
+        });
+        conditions.push({ dailyChallengeOpponentTeamId: { eq: deletedTeamId } });
+      }
+      if (nextClaims !== oldClaims) {
+        input.friendlyMatchClaimsJson = nextClaims;
+        conditions.push({ friendlyMatchClaimsJson: { eq: oldClaims } });
+      }
+      const result = await client.graphql({
+        query: CONDITIONAL_PROFILE_REFERENCE_UPDATE,
+        variables: {
+          input,
+          condition: { and: conditions },
+        },
+      });
+      if (!("errors" in result) || !result.errors?.length) {
+        break;
+      }
+      if (attempt === 3) {
+        throw new Error(
+          result.errors[0]?.message ?? "Could not remove a deleted team challenge reference.",
+        );
+      }
+    }
+  }
 }
 
-async function scrubSeasonArchives(managerProfileId: string): Promise<void> {
-  await forEachPage(
-    (nextToken) => client.models.SeasonArchive.list({ nextToken }),
-    async (archives) => {
-      for (const archive of archives) {
-        const standings = parseArchiveStandings(archive.standings);
-        const filtered = standings.filter((row) => row.teamId !== managerProfileId);
-        if (filtered.length === standings.length) {
-          continue;
-        }
-        const rerankedStandings = filtered.map((row, index) => ({ ...row, rank: index + 1 }));
-        const updated = await client.models.SeasonArchive.update({
-          id: String(archive.id),
-          standings: JSON.stringify(rerankedStandings),
-        });
-        if (updated.errors?.length) {
-          throw new Error(
-            updated.errors[0]?.message ?? `Could not clean season archive ${String(archive.id)}.`,
-          );
-        }
+async function scrubSeasonArchives(managerProfileId: string) {
+  // A consistent read includes archives just published by this rollover.
+  // AWSJSON may be stored as JSON text or a native DynamoDB list.
+  for await (const archive of scan("SeasonArchive", ["id", "standings"])) {
+    const original = archive.standings;
+    if (!archive.id?.S || !original) {
+      throw new Error("Cannot verify season archive.");
+    }
+    const standings = parseArchiveStandings(
+      original.S ??
+        original.L?.map((row) =>
+          Object.fromEntries(
+            Object.entries(row.M ?? {}).map(([name, value]) => [
+              name,
+              value.S ?? value.BOOL ?? Number(value.N),
+            ]),
+          ),
+        ),
+    );
+    let changed = false;
+    const retained = standings.map((row) => {
+      if (row.teamId === managerProfileId) {
+        changed = true;
+        return { ...row, teamId: "former-club-" + row.rank, teamName: "Former club", isBot: false };
       }
+      if (
+        row.isBot &&
+        row.teamId.startsWith("initial-") &&
+        row.teamId.includes("-" + managerProfileId + "-bot-")
+      ) {
+        changed = true;
+        return { ...row, teamId: "archived-bot-" + row.rank };
+      }
+      return row;
+    });
+    if (!changed) {
+      continue;
+    }
+    const replacement = original.L
+      ? {
+          L: retained.map((row) => ({
+            M: Object.fromEntries(
+              Object.entries(row).map(([field, value]) => [field, valueOf(value)]),
+            ),
+          })),
+        }
+      : valueOf(JSON.stringify(retained));
+    // A concurrent cleanup must never restore a previously removed name.
+    await commit([
+      {
+        Update: {
+          TableName: table("SeasonArchive"),
+          Key: rowKey(archive.id.S),
+          UpdateExpression: "SET #rows = :next, updatedAt = :now",
+          ConditionExpression: "#rows = :previous",
+          ExpressionAttributeNames: { "#rows": "standings" },
+          ExpressionAttributeValues: {
+            ":previous": original,
+            ":next": replacement,
+            ":now": valueOf(new Date().toISOString()),
+          },
+        },
+      },
+    ]);
+  }
+}
+
+function claimedRun(id: string, ownerSub: string, token: string) {
+  return {
+    TableName: table("ProfileDeletionRun"),
+    Key: rowKey(id),
+    ConditionExpression:
+      "cleanupLeaseToken = :token AND managerProfileId = :id AND ownerSub = :sub",
+    ExpressionAttributeValues: {
+      ":token": valueOf(token),
+      ":id": valueOf(id),
+      ":sub": valueOf(ownerSub),
     },
-    "Could not load season archives for cleanup.",
-  );
+  };
+}
+
+async function finishAccountDeletion(id: string, sub: string, token: string, pool: string) {
+  // A retry can follow a lost reply or a failed journal transaction. The old
+  // subject is immutable, even if someone has already registered the email again.
+  try {
+    await cognito.send(new AdminDeleteUserCommand({ UserPoolId: pool, Username: sub }));
+  } catch (error) {
+    if (!(error instanceof Error && error.name === "UserNotFoundException")) {
+      throw error;
+    }
+  }
+
+  // Registration and setup saves check both rows in their own transaction.
+  // Exchange the journal for a draft-free marker without a gap. Its lifetime
+  // exceeds the maximum lifetime of any previously issued user pool JWT.
+  await commit([
+    { Delete: claimedRun(id, sub, token) },
+    {
+      Put: {
+        TableName: table("ClubDraft"),
+        Item: {
+          ...rowKey(id),
+          retired: valueOf(true),
+          expiresAt: valueOf(Math.floor(Date.now() / 1000) + 48 * 60 * 60),
+        },
+      },
+    },
+  ]);
+}
+
+async function removeProfileAndAlias(id: string, ownerSub: string, token: string) {
+  // A retry after this transaction must not release a name claimed by a new club.
+  const profile = await read("ManagerProfile", id);
+  if (!profile) {
+    return;
+  }
+  const owner = profile.owner?.S;
+  const alias = profile.alias?.S;
+  const started = profile.deletionStartedAt?.S;
+  if (!owner || getOwnerSub(owner) !== ownerSub || !alias || !started) {
+    throw new Error("Cannot verify the claimed manager profile.");
+  }
+  await commit([
+    {
+      ConditionCheck: claimedRun(id, ownerSub, token),
+    },
+    {
+      Delete: {
+        TableName: table("ManagerProfile"),
+        Key: rowKey(id),
+        ConditionExpression: "#owner = :owner AND #alias = :alias AND deletionStartedAt = :started",
+        ExpressionAttributeNames: { "#owner": "owner", "#alias": "alias" },
+        ExpressionAttributeValues: {
+          ":owner": valueOf(owner),
+          ":alias": valueOf(alias),
+          ":started": valueOf(started),
+        },
+      },
+    },
+    releaseAlias(id, alias),
+  ]);
 }
 
 async function cleanUpClaimedProfile(
   managerProfileId: string,
   ownerSub: string,
   deletionRun: Schema["ProfileDeletionRun"]["type"],
-  profileExists: boolean,
+  cleanupLeaseToken: string,
 ) {
+  const pool = process.env.MANAGER_USER_POOL_ID;
+  if (!pool) {
+    throw new Error("The manager user pool is not configured.");
+  }
   const avatarKey = typeof deletionRun.avatarKey === "string" ? deletionRun.avatarKey : undefined;
   const avatarCleanupKey =
     typeof deletionRun.avatarCleanupKey === "string" ? deletionRun.avatarCleanupKey : undefined;
@@ -604,7 +743,7 @@ async function cleanUpClaimedProfile(
     (key): key is string => typeof key === "string",
   );
   for (const key of avatarKeysToDelete) {
-    if (!isSafeAvatarKey(key, ownerSub)) {
+    if (!isOwnedAvatarPath(key, ownerSub, "avatars")) {
       throw new Error("A saved avatar key is not owned by this manager and was not deleted.");
     }
   }
@@ -618,12 +757,7 @@ async function cleanUpClaimedProfile(
   // The journal preserves retry authorization after this write barrier.
   // The daily challenge idempotency claim is stored on ManagerProfile, so this
   // deletion also removes that claim without a separate challenge-table sweep.
-  if (profileExists) {
-    const deletedProfile = await client.models.ManagerProfile.delete({ id: managerProfileId });
-    if (deletedProfile.errors?.length) {
-      throw new Error(deletedProfile.errors[0]?.message ?? "Could not delete the manager profile.");
-    }
-  }
+  await removeProfileAndAlias(managerProfileId, ownerSub, cleanupLeaseToken);
 
   await deleteProfileRows(managerProfileId);
   await deleteTeamStandings(managerProfileId);
@@ -633,21 +767,17 @@ async function cleanUpClaimedProfile(
       deletedRanking.errors[0]?.message ?? "Could not remove the team's global ranking.",
     );
   }
-  await scrubChallengeReferences(managerProfileId);
+  const disposable = new Set(avatarKeysToDelete);
+  await scrubProfileReferences(managerProfileId, disposable);
 
-  for (const key of new Set(avatarKeysToDelete)) {
+  for (const key of disposable) {
     await s3Client.send(new DeleteObjectCommand({ Bucket: env.AVATAR_BUCKET_NAME, Key: key }));
   }
 
   // Remove archive references after the profile is gone so any archive written
   // by a rollover already in progress is included in this cleanup pass.
   await scrubSeasonArchives(managerProfileId);
-  const deletedRun = await client.models.ProfileDeletionRun.delete({ id: managerProfileId });
-  if (deletedRun.errors?.length) {
-    throw new Error(
-      deletedRun.errors[0]?.message ?? "Could not finish the profile deletion journal.",
-    );
-  }
+  await finishAccountDeletion(managerProfileId, ownerSub, cleanupLeaseToken, pool);
 }
 
 export const handler = async (event: unknown): Promise<"completed" | "busy" | "not-due"> => {
@@ -680,41 +810,48 @@ export const handler = async (event: unknown): Promise<"completed" | "busy" | "n
     throw new Error("The profile deletion journal does not match this manager profile.");
   }
 
-  const today = new Date().toISOString().slice(0, 10);
-  if (profile) {
-    if (!existingRun) {
-      if (typeof profile.deletionDate !== "string" || profile.deletionDate > today) {
-        return "not-due";
-      }
-      const start = await claimDeletionStart(managerProfileId, profile.deletionDate);
-      if (start === "busy") {
-        return "busy";
-      }
-      if (start === "not-due") {
-        return "not-due";
-      }
-    }
-  } else if (!existingRun) {
+  if (!profile && !existingRun) {
     return "not-due";
   }
-
+  // Registration uses the authenticated subject as the profile key. Never
+  // resolve a login by alias, email, display name or an unrelated journal.
   const owner = profile?.owner ?? existingRun?.owner;
   const ownerSub = getOwnerSub(owner);
-  if (!ownerSub) {
+  if (ownerSub !== managerProfileId || ownerSub.includes("@")) {
     throw new Error("Could not verify the manager profile owner.");
   }
+
+  const today = new Date().toISOString().slice(0, 10);
+  if (profile && !existingRun) {
+    if (typeof profile.deletionDate !== "string" || profile.deletionDate > today) {
+      return "not-due";
+    }
+    const start = await claimDeletionStart(managerProfileId, profile.deletionDate);
+    if (start === "busy") {
+      return "busy";
+    }
+    if (start === "not-due") {
+      return "not-due";
+    }
+  }
+
   let deletionRun = existingRun;
   const cleanupLeaseToken = crypto.randomUUID();
   if (!deletionRun) {
+    // The avatar can change between the initial read and the deletion claim.
+    // The claim fences further changes. Journal only that confirmed version.
+    const claimed = await read("ManagerProfile", managerProfileId);
+    if (!claimed?.deletionStartedAt?.S || claimed.owner?.S !== owner) {
+      throw new Error("Could not verify the claimed manager profile.");
+    }
     const created = await client.models.ProfileDeletionRun.create({
       id: managerProfileId,
       owner: String(owner),
       ownerSub,
       managerProfileId,
-      avatarKey: typeof profile?.avatarKey === "string" ? profile.avatarKey : null,
-      avatarCleanupKey:
-        typeof profile?.avatarCleanupKey === "string" ? profile.avatarCleanupKey : null,
-      deletionDate: profile?.deletionDate ?? null,
+      avatarKey: claimed.avatarKey?.S ?? null,
+      avatarCleanupKey: claimed.avatarCleanupKey?.S ?? null,
+      deletionDate: claimed.deletionDate?.S ?? null,
       status: "deleting",
       cleanupLeaseToken,
       cleanupLeaseUntilEpochSeconds: Math.floor(Date.now() / 1000) + CLEANUP_LEASE_SECONDS,
@@ -745,7 +882,7 @@ export const handler = async (event: unknown): Promise<"completed" | "busy" | "n
   }
 
   try {
-    await cleanUpClaimedProfile(managerProfileId, ownerSub, deletionRun, Boolean(profile));
+    await cleanUpClaimedProfile(managerProfileId, ownerSub, deletionRun, cleanupLeaseToken);
     return "completed";
   } catch (error) {
     try {

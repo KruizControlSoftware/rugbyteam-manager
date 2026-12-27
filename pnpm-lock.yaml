@@ -189,6 +189,9 @@ catalogs:
     '@aws-amplify/backend-cli':
       specifier: ^1.10.1
       version: 1.10.1
+    '@aws-sdk/client-cognito-identity-provider':
+      specifier: ^3.1191.0
+      version: 3.1197.0
     '@aws-sdk/client-dynamodb':
       specifier: ^3.1191.0
       version: 3.1194.0
@@ -228,6 +231,9 @@ catalogs:
     esbuild:
       specifier: ^0.28.2
       version: 0.28.2
+    jpeg-js:
+      specifier: 0.4.4
+      version: 0.4.4
     tailwindcss:
       specifier: ^4.1.18
       version: 4.3.5
@@ -250,10 +256,16 @@ catalogs:
 overrides:
   vite@*: npm:@voidzero-dev/vite-plus-core@8.4.2000
 
+patchedDependencies:
+  '@aws-amplify/graphql-api-construct@1.22.5': d88a4ccbd10b2f518ef466c589db1a3075130554c4745cd0f4b57e9723f56d65
+
 importers:
 
   .:
     dependencies:
+      '@aws-sdk/client-cognito-identity-provider':
+        specifier: 'catalog:'
+        version: 3.1197.0
       '@aws-sdk/client-dynamodb':
         specifier: 'catalog:'
         version: 3.1194.0
@@ -275,6 +287,9 @@ importers:
       aws-amplify:
         specifier: 'catalog:'
         version: 6.22.2
+      jpeg-js:
+        specifier: 'catalog:'
+        version: 0.4.4
       zod:
         specifier: 'catalog:'
         version: 4.6.7
@@ -1173,6 +1188,10 @@ packages:
 
   '@aws-sdk/client-codebuild@3.1185.0':
     resolution: {integrity: sha512-+0yFpRqkqBi9itfznzIcVSwl7vTcYXSoPZr8ghIM4ihosgrQ905njINJxBrVPhN1pPqt6f/6thSB9b8dAmnInA==}
+    engines: {node: '>=20.0.0'}
+
+  '@aws-sdk/client-cognito-identity-provider@3.1197.0':
+    resolution: {integrity: sha512-YPewPzKO4UTXpnu90bPeMdndsUTESblShAXLrxEtx8+6OfFSaX753PA6uZJZPVRR4MsDR7xTWX8ezboYTIIg4g==}
     engines: {node: '>=20.0.0'}
 
   '@aws-sdk/client-dynamodb@3.1194.0':
@@ -6004,6 +6023,9 @@ packages:
     resolution: {integrity: sha512-AC/7JofJvZGrrneWNaEnJeOLUx+JlGt7tNa0wZiRPT4MY1wmfKjt2+6O2p2uz2+skll8OZZmJMNqeke7kKbNgQ==}
     hasBin: true
 
+  jpeg-js@0.4.4:
+    resolution: {integrity: sha512-WZzeDOEtTOBK4Mdsar0IqEU5sMr3vSV2RqkAIzUEV2BHnUfKGyswWFPFwK5EeDo93K3FohSHbLAjj0s1Wzd+dg==}
+
   js-cookie@3.0.8:
     resolution: {integrity: sha512-yeJd4aNAdYZQjaon2bpD/Gb0B/omw7HQOsynXXcOiWVCacbBcPlgn8S/d1X6blFSaHao7ozqtW7NZW19xpCtIw==}
 
@@ -8107,7 +8129,7 @@ snapshots:
 
   '@aws-amplify/data-construct@1.17.10(aws-cdk-lib@2.268.0(constructs@10.8.1))(constructs@10.8.1)':
     dependencies:
-      '@aws-amplify/graphql-api-construct': 1.22.5(aws-cdk-lib@2.268.0(constructs@10.8.1))(constructs@10.8.1)
+      '@aws-amplify/graphql-api-construct': 1.22.5(patch_hash=d88a4ccbd10b2f518ef466c589db1a3075130554c4745cd0f4b57e9723f56d65)(aws-cdk-lib@2.268.0(constructs@10.8.1))(constructs@10.8.1)
       aws-cdk-lib: 2.268.0(constructs@10.8.1)
       constructs: 10.8.1
 
@@ -8170,7 +8192,7 @@ snapshots:
       - react-dom
       - supports-color
 
-  '@aws-amplify/graphql-api-construct@1.22.5(aws-cdk-lib@2.268.0(constructs@10.8.1))(constructs@10.8.1)':
+  '@aws-amplify/graphql-api-construct@1.22.5(patch_hash=d88a4ccbd10b2f518ef466c589db1a3075130554c4745cd0f4b57e9723f56d65)(aws-cdk-lib@2.268.0(constructs@10.8.1))(constructs@10.8.1)':
     dependencies:
       aws-cdk-lib: 2.268.0(constructs@10.8.1)
       constructs: 10.8.1
@@ -8746,6 +8768,17 @@ snapshots:
       '@aws-sdk/credential-provider-node': 3.972.101
       '@aws-sdk/types': 3.975.2
       '@smithy/core': 3.42.0
+      '@smithy/fetch-http-handler': 5.8.1
+      '@smithy/node-http-handler': 4.14.2
+      '@smithy/types': 4.21.0
+      tslib: 2.9.1
+
+  '@aws-sdk/client-cognito-identity-provider@3.1197.0':
+    dependencies:
+      '@aws-sdk/core': 3.982.2
+      '@aws-sdk/credential-provider-node': 3.973.2
+      '@aws-sdk/types': 3.975.2
+      '@smithy/core': 3.43.2
       '@smithy/fetch-http-handler': 5.8.1
       '@smithy/node-http-handler': 4.14.2
       '@smithy/types': 4.21.0
@@ -13976,6 +14009,8 @@ snapshots:
       '@isaacs/cliui': 9.0.0
 
   jiti@2.7.0: {}
+
+  jpeg-js@0.4.4: {}
 
   js-cookie@3.0.8: {}
 

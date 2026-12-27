@@ -95,3 +95,35 @@ export function seasonFixtures(record: z.infer<typeof seasonViewCacheSchema>) {
     return parsed.success && typeof item.id === "string" ? [{ id: item.id, ...parsed.data }] : [];
   });
 }
+
+// Full time reaches the browser independently of the two season indexes.
+// Poll briefly only while this club's Championship result is missing.
+export function standingsRefreshDelay(
+  matches: ReadonlyArray<{
+    id: string;
+    competitionType: string;
+    status?: string;
+    homeTeamId: string;
+    awayTeamId: string;
+    division?: number;
+  }>,
+  rows: ReadonlyArray<{ teamId: string; played: number; rank: number }>,
+  club: string,
+  division: number,
+  completedId: string | undefined,
+  attempt: number,
+) {
+  const league = matches.filter(
+    (m) =>
+      m.competitionType === "league" &&
+      m.division === division &&
+      (m.homeTeamId === club || m.awayTeamId === club),
+  );
+  const resultPending = league.some((m) => m.id === completedId && m.status !== "completed");
+  const played = league.filter((m) => m.status === "completed").length;
+  const standingsPending = (rows.find((row) => row.teamId === club)?.played ?? 0) < played;
+  const mixedRanks = new Set(rows.map((row) => row.rank)).size !== rows.length;
+  if (resultPending || standingsPending || mixedRanks) {
+    return [400, 800, 1600, 3200, 6400, 12_000, 30_000, 30_000][attempt];
+  }
+}

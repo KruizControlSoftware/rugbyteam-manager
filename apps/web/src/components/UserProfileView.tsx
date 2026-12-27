@@ -1,15 +1,19 @@
 import { assertServiceResult } from "@/lib/manager-data";
+import type { DashboardDrafts } from "@/lib/dashboard-draft";
 import { useDashboardDraft } from "@/lib/use-dashboard-draft";
+import { profileChanges } from "@/lib/profile-update";
 import { useDashboardWrite } from "./DashboardRefresh";
+import { OfflineDraftReview } from "./OfflineDraftReview";
 import { useRecovery } from "@/components/RecoveryProvider";
 import { aliasTakenMessage, clubFormSchema } from "@/lib/club-validation";
 import { ValidatedField } from "@/components/ui/validated-field";
-import { useMemo, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { fetchAuthSession, getCurrentUser } from "aws-amplify/auth";
 import { uploadData } from "aws-amplify/storage";
 import { z } from "zod";
 import { X } from "lucide-react";
 import { normalizeKitColor, SupportedLanguageSchema } from "@rugbyteam-manager/schemas";
+import { ProfileDraftFields } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import type { SupportedLanguage } from "@rugbyteam-manager/schemas";
 import { TeamKitPicker } from "./TeamKitPicker";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
@@ -58,9 +62,41 @@ const NATIONALITY_OPTIONS = [
   { code: "BE", label: "Belgium" },
 ] as const;
 
+type ProfileField = (typeof ProfileDraftFields)[number];
+const fieldLabels = {
+  alias: "Alias",
+  teamName: "Team Name",
+  nationality: "Nationality",
+  preferredLanguage: "Preferred Language",
+  jerseyColor: "Jersey Color",
+  shortsColor: "Shorts Color",
+};
+
+function profileValue(field: ProfileField, value: string) {
+  if (field === "nationality") {
+    return NATIONALITY_OPTIONS.find((option) => option.code === value)?.label ?? value;
+  }
+  if (field === "preferredLanguage") {
+    return LANGUAGE_OPTIONS.find((option) => option.code === value)?.label ?? value;
+  }
+  if (field === "jerseyColor" || field === "shortsColor") {
+    return (
+      <span className="inline-flex items-center gap-2">
+        <span
+          className="size-4 rounded-sm border border-white/50"
+          style={{ backgroundColor: normalizeKitColor(value) }}
+        />
+        {value}
+      </span>
+    );
+  }
+  return value.trim() ? value : <em>Empty</em>;
+}
+
 interface UserProfileViewProps {
   profile: {
     id: string;
+    createdAt: string;
     alias: string;
     teamName: string;
     jerseyColor: string;
@@ -69,24 +105,70 @@ interface UserProfileViewProps {
     preferredLanguage: SupportedLanguage;
     avatarKey?: string;
     avatarUrl: string;
+    editDrafts?: DashboardDrafts;
   };
   onClose: () => void;
-  onDeletionScheduled: () => void;
+  deletionRevision: number;
+  deletionPending: boolean;
+  onDeletionScheduled: (date: string, revision: number) => void;
 }
 
-export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserProfileViewProps) {
-  const [alias, setAlias] = useDashboardDraft(profile.alias);
-  const [teamName, setTeamName] = useDashboardDraft(profile.teamName);
-  const [jerseyColor, setJerseyColor] = useDashboardDraft(normalizeKitColor(profile.jerseyColor));
-  const [shortsColor, setShortsColor] = useDashboardDraft(normalizeKitColor(profile.shortsColor));
-  const [nationality, setNationality] = useDashboardDraft(profile.nationality);
-  const [preferredLanguage, setPreferredLanguage] = useDashboardDraft(profile.preferredLanguage);
-  const [avatarPreview, setAvatarPreview] = useState<{ image: Blob; previousKey?: string } | null>(
-    null,
-  );
-  const avatarBlob =
-    avatarPreview && avatarPreview.previousKey === profile.avatarKey ? avatarPreview.image : null;
-  const avatarPreviewRef = useAvatarPreview(avatarBlob, profile.avatarUrl);
+export function UserProfileView({
+  profile,
+  onClose,
+  onDeletionScheduled,
+  deletionRevision,
+  deletionPending,
+}: UserProfileViewProps) {
+  const { id, editDrafts: raw } = profile;
+  const drafts = {
+    alias: useDashboardDraft(id, "alias", profile.alias, raw?.aliasEditDraft ?? null),
+    teamName: useDashboardDraft(id, "teamName", profile.teamName, raw?.teamNameEditDraft ?? null),
+    nationality: useDashboardDraft(
+      id,
+      "nationality",
+      profile.nationality,
+      raw?.nationalityEditDraft ?? null,
+    ),
+    preferredLanguage: useDashboardDraft(
+      id,
+      "preferredLanguage",
+      profile.preferredLanguage,
+      raw?.preferredLanguageEditDraft ?? null,
+    ),
+    jerseyColor: useDashboardDraft(
+      id,
+      "jerseyColor",
+      normalizeKitColor(profile.jerseyColor),
+      raw?.jerseyColorEditDraft ?? null,
+    ),
+    shortsColor: useDashboardDraft(
+      id,
+      "shortsColor",
+      normalizeKitColor(profile.shortsColor),
+      raw?.shortsColorEditDraft ?? null,
+    ),
+  };
+  const { value: alias, set: setAlias, saved: savedAlias } = drafts.alias;
+  const { value: teamName, set: setTeamName, saved: savedTeam } = drafts.teamName;
+  const { value: jerseyColor, set: setJerseyColor, saved: savedJersey } = drafts.jerseyColor;
+  const { value: shortsColor, set: setShortsColor, saved: savedShorts } = drafts.shortsColor;
+  const { value: nationality, set: setNationality, saved: savedNationality } = drafts.nationality;
+  const preferredLanguage = SupportedLanguageSchema.parse(drafts.preferredLanguage.value);
+  const savedLanguage = SupportedLanguageSchema.parse(drafts.preferredLanguage.saved);
+  const setPreferredLanguage = drafts.preferredLanguage.set;
+  const dirty = Object.values(drafts).some((d) => d.dirty);
+  const pending = Object.values(drafts).some((d) => d.pending);
+  const ignored = Object.values(drafts).some((d) => d.ignored);
+  const conflict = ProfileDraftFields.find((field) => drafts[field].review);
+  const review = conflict && drafts[conflict].review;
+  const [avatarPreview, setAvatarPreview] = useState<{
+    image: Blob;
+    previousKey?: string;
+    key: string;
+  } | null>(null);
+  const preview = avatarPreview?.previousKey === profile.avatarKey ? avatarPreview : null;
+  const avatarPreviewRef = useAvatarPreview(preview?.image ?? null, profile.avatarUrl);
   const [attempt, setAttempt] = useState(0);
   const [aliasError, setAliasError] = useState<string>();
   const [avatarError, setAvatarError] = useState<string>();
@@ -104,42 +186,31 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
   const [isSavingAvatar, setIsSavingAvatar] = useState(false);
   const recover = useRecovery();
   const [error, setError] = useState<string | null>(null);
-  const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
+  // Capture what was displayed when the dialog opened. A background refresh
+  // must never silently renew permission to delete.
+  const [confirmation, setConfirmation] = useState<{
+    managerProfileId: string;
+    confirmationAlias: string;
+    expectedRevision: number;
+    expectedCreatedAt: string;
+  }>();
   const [isSchedulingDeletion, setIsSchedulingDeletion] = useState(false);
   useDashboardWrite(isSaving || isSavingAvatar || isSchedulingDeletion);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const avatarOperationInFlightRef = useRef(false);
+  const saving = useRef(false);
 
-  const isDirty = useMemo(
-    () =>
-      alias !== profile.alias ||
-      teamName !== profile.teamName ||
-      jerseyColor !== normalizeKitColor(profile.jerseyColor) ||
-      shortsColor !== normalizeKitColor(profile.shortsColor) ||
-      nationality !== profile.nationality ||
-      preferredLanguage !== profile.preferredLanguage,
-    [
-      alias,
-      jerseyColor,
-      nationality,
-      preferredLanguage,
-      profile.alias,
-      profile.jerseyColor,
-      profile.nationality,
-      profile.preferredLanguage,
-      profile.shortsColor,
-      profile.teamName,
-      shortsColor,
-      teamName,
-    ],
-  );
+  function avatarSaved(image: Blob, key: string) {
+    // A second selection can precede the refreshed profile from the router.
+    setAvatarPreview({ image, previousKey: profile.avatarKey, key });
+    window.dispatchEvent(new Event("profile-avatar-updated"));
+  }
 
   async function chooseAvatar(file: File | undefined) {
     if (!file) {
       return;
     }
-    if (avatarOperationInFlightRef.current || isSavingAvatar || isSaving) {
+    if (saving.current) {
       return;
     }
     setAvatarAttempt((count) => count + 1);
@@ -151,10 +222,10 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
       setAvatarError("Please select a valid image file.");
       return;
     }
-    avatarOperationInFlightRef.current = true;
+    saving.current = true;
     setIsSavingAvatar(true);
     setError(null);
-    let uploadedAvatarKey: string | undefined;
+    let permanentAvatarKey: string | undefined;
     let resizedAvatar: Blob | undefined;
     try {
       const currentUser = await getCurrentUser();
@@ -169,38 +240,37 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
         setAvatarError("Could not read the avatar. Please choose another image.");
         return;
       }
-      uploadedAvatarKey = `avatar-staging/${session.identityId}/${currentUser.userId}/avatar-${crypto.randomUUID()}.jpg`;
+      const uploadedAvatarKey = `avatar-staging/${session.identityId}/${currentUser.userId}/avatar-${crypto.randomUUID()}.jpg`;
       await uploadData({
         path: uploadedAvatarKey,
         data: resizedAvatar,
         options: { contentType: "image/jpeg" },
       }).result;
+      permanentAvatarKey = uploadedAvatarKey.replace(/^avatar-staging\//, "avatars/");
       const client = await loadAmplifyDataClient();
       const { data, errors } = await client.mutations.updateUserProfile({
         managerProfileId: profile.id,
         avatarKey: uploadedAvatarKey,
+        expectedAvatarKey: preview?.key ?? profile.avatarKey ?? "",
       });
       assertServiceResult(errors, "Avatar save failed.", data === true);
-      setAvatarPreview({ image: resizedAvatar, previousKey: profile.avatarKey });
-      window.dispatchEvent(new Event("profile-avatar-updated"));
+      avatarSaved(resizedAvatar, permanentAvatarKey);
     } catch (error) {
       let avatarWasPersisted = false;
-      if (uploadedAvatarKey) {
+      if (permanentAvatarKey) {
         try {
           const client = await loadAmplifyDataClient();
           const { data: currentProfile, errors } = await client.models.ManagerProfile.get({
             id: profile.id,
           });
-          const permanentAvatarKey = uploadedAvatarKey.replace(/^avatar-staging\//, "avatars/");
           avatarWasPersisted = !errors?.length && currentProfile?.avatarKey === permanentAvatarKey;
           // A lost reply can race the copy. Let staging expire instead of removing its source.
         } catch {
           // Retain an uncertain object rather than risk deleting the active avatar.
         }
       }
-      if (avatarWasPersisted && resizedAvatar) {
-        setAvatarPreview({ image: resizedAvatar, previousKey: profile.avatarKey });
-        window.dispatchEvent(new Event("profile-avatar-updated"));
+      if (avatarWasPersisted && resizedAvatar && permanentAvatarKey) {
+        avatarSaved(resizedAvatar, permanentAvatarKey);
         return;
       }
       if (recover(error)) {
@@ -208,7 +278,7 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
       }
       setError("We could not finish updating your avatar. Please try again later.");
     } finally {
-      avatarOperationInFlightRef.current = false;
+      saving.current = false;
       setIsSavingAvatar(false);
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
@@ -217,29 +287,57 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
   }
 
   async function saveAndClose() {
-    if (isSaving || isSavingAvatar) {
+    if (saving.current || review) {
       return;
     }
     setError(null);
-    if (!isDirty) {
-      onClose();
-      return;
-    }
+    const changes = profileChanges(
+      {
+        alias: savedAlias,
+        teamName: savedTeam,
+        nationality: savedNationality,
+        preferredLanguage: savedLanguage,
+        jerseyColor: savedJersey,
+        shortsColor: savedShorts,
+      },
+      { ...details, jerseyColor, shortsColor },
+    );
+    const hasChanges = Object.keys(changes).length > 0;
     setAttempt((count) => count + 1);
-    if (!validation.success || aliasError) {
+    if (hasChanges && (!validation.success || aliasError)) {
       return;
     }
+    saving.current = true;
     setIsSaving(true);
     try {
+      // Trim-only edits and explicit reversions still have to clear their draft.
+      const expectedDrafts = Object.fromEntries(
+        await Promise.all(
+          ProfileDraftFields.map(async (field) => {
+            const editor = drafts[field];
+            if (!(field in changes) && editor.dirty) {
+              editor.discard();
+            }
+            return [field, await editor.flush()] as const;
+          }),
+        ),
+      );
+      if (!hasChanges) {
+        onClose();
+        return;
+      }
       const client = await loadAmplifyDataClient();
-      const updateInput = {
+      const { data, errors } = await client.mutations.updateUserProfile({
         managerProfileId: profile.id,
-        ...details,
-        jerseyColor,
-        shortsColor,
-      };
-      const { data, errors } = await client.mutations.updateUserProfile(updateInput);
+        ...changes,
+        expectedDrafts: JSON.stringify(expectedDrafts),
+      });
       assertServiceResult(errors, "Could not save your profile.", data === true);
+      for (const field of ProfileDraftFields) {
+        if (field in changes) {
+          drafts[field].finish();
+        }
+      }
 
       onClose();
     } catch (saveError) {
@@ -252,23 +350,27 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
         setError(saveError instanceof Error ? saveError.message : "Could not save your profile.");
       }
     } finally {
+      saving.current = false;
       setIsSaving(false);
     }
   }
 
   async function scheduleDeletion() {
+    if (!confirmation || isSchedulingDeletion || deletionPending) {
+      return;
+    }
     setIsSchedulingDeletion(true);
     setError(null);
     try {
       const client = await loadAmplifyDataClient();
-      const { data, errors } = await client.mutations.scheduleProfileDeletion({
-        managerProfileId: profile.id,
-        confirmationAlias: profile.alias,
-      });
-      assertServiceResult(errors, "Could not schedule account deletion.", typeof data === "string");
-      window.dispatchEvent(new CustomEvent("rugbyteam:profile-deletion-date", { detail: data }));
-      setIsDeleteDialogOpen(false);
-      onDeletionScheduled();
+      const { data, errors } = await client.mutations.scheduleProfileDeletion(confirmation);
+      assertServiceResult(
+        errors,
+        "Please reload to verify the deletion status.",
+        z.iso.date().safeParse(data).success,
+      );
+      setConfirmation(undefined);
+      onDeletionScheduled(String(data), confirmation.expectedRevision + 1);
     } catch (scheduleError) {
       if (recover(scheduleError)) {
         return;
@@ -294,20 +396,49 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
         <h2 id="user-profile-title" className="text-lg font-semibold sm:text-xl">
           User Profile
         </h2>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          aria-label="Save changes and close User Profile"
-          disabled={isSaving || isSavingAvatar}
-          onClick={() => void saveAndClose()}
-        >
-          {isSaving || isSavingAvatar ? (
-            <span className="text-xs">Saving</span>
-          ) : (
-            <X aria-hidden="true" />
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <span role="status" className="text-xs text-slate-300">
+            {ignored
+              ? "Outdated draft skipped"
+              : pending
+                ? "Saving draft…"
+                : dirty
+                  ? "Draft saved"
+                  : ""}
+          </span>
+          {dirty && (
+            <Button
+              size="sm"
+              type="button"
+              variant="outline"
+              disabled={isSaving || isSavingAvatar}
+              onClick={() => {
+                for (const editor of Object.values(drafts)) {
+                  editor.discard();
+                }
+                setAliasError(undefined);
+                setAttempt(0);
+                setError(null);
+              }}
+            >
+              Discard Draft
+            </Button>
           )}
-        </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label="Save changes and close User Profile"
+            disabled={isSaving || isSavingAvatar}
+            onClick={() => void saveAndClose()}
+          >
+            {isSaving || isSavingAvatar ? (
+              <span className="text-xs">Saving</span>
+            ) : (
+              <X aria-hidden="true" />
+            )}
+          </Button>
+        </div>
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
@@ -318,6 +449,7 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
               <ValidatedField message={errorsByField?.alias?.[0] ?? aliasError} attempt={attempt}>
                 <Input
                   id="user-profile-alias"
+                  maxLength={30}
                   value={alias}
                   disabled={isSaving || isSavingAvatar}
                   onChange={(event) => {
@@ -332,6 +464,7 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
               <ValidatedField message={errorsByField?.teamName?.[0]} attempt={attempt}>
                 <Input
                   id="user-profile-team"
+                  maxLength={32}
                   value={teamName}
                   disabled={isSaving || isSavingAvatar}
                   onChange={(event) => setTeamName(event.currentTarget.value)}
@@ -438,8 +571,15 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
             <Button
               type="button"
               variant="destructive"
-              disabled={isSaving || isSavingAvatar || isSchedulingDeletion}
-              onClick={() => setIsDeleteDialogOpen(true)}
+              disabled={isSaving || isSavingAvatar || isSchedulingDeletion || deletionPending}
+              onClick={() =>
+                setConfirmation({
+                  managerProfileId: profile.id,
+                  confirmationAlias: profile.alias,
+                  expectedCreatedAt: profile.createdAt,
+                  expectedRevision: deletionRevision,
+                })
+              }
             >
               Delete Account
             </Button>
@@ -456,7 +596,33 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
         </div>
       </div>
 
-      <Dialog open={isDeleteDialogOpen} onOpenChange={setIsDeleteDialogOpen}>
+      {conflict && review && (
+        <OfflineDraftReview
+          key={conflict}
+          title={fieldLabels[conflict]}
+          review={review}
+          resolve={drafts[conflict].resolve}
+        >
+          <dl className="grid gap-3 rounded-md bg-slate-800 p-3 text-sm [overflow-wrap:anywhere]">
+            <div>
+              <dt className="font-semibold text-sky-200">Current</dt>
+              <dd className="whitespace-pre-wrap">{profileValue(conflict, review.current)}</dd>
+            </div>
+            <div>
+              <dt className="font-semibold text-amber-200">Offline</dt>
+              <dd className="whitespace-pre-wrap">{profileValue(conflict, review.offline)}</dd>
+            </div>
+          </dl>
+        </OfflineDraftReview>
+      )}
+      <Dialog
+        open={Boolean(confirmation) && !deletionPending}
+        onOpenChange={(open) => {
+          if (!open && !isSchedulingDeletion) {
+            setConfirmation(undefined);
+          }
+        }}
+      >
         <DialogContent className="border-slate-700 bg-slate-900 text-slate-100">
           <DialogHeader>
             <DialogTitle>Please Confirm Deletion</DialogTitle>
@@ -464,7 +630,9 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
               Do you really want to delete your Robo-Rugby Manager account?
             </DialogDescription>
             <p className="text-xs text-slate-400">
-              You will have two finished seasons the time to cancel this decision...
+              Your club, profile and login will be permanently deleted on the first day of the month
+              following the 32-day waiting period. You can undo this until deletion starts. To play
+              again after deletion, register a new account.
             </p>
           </DialogHeader>
           {error && (
@@ -478,7 +646,7 @@ export function UserProfileView({ profile, onClose, onDeletionScheduled }: UserP
               variant="outline"
               autoFocus
               disabled={isSchedulingDeletion}
-              onClick={() => setIsDeleteDialogOpen(false)}
+              onClick={() => setConfirmation(undefined)}
             >
               Don&apos;t Delete
             </Button>

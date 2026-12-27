@@ -1,3 +1,4 @@
+import { read } from "../shared/onboarding-store";
 import { conflict, establishClub, getDraft, saveDraft } from "./club-store";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
@@ -15,44 +16,6 @@ import type { Schema } from "../../data/resource";
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
-
-async function findOwnedProfile(userSub: string, alias: string) {
-  let taken = false;
-  let nextToken: string | undefined;
-  const seenTokens = new Set<string>();
-  do {
-    const page = await client.models.ManagerProfile.list({
-      nextToken,
-      selectionSet: ["owner", "alias"],
-    });
-    if (page.errors?.length) {
-      throw new Error(page.errors[0]?.message ?? "Could not check for an existing profile.");
-    }
-    const profile = page.data.find(
-      (item) => item.owner === userSub || String(item.owner ?? "").startsWith(`${userSub}::`),
-    );
-    if (profile) {
-      return true;
-    }
-    taken ||= page.data.some(
-      (item) =>
-        String(item.alias ?? "")
-          .trim()
-          .toLowerCase() === alias.trim().toLowerCase(),
-    );
-    nextToken = page.nextToken ?? undefined;
-    if (nextToken && seenTokens.has(nextToken)) {
-      throw new Error("Manager profile query returned a repeated continuation token.");
-    }
-    if (nextToken) {
-      seenTokens.add(nextToken);
-    }
-  } while (nextToken);
-  if (taken) {
-    throw new Error("That manager alias is already taken. Please choose another.");
-  }
-  return false;
-}
 
 async function hasProfileDeletionRun(userSub: string): Promise<boolean> {
   let nextToken: string | undefined;
@@ -104,6 +67,9 @@ export async function handler(event: {
     throw new Error("Unauthorized");
   }
   if (event.fieldName === "getClubDraft") {
+    if (await hasProfileDeletionRun(identity.sub)) {
+      return "retired";
+    }
     return getDraft(identity.sub);
   }
   if (event.fieldName === "saveClubDraft" && "nextDraft" in args) {
@@ -119,11 +85,17 @@ export async function handler(event: {
   const preferredMatchTimeGmt = MatchTimeGmtSchema.parse(args.preferredMatchTimeGmt);
   const jerseyColor = KitColorSchema.parse(args.jerseyColor ?? DEFAULT_KIT_COLOR).toUpperCase();
   const shortsColor = KitColorSchema.parse(args.shortsColor ?? DEFAULT_KIT_COLOR).toUpperCase();
-  const existingProfile = await findOwnedProfile(identity.sub, validated.alias);
   if (await hasProfileDeletionRun(identity.sub)) {
     throw new Error("This manager profile is being deleted and cannot be registered again yet.");
   }
+  // Profiles are keyed by the authenticated subject. Alias ownership is
+  // decided by the conditional reservation in the registration transaction.
+  const existingProfile = await read("ManagerProfile", identity.sub, ["id", "owner"]);
   if (existingProfile) {
+    const owner = existingProfile.owner?.S;
+    if (owner !== identity.sub && !owner?.startsWith(identity.sub + "::")) {
+      throw new Error("Unauthorized");
+    }
     // Never let a stale club form continue into an avatar upload for another tab's club.
     if (typeof args.expectedDraft === "string") {
       throw new Error(conflict);

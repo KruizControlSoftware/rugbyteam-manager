@@ -15,7 +15,7 @@ import { useEffect, useState } from "react";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { revalidateLogic, useForm, useSelector } from "@tanstack/react-form";
 import { checkManagerStep } from "@/routes/-onboarding";
-import { getCurrentUser } from "aws-amplify/auth";
+import { getCurrentUser, signOut } from "aws-amplify/auth";
 import { uploadData } from "aws-amplify/storage";
 import { ClubDraftValuesSchema } from "@rugbyteam-manager/schemas";
 import type { SupportedLanguage } from "@rugbyteam-manager/schemas";
@@ -78,6 +78,17 @@ export const Route = createFileRoute("/onboarding")({
 
     await checkManagerStep(userId, "/onboarding");
     const savedDraft = await fetchClubDraft(userId).catch(() => undefined);
+    if (savedDraft === "retired") {
+      // An old tab may have resumed after a different sign-in in this browser.
+      const current = await getCurrentUser().catch(signedOutOrThrow);
+      if (current && current.userId !== userId) {
+        throw redirect({ to: "/", replace: true });
+      }
+      if (current) {
+        await signOut();
+      }
+      throw redirect({ to: "/auth", replace: true });
+    }
     return { userId, savedDraft };
   },
   component: OnboardingPage,
@@ -173,6 +184,7 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
             const saved = await client.mutations.updateUserProfile({
               managerProfileId: user.userId,
               avatarKey: upload.path,
+              expectedAvatarKey: "",
             });
             if (saved.errors?.length || !saved.data) {
               setAvatarWarning(true);

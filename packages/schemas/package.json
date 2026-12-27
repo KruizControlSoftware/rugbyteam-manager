@@ -11,6 +11,8 @@
   "types": "./dist/index.d.mts",
   "exports": {
     ".": "./dist/index.mjs",
+    "./dashboard-drafts": "./dist/dashboard-drafts.mjs",
+    "./match-tactics": "./dist/match-tactics.mjs",
     "./package.json": "./package.json"
   },
   "publishConfig": {

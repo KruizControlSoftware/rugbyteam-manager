@@ -25,3 +25,13 @@ export function fixtureExpiryEpoch(month: string) {
   const [year, number] = month.split("-").map(Number);
   return Math.floor(Date.UTC(year, number, 8) / 1000);
 }
+
+export function previousSeason(month: string) {
+  const [year, number] = month.split("-").map(Number);
+  return new Date(Date.UTC(year, number - 2, 1)).toISOString().slice(0, 7);
+}
+
+export function fixturePreferenceDay(fixtureDate: string, now: Date) {
+  const today = now.toISOString().slice(0, 10);
+  return fixtureDate.slice(0, 7) < today.slice(0, 7) ? fixtureDate : today;
+}

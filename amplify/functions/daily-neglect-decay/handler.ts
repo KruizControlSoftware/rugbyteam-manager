@@ -1,9 +1,21 @@
+import { lineupPlayer } from "../shared/lineup-player";
+import { listAllPages, listPages } from "../shared/list-all-pages";
+import {
+  isEarlyMatch,
+  isHumanParticipant,
+  isLateAdHocMatch,
+  scheduledKickoff,
+} from "../shared/match-settlement";
+import { beginDay, effectUpdate, effectValues, finishDay } from "./transaction";
+import { read } from "../shared/onboarding-store";
+import { loadWeek, trainingManager, staleTraining } from "../shared/training-week";
 import { Amplify } from "aws-amplify";
 import { z } from "zod";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import {
   PLAYER_ATTRIBUTE_RULES,
+  matchDayPlayerIds,
   LastTrainedTimestampMapSchema,
   PlayerSynergyMapSchema,
   PlayerTrainingBenefitSchema,
@@ -12,6 +24,7 @@ import {
   evaluatePlayerNeglectDecay,
   evaluateTeamSkillDecay,
   getGmtDayInfo,
+  getGmtWeekStartDate,
   DAYS_PER_TRAINING_WEEK,
   fitsTrainingWeek,
   builtinDrill,
@@ -26,31 +39,38 @@ const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env)
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 
-const CONDITIONAL_SCHEDULE_UPDATE = /* GraphQL */ `
-  mutation ConditionalScheduleUpdate(
-    $input: UpdateTrainingScheduleInput!
-    $condition: ModelTrainingScheduleConditionInput
-  ) {
-    updateTrainingSchedule(input: $input, condition: $condition) {
-      id
-    }
-  }
-`;
+const managerSchema = z.object({
+  id: z.string().min(1),
+  owner: z.string().min(1),
+  updatedAt: z.string().min(1),
+  currentWeek: z.number().int().positive().nullish(),
+  trainingRevision: z.string().nullish(),
+  lastProcessedGmtDate: z.iso.date().nullish(),
+  lastMonthlyRolloverMonth: z.string().nullish(),
+  scrumCohesion: z.number().nullish(),
+  lineoutSynchronisation: z.number().nullish(),
+  halfbackLink: z.number().nullish(),
+  defensiveLineChemistry: z.number().nullish(),
+  setPieceRoutines: z.number().nullish(),
+  phasePlayStructure: z.number().nullish(),
+  lastTrainedSkills: z.unknown().optional(),
+});
+type Manager = z.infer<typeof managerSchema>;
+const journalKey = z.object({ managerProfileId: z.string().min(1), gmtDate: z.iso.date() });
+const journalSchema = journalKey.extend({
+  id: z.string(),
+  status: z.string(),
+  updatedAt: z.string().min(1),
+  plan: z.unknown(),
+});
+type Journal = z.infer<typeof journalSchema>;
 
-async function isProfileDeleting(managerProfileId: string): Promise<boolean> {
-  const [deletion, profile] = await Promise.all([
-    client.models.ProfileDeletionRun.get({ id: managerProfileId }),
-    client.models.ManagerProfile.get({ id: managerProfileId }),
-  ]);
-  if (deletion.errors?.length || profile.errors?.length) {
-    throw new Error(
-      deletion.errors?.[0]?.message ??
-        profile.errors?.[0]?.message ??
-        "Could not verify profile deletion state.",
-    );
-  }
-  return Boolean(deletion.data) || !profile.data || Boolean(profile.data.deletionDate);
-}
+const AtomicRequest = z.object({
+  kind: z.literal("atomic"),
+  at: z.iso.datetime(),
+  week: z.number().int().positive(),
+  matchDay: z.boolean().optional(),
+});
 
 const PLAYER_ATTRS = [
   "constitution",
@@ -126,6 +146,7 @@ const SettlementPlanSchema = z.object({
 });
 type SettlementPlan = z.infer<typeof SettlementPlanSchema>;
 type SettlementEvent = {
+  time?: string;
   managerProfileId?: string;
   trigger?: "pre-match" | "post-match" | "eod";
   matchId?: string;
@@ -191,56 +212,93 @@ function elapsedDays(lastDate: unknown, today: string): number {
   return Number.isFinite(diff) && diff > 0 ? Math.max(1, Math.round(diff / 86_400_000)) : 1;
 }
 
-async function buildPlan(managerProfileId: string, date: Date): Promise<SettlementPlan> {
-  const { gmtDateStr, dayOfWeek } = getGmtDayInfo(date);
-  const [
-    profileResult,
-    playerResult,
-    optionResult,
-    scheduleResult,
-    homeMatchResult,
-    awayMatchResult,
-  ] = await Promise.all([
-    client.models.ManagerProfile.get({ id: managerProfileId }),
-    client.models.Player.listPlayersByManagerProfileId({ managerProfileId }),
-    client.models.TrainingOption.listTrainingOptionsByManagerProfileId({ managerProfileId }),
-    client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({ managerProfileId }),
-    client.models.Match.listMatchesByHomeTeamAndDate({
-      homeTeamId: managerProfileId,
-      matchDateGmt: { eq: gmtDateStr },
-    }),
-    client.models.Match.listMatchesByAwayTeamAndDate({
-      awayTeamId: managerProfileId,
-      matchDateGmt: { eq: gmtDateStr },
-    }),
+async function matchesForDay(id: string, day: string) {
+  const [home, away] = await Promise.all([
+    listAllPages(
+      (nextToken) =>
+        client.models.Match.listMatchesByHomeTeamAndDate({
+          homeTeamId: id,
+          matchDateGmt: { eq: day },
+          nextToken,
+        }),
+      "Could not load home matches.",
+    ),
+    listAllPages(
+      (nextToken) =>
+        client.models.Match.listMatchesByAwayTeamAndDate({
+          awayTeamId: id,
+          matchDateGmt: { eq: day },
+          nextToken,
+        }),
+      "Could not load away matches.",
+    ),
   ]);
-  const matchRecords = [...homeMatchResult.data, ...awayMatchResult.data];
-  const queryError = [
-    profileResult.errors?.[0],
-    playerResult.errors?.[0],
-    optionResult.errors?.[0],
-    scheduleResult.errors?.[0],
-    homeMatchResult.errors?.[0],
-    awayMatchResult.errors?.[0],
-  ].find(Boolean);
-  if (queryError) {
-    throw new Error(queryError.message ?? "Could not load daily settlement inputs.");
-  }
-  const profile = profileResult.data;
-  const allPlayers = playerResult.data;
-  const options = optionResult.data;
-  const schedules = scheduleResult.data;
-  const matches = matchRecords;
-  if (!profile || !profile.isSquadInitialized) {
-    throw new Error("Manager profile is not initialized.");
-  }
+  return [...home, ...away];
+}
 
+async function endOfDayAction(id: string, day: string) {
+  const matches = await matchesForDay(id, day);
+  if (!matches.length) {
+    return "rest";
+  }
+  // The result may be durable even when the worker never started a journal.
+  // Earlier fixtures must reach full time before this fallback can run.
+  return matches.some(
+    (match) =>
+      match.matchDateGmt === day &&
+      isHumanParticipant(match, id) &&
+      ((match.status === "completed" && isEarlyMatch(match)) ||
+        ((match.status === "live" || match.status === "completed") && isLateAdHocMatch(match))),
+  )
+    ? "match"
+    : "skip";
+}
+
+// Older journals did not record whether there was a match.
+async function hadFixture(id: string, day: string) {
+  const matches = await matchesForDay(id, day);
+  return matches.some(
+    (match) => match.matchDateGmt === day && (match.homeTeamId === id || match.awayTeamId === id),
+  );
+}
+
+async function loadSchedules(profile: Manager, week: number) {
+  const managerProfileId = profile.id;
+  if (profile.trainingRevision && week === profile.currentWeek) {
+    const manager = trainingManager(await read("ManagerProfile", managerProfileId));
+    if (!manager || manager.revision !== profile.trainingRevision || manager.week !== week) {
+      throw new Error(staleTraining);
+    }
+    return loadWeek(client, manager);
+  }
+  // A journal from a previous week still refers to that week's rows.
+  return listAllPages(
+    (nextToken) =>
+      client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({
+        managerProfileId,
+        weekNumber: { eq: week },
+        nextToken,
+      }),
+    "Could not load weekly schedules.",
+  );
+}
+
+async function loadInputs(profile: Manager, week: number) {
+  const managerProfileId = profile.id;
+  const [allPlayers, schedules] = await Promise.all([
+    listAllPages(
+      (nextToken) =>
+        client.models.Player.listPlayersByManagerProfileId({ managerProfileId, nextToken }),
+      "Could not load squad players.",
+    ),
+    loadSchedules(profile, week),
+  ]);
   const players = allPlayers.filter(
     (p) =>
       String(p.managerProfileId) === managerProfileId &&
       String(p.owner ?? "") === String(profile.owner ?? ""),
   );
-  const week = number(profile.currentWeek, 1);
+
   const entries = schedules.filter(
     (s) =>
       String(s.managerProfileId) === managerProfileId &&
@@ -248,6 +306,32 @@ async function buildPlan(managerProfileId: string, date: Date): Promise<Settleme
       number(s.weekNumber, 1) === week &&
       !s.cleanupStartedAt &&
       s.status !== "completed",
+  );
+  if (
+    !players.length ||
+    players.length !== allPlayers.length ||
+    new Set(players.map((p) => p.id)).size !== players.length
+  ) {
+    throw new Error("Could not verify the squad for daily processing.");
+  }
+  return { players, entries, schedules };
+}
+
+async function buildPlan(
+  profile: Manager,
+  date: Date,
+  { players, entries }: Awaited<ReturnType<typeof loadInputs>>,
+  matchDay: boolean,
+): Promise<SettlementPlan> {
+  const managerProfileId = profile.id;
+  const { gmtDateStr, dayOfWeek } = getGmtDayInfo(date);
+  const options = await listAllPages(
+    (nextToken) =>
+      client.models.TrainingOption.listTrainingOptionsByManagerProfileId({
+        managerProfileId,
+        nextToken,
+      }),
+    "Could not load training options.",
   );
   const ownedOptions = options.filter(
     (option) => String(option.owner ?? "") === String(profile.owner ?? ""),
@@ -396,19 +480,8 @@ async function buildPlan(managerProfileId: string, date: Date): Promise<Settleme
     });
   }
 
-  const matchesToday = matches.filter(
-    (m) =>
-      String(m.matchDateGmt) === gmtDateStr &&
-      (String(m.homeTeamId) === managerProfileId || String(m.awayTeamId) === managerProfileId),
-  );
-  const activePlayerIds = new Set<string>();
-  if (matchesToday.length > 0) {
-    for (const p of players) {
-      if (p.lineupSlot !== null && p.lineupSlot !== undefined) {
-        activePlayerIds.add(String(p.id));
-      }
-    }
-  }
+  // Match-day rest excludes the entire selected A-side, including a temporary bench.
+  const activePlayerIds = matchDayPlayerIds(players.map(lineupPlayer), matchDay);
   const playerUpdates: SettlementPlan["playerUpdates"] = [];
   for (const [id, rec] of playerState) {
     const restDays = activePlayerIds.has(id)
@@ -472,249 +545,254 @@ async function buildPlan(managerProfileId: string, date: Date): Promise<Settleme
   };
 }
 
-async function settleManager(
-  managerProfileId: string,
-  now: Date,
-  event: SettlementEvent,
-): Promise<void> {
-  if (await isProfileDeleting(managerProfileId)) {
-    return;
-  }
-  const { gmtDateStr } = getGmtDayInfo(now);
-  const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
-    id: managerProfileId,
-  });
-  if (profileErrors?.length) {
-    throw new Error(profileErrors[0]?.message ?? "Could not load the manager profile.");
-  }
-  if (!profile?.isSquadInitialized) {
-    return;
-  }
-
-  if (event.trigger === "pre-match") {
-    const { data: match } = event.matchId
-      ? await client.models.Match.get({ id: event.matchId })
-      : { data: null };
-    if (
-      !match ||
-      match.status !== "scheduled" ||
-      String(match.matchDateGmt) !== gmtDateStr ||
-      String(match.matchTimeGmt) < "16:00"
-    ) {
-      throw new Error(
-        "Pre-match settlement requires today's scheduled match at or after 16:00 GMT.",
-      );
-    }
-  } else if (event.trigger === "post-match") {
-    const { data: match } = event.matchId
-      ? await client.models.Match.get({ id: event.matchId })
-      : { data: null };
-    if (
-      !match ||
-      match.status !== "completed" ||
-      String(match.matchDateGmt) !== gmtDateStr ||
-      String(match.matchTimeGmt) >= "16:00"
-    ) {
-      throw new Error("Post-match settlement requires a completed match before 16:00 GMT today.");
-    }
-  } else if (event.trigger === "eod") {
-    const [homeResult, awayResult] = await Promise.all([
-      client.models.Match.listMatchesByHomeTeamAndDate({
-        homeTeamId: managerProfileId,
-        matchDateGmt: { eq: gmtDateStr },
-      }),
-      client.models.Match.listMatchesByAwayTeamAndDate({
-        awayTeamId: managerProfileId,
-        matchDateGmt: { eq: gmtDateStr },
-      }),
-    ]);
-    const matches = [...homeResult.data, ...awayResult.data];
-    const errors = [...(homeResult.errors ?? []), ...(awayResult.errors ?? [])];
-    if (errors?.length) {
-      throw new Error(errors[0]?.message ?? "Could not check today's match state.");
-    }
-    if (
-      matches.some(
-        (match) => match.homeTeamId === managerProfileId || match.awayTeamId === managerProfileId,
-      )
-    ) {
-      return;
-    }
-  }
-
-  const settlementId = `${managerProfileId}-${gmtDateStr}`;
-  let { data: settlement } = await client.models.DailySettlement.get({ id: settlementId });
-  if (!settlement && profile.lastProcessedGmtDate === gmtDateStr) {
-    return;
-  }
-  if (!settlement) {
-    const plan = await buildPlan(managerProfileId, now);
-    const created = await client.models.DailySettlement.create({
-      id: settlementId,
-      managerProfileId,
-      gmtDate: gmtDateStr,
-      status: "planned",
-      plan: JSON.stringify(plan),
-      expiresAt: Math.floor(Date.now() / 1000) + 400 * 24 * 60 * 60,
-    });
-    if (created.errors?.length) {
-      const existing = await client.models.DailySettlement.get({ id: settlementId });
-      if (!existing.data) {
-        throw new Error(created.errors[0]?.message ?? "Could not persist daily settlement plan.");
-      }
-      settlement = existing.data;
-    } else {
-      settlement = created.data;
-    }
-  }
-  if (!settlement) {
-    throw new Error("Daily settlement plan is missing.");
-  }
-  if (settlement.status === "completed") {
-    return;
-  }
-  if (await isProfileDeleting(managerProfileId)) {
-    const deleted = await client.models.DailySettlement.delete({ id: settlementId });
-    if (deleted.errors?.length) {
-      throw new Error(
-        deleted.errors[0]?.message ?? "Could not clean a settlement during deletion.",
-      );
-    }
-    return;
-  }
-  await applySavedSettlement(managerProfileId, gmtDateStr, settlementId, settlement.plan);
+function alreadyProcessed(profile: Manager, day: string) {
+  return (
+    (profile.lastProcessedGmtDate ?? "") >= day ||
+    (profile.lastMonthlyRolloverMonth ?? "") > day.slice(0, 7)
+  );
 }
 
-async function applySavedSettlement(
-  managerProfileId: string,
-  gmtDateStr: string,
-  settlementId: string,
-  rawPlan: unknown,
-): Promise<void> {
-  const planValue = parseSettlementPlan(rawPlan);
+async function applyDay(profile: Manager, journal: Journal, verifiedMatch = false) {
+  const day = journal.gmtDate;
+  if (journal.id !== profile.id + "-" + day || journal.managerProfileId !== profile.id) {
+    throw new Error("Invalid settlement journal.");
+  }
+  if (journal.status === "completed") {
+    return;
+  }
+  if (journal.status !== "planned") {
+    throw new Error("Unexpected settlement status.");
+  }
+  if (alreadyProcessed(profile, day)) {
+    await finishDay(profile, journal);
+    return;
+  }
+  const request = parseWithSchema(journal.plan, AtomicRequest, null);
+  const inputs = await loadInputs(profile, request?.week ?? profile.currentWeek ?? 1);
+  if (inputs.players.some((p) => (p.lastRolloverMonth ?? "") > day.slice(0, 7))) {
+    // Aging can start before the manager's rollover marker is written.
+    await finishDay(profile, journal);
+    return;
+  }
 
-  for (const update of planValue.playerUpdates) {
-    if (await isProfileDeleting(managerProfileId)) {
+  // Pre-upgrade journals may have already written some players. Reuse those
+  // absolute values instead of computing a second training gain from them.
+  const plan = request
+    ? await buildPlan(
+        profile,
+        new Date(request.at),
+        inputs,
+        // A 23:59 journal can predate a concurrent friendly claim. A verified
+        // match takes precedence while that journal is still pending.
+        verifiedMatch || (request.matchDay ?? (await hadFixture(profile.id, day))),
+      )
+    : parseSettlementPlan(journal.plan);
+  if (
+    plan.profileUpdate.lastProcessedGmtDate !== day ||
+    plan.profileUpdate.lastDecayCheckedGmtDate !== day
+  ) {
+    throw new Error("Settlement plan does not match the journal date.");
+  }
+  const players = new Map(inputs.players.map((p) => [p.id, p]));
+  const schedules = new Map(inputs.schedules.map((s) => [s.id, s]));
+  const now = new Date().toISOString();
+  const rows = plan.playerUpdates.map(({ id, ...changes }) => {
+    const player = players.get(id);
+    if (!player) {
+      throw new Error("A settlement player is no longer available.");
+    }
+    return effectUpdate("Player", profile, player, effectValues(changes), now);
+  });
+  for (const { id, ...changes } of plan.scheduleUpdates) {
+    const schedule = schedules.get(id);
+    if (!schedule || schedule.cleanupStartedAt) {
+      continue;
+    }
+    if (schedule.owner !== profile.owner || schedule.managerProfileId !== profile.id) {
+      throw new Error("Invalid daily schedule.");
+    }
+    rows.push(effectUpdate("TrainingSchedule", profile, schedule, effectValues(changes), now));
+  }
+  await finishDay(profile, journal, { rows, manager: effectValues(plan.profileUpdate) });
+  // oxlint-disable-next-line no-console -- Known placeholder, not a settlement failure.
+  console.info("Injury handling is not yet implemented.");
+}
+
+async function matchSettlementTime(event: SettlementEvent, id: string, now: Date) {
+  const match = event.matchId ? await client.models.Match.get({ id: event.matchId }) : null;
+  const fixture = match?.data;
+  const invalid = "Daily settlement requires a matching fixture and trigger.";
+  if (
+    match?.errors?.length ||
+    !fixture ||
+    !isHumanParticipant(fixture, id) ||
+    !fixture.matchTimeGmt ||
+    !z.iso.date().safeParse(fixture.matchDateGmt).success
+  ) {
+    throw new Error(invalid, { cause: match?.errors });
+  }
+  const kickoff = new Date(`${fixture.matchDateGmt}T${fixture.matchTimeGmt}:00Z`);
+  const today = getGmtDayInfo(now).gmtDateStr;
+  if (event.trigger === "post-match") {
+    if (fixture.status !== "completed" || !isEarlyMatch(fixture) || kickoff > now) {
+      throw new Error(invalid);
+    }
+    // A replay after midnight must never consume the next day's allowance.
+    // Use the ordinary end-of-day time if the original worker was interrupted.
+    return fixture.matchDateGmt === today ? now : new Date(fixture.matchDateGmt + "T23:59:00Z");
+  }
+  if (isLateAdHocMatch(fixture)) {
+    if (event.trigger !== "pre-match" || fixture.status !== "live" || kickoff > now) {
+      throw new Error(invalid);
+    }
+    return kickoff;
+  }
+  const scheduled = scheduledKickoff(fixture);
+  if (event.trigger !== "pre-match" || !scheduled || scheduled > now || isEarlyMatch(fixture)) {
+    throw new Error(invalid);
+  }
+  return fixture.matchDateGmt === today ? now : scheduled;
+}
+
+// A delayed fixture may be the first request for its day after Monday's
+// rollover. Pin the original training week when creating the journal, just as
+// a retry of an existing journal already does.
+async function settlementWeek(profile: Manager, date: Date) {
+  const current = profile.currentWeek ?? 1;
+  const monday = getGmtWeekStartDate(date);
+  if (current === 1 || monday === getGmtWeekStartDate()) {
+    return current;
+  }
+  const row = await read("ManagerProfile", profile.id);
+  if (!row || row.updatedAt?.S !== profile.updatedAt || Number(row.currentWeek?.N) !== current) {
+    throw new Error(staleTraining);
+  }
+  const weekStart = row.lastTrainingWeekStart?.S;
+  if (!weekStart || weekStart <= monday) {
+    return current;
+  }
+  const weeks = (Date.parse(weekStart) - Date.parse(monday)) / (7 * 86_400_000);
+  if (!Number.isInteger(weeks) || weeks >= current) {
+    throw new Error("Cannot verify the original training week for daily processing.");
+  }
+  return current - weeks;
+}
+
+async function settleManager(id: string, now: Date, fromMatch: boolean, pendingDay?: string) {
+  const day = pendingDay ?? getGmtDayInfo(now).gmtDateStr;
+  const settlementId = id + "-" + day;
+  // Reload all versions after a conditional conflict. Never reuse a plan built
+  // before a concurrent lineup change, rollover or schedule cleanup.
+  for (let attempt = 0; ; attempt++) {
+    const [manager, deletion, existing] = await Promise.all([
+      client.models.ManagerProfile.get({ id }),
+      client.models.ProfileDeletionRun.get({ id }),
+      client.models.DailySettlement.get({ id: settlementId }),
+    ]);
+    const failure = manager.errors?.[0] ?? deletion.errors?.[0] ?? existing.errors?.[0];
+    if (failure) {
+      throw new Error(failure.message ?? "Could not check the daily journal.");
+    }
+    const raw = manager.data;
+    if (!raw?.isSquadInitialized || deletion.data || raw.deletionDate || raw.deletionStartedAt) {
       return;
     }
-    const result = await client.models.Player.update(update);
-    if (result.errors?.length) {
-      throw new Error(result.errors[0]?.message ?? "Daily player effects could not be saved.");
-    }
-  }
-  for (const update of planValue.scheduleUpdates) {
-    if (await isProfileDeleting(managerProfileId)) {
+    const profile = managerSchema.parse(raw);
+    if (existing.data?.status === "completed") {
       return;
     }
-    const result = await client.graphql({
-      query: CONDITIONAL_SCHEDULE_UPDATE,
-      variables: {
-        input: {
-          ...update,
-          expiresAt: Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60,
-        },
-        condition: { cleanupStartedAt: { attributeExists: false } },
-      },
-    });
-    if ("errors" in result && result.errors?.length) {
-      const current = await client.models.TrainingSchedule.get({ id: update.id });
-      if (current.errors?.length) {
-        throw new Error(current.errors[0]?.message ?? "Could not recheck daily schedule progress.");
+    if (!existing.data && (pendingDay || alreadyProcessed(profile, day))) {
+      return;
+    }
+    try {
+      if (existing.data) {
+        await applyDay(profile, journalSchema.parse(existing.data), fromMatch);
+      } else {
+        const source = fromMatch ? "match" : await endOfDayAction(id, day);
+        if (source === "skip") {
+          return;
+        }
+        const week = await settlementWeek(profile, now);
+        const journal = await beginDay(profile, day, now.toISOString(), source === "match", week);
+        await applyDay(profile, journal);
       }
-      if (!current.data || current.data.cleanupStartedAt) {
-        continue;
+      return;
+    } catch (error) {
+      // A lost write acknowledgement may be a committed settlement.
+      const current = await read("DailySettlement", settlementId);
+      if (current?.status?.S === "completed") {
+        return;
       }
-      throw new Error(result.errors[0]?.message ?? "Daily schedule progress could not be saved.");
+      if (
+        attempt >= 2 ||
+        !(error instanceof Error) ||
+        (error.message !== staleTraining &&
+          !["TransactionCanceledException", "TransactionConflictException"].includes(error.name))
+      ) {
+        throw error;
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50 * (attempt + 1));
+      });
     }
   }
-  if (await isProfileDeleting(managerProfileId)) {
-    return;
-  }
-  const profileUpdate = await client.models.ManagerProfile.update({
-    id: managerProfileId,
-    ...planValue.profileUpdate,
-  });
-  if (profileUpdate.errors?.length) {
-    throw new Error(
-      profileUpdate.errors[0]?.message ?? "Daily profile effects could not be saved.",
-    );
-  }
-  if (await isProfileDeleting(managerProfileId)) {
-    return;
-  }
-  const marked = await client.models.DailySettlement.update({
-    id: settlementId,
-    status: "completed",
-    expiresAt: Math.floor(
-      Date.UTC(Number(gmtDateStr.slice(0, 4)), Number(gmtDateStr.slice(5, 7)), 1) / 1000,
-    ),
-  });
-  if (marked.errors?.length) {
-    throw new Error(marked.errors[0]?.message ?? "Daily settlement completion could not be saved.");
-  }
-  console.error("This functionality (injury handling) is not yet implemented.", {
-    managerProfileId,
-    gmtDateStr,
-  });
 }
 
 export const handler = async (event: SettlementEvent = {}): Promise<void> => {
-  const now = new Date();
   if (event.managerProfileId) {
-    await settleManager(event.managerProfileId, now, event);
+    const id = event.managerProfileId;
+    const fromMatch = event.trigger !== "eod";
+    const now = new Date();
+    const at = fromMatch ? await matchSettlementTime(event, id, now) : now;
+    await settleManager(id, at, fromMatch);
     return;
   }
-  const { data: pendingSettlements, errors: settlementErrors } =
-    await client.models.DailySettlement.listDailySettlementsByStatusAndDate({ status: "planned" });
-  if (settlementErrors?.length) {
-    throw new Error(settlementErrors[0]?.message ?? "Could not load retryable daily settlements.");
-  }
-  for (const settlement of pendingSettlements) {
-    if (settlement.status === "planned") {
-      const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
-        id: String(settlement.managerProfileId),
-      });
-      if (profileErrors?.length) {
-        throw new Error(profileErrors[0]?.message ?? "Could not check the settlement marker.");
-      }
-      if (profile?.lastProcessedGmtDate === settlement.gmtDate) {
-        const marked = await client.models.DailySettlement.update({
-          id: String(settlement.id),
-          status: "completed",
-          expiresAt: Math.floor(
-            Date.UTC(
-              Number(String(settlement.gmtDate).slice(0, 4)),
-              Number(String(settlement.gmtDate).slice(5, 7)),
-              1,
-            ) / 1000,
-          ),
-        });
-        if (marked.errors?.length) {
-          throw new Error(
-            marked.errors[0]?.message ?? "Could not close an already applied settlement.",
-          );
-        }
-        continue;
-      }
-      await applySavedSettlement(
-        String(settlement.managerProfileId),
-        String(settlement.gmtDate),
-        String(settlement.id),
-        settlement.plan,
-      );
+  // EventBridge can redeliver the 23:59 invocation after midnight.
+  const now = event.time ? new Date(z.iso.datetime().parse(event.time)) : new Date();
+  const day = getGmtDayInfo(now).gmtDateStr;
+  const failed = new Set<string>();
+  let firstError: unknown;
+  async function processClub(id: string, pendingDay?: string) {
+    if (failed.has(id)) {
+      return;
+    }
+    try {
+      await settleManager(id, now, false, pendingDay);
+    } catch (error) {
+      // Do not advance past this club's failed day, or block unrelated clubs.
+      failed.add(id);
+      firstError ??= error;
     }
   }
-  const { data: profiles, errors: profileErrors } = await client.models.ManagerProfile.list({
-    filter: { isSquadInitialized: { eq: true } },
-  });
-  if (profileErrors?.length) {
-    throw new Error(profileErrors[0]?.message ?? "Could not load initialized managers.");
+  for await (const page of listPages(
+    (nextToken) =>
+      client.models.DailySettlement.listDailySettlementsByStatusAndDate(
+        { status: "planned", gmtDate: { le: day }, nextToken },
+        { selectionSet: ["managerProfileId", "gmtDate"] },
+      ),
+    "Could not load pending daily settlements.",
+  )) {
+    for (const entry of page) {
+      const pending = journalKey.parse(entry);
+      await processClub(pending.managerProfileId, pending.gmtDate);
+    }
   }
-  const gmtDateStr = getGmtDayInfo(now).gmtDateStr;
-  const profilesNeedingSettlement = profiles.filter(
-    (profile) => profile.lastProcessedGmtDate !== gmtDateStr,
-  );
-  for (const profile of profilesNeedingSettlement) {
-    await settleManager(String(profile.id), now, { trigger: "eod" });
+  for await (const page of listPages(
+    (nextToken) =>
+      client.models.ManagerProfile.list({
+        filter: { isSquadInitialized: { eq: true } },
+        nextToken,
+        selectionSet: ["id", "lastProcessedGmtDate"],
+      }),
+    "Could not load initialized managers.",
+  )) {
+    for (const profile of page) {
+      if ((profile.lastProcessedGmtDate ?? "") < day) {
+        await processClub(profile.id);
+      }
+    }
+  }
+  if (failed.size) {
+    throw new Error(`Daily settlement failed for ${failed.size} club(s).`, { cause: firstError });
   }
 };

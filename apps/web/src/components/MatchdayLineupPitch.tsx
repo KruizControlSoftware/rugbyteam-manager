@@ -1,16 +1,18 @@
 import { assertServiceResult } from "@/lib/manager-data";
-import type { SetStateAction } from "react";
 import { useDashboardDraft } from "@/lib/use-dashboard-draft";
 import { useDashboardWrite } from "./DashboardRefresh";
+import { LineupDifferences, OfflineDraftReview } from "./OfflineDraftReview";
 import { useRecovery } from "@/components/RecoveryProvider";
-import { orderedRoster } from "@/lib/roster";
-import { useMemo, useState } from "react";
+import { autoAssignLineup, orderedRoster } from "@/lib/roster";
+import { useMemo, useRef, useState } from "react";
 import {
   HEIGHT_LABELS,
   isPlayerSuitableForPosition,
   STARTING_POSITIONS,
 } from "@rugbyteam-manager/schemas";
+import { DraftLineupSchema } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import type { VirtualPlayer } from "@rugbyteam-manager/schemas";
+import type { DraftLineup } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -18,12 +20,16 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 interface MatchdayLineupPitchProps {
   managerProfileId: string;
   players: ReadonlyArray<VirtualPlayer>;
-  onSaved?: () => void;
+  lineupRevision: number;
+  lineupDraft?: string | null;
+  onSaved?: () => Promise<void>;
 }
 
 export function MatchdayLineupPitch({
   managerProfileId,
   players,
+  lineupRevision,
+  lineupDraft,
   onSaved,
 }: MatchdayLineupPitchProps) {
   const activePlayers = useMemo(
@@ -48,24 +54,27 @@ export function MatchdayLineupPitch({
       .map((player) => player.id);
     return { starters: slots, replacementIds: bench };
   }, [activePlayers]);
-  const [{ starters, replacementIds }, setLineup] = useDashboardDraft(savedLineup);
-  function setStarters(update: SetStateAction<typeof starters>) {
-    setLineup((previous) => ({
-      ...previous,
-      starters: typeof update === "function" ? update(previous.starters) : update,
-    }));
-  }
-  function setReplacementIds(update: SetStateAction<typeof replacementIds>) {
-    setLineup((previous) => ({
-      ...previous,
-      replacementIds: typeof update === "function" ? update(previous.replacementIds) : update,
-    }));
+  const draft = useDashboardDraft(
+    managerProfileId,
+    "lineup",
+    JSON.stringify(savedLineup),
+    lineupDraft ?? null,
+    String(lineupRevision),
+  );
+  const { starters, replacementIds } = useMemo(
+    () => DraftLineupSchema.parse(JSON.parse(draft.value)),
+    [draft.value],
+  );
+  function setLineup(lineup: DraftLineup) {
+    draft.set(JSON.stringify(lineup));
+    setStatusMessage(null);
   }
 
   const [draggedPlayerId, setDraggedPlayerId] = useState<string | null>(null);
   const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
   const [dragOverBenchIndex, setDragOverBenchIndex] = useState<number | null>(null);
   const recover = useRecovery();
+  const saving = useRef(false);
   const [isSaving, setIsSaving] = useState(false);
   useDashboardWrite(isSaving);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -86,50 +95,38 @@ export function MatchdayLineupPitch({
       return;
     }
 
-    setStarters((prev) => ({
-      ...prev,
-      [slotNumber]: null,
-    }));
-
-    setReplacementIds((prev) => {
-      const withoutRemoved = prev.filter((id) => id !== removedId);
-      return [...withoutRemoved, removedId];
+    setLineup({
+      starters: { ...starters, [slotNumber]: null },
+      replacementIds: [...replacementIds, removedId],
     });
   }
 
-  function handleAssignPlayerToSlot(slotNumber: number, playerId: string) {
-    const sourceSlot = Object.entries(starters).find(([, id]) => id === playerId)?.[0];
-    const displacedId = starters[slotNumber] ?? null;
-    if (displacedId === playerId) {
+  // Store every move in one snapshot, including the displaced player and bench.
+  function handleAssignPlayerToSlot(slotNumber: number, playerId: string, swap = true) {
+    const source = Object.entries(starters).find(([, id]) => id === playerId)?.[0];
+    const displaced = starters[slotNumber] ?? null;
+    if (displaced === playerId || !playerById.has(playerId)) {
       return;
     }
-
-    setStarters((previous) => {
-      const next = { ...previous, [slotNumber]: playerId };
-      if (sourceSlot !== undefined) {
-        next[Number(sourceSlot)] = displacedId;
-      }
-      return next;
-    });
-    setReplacementIds((previous) => {
-      const next = previous.filter((id) => id !== playerId);
-      if (displacedId && sourceSlot === undefined) {
-        next.push(displacedId);
-      }
-      return next;
-    });
+    const slots = { ...starters, [slotNumber]: playerId };
+    const bench = replacementIds.filter((id) => id !== playerId);
+    if (source !== undefined) {
+      slots[Number(source)] = swap ? displaced : null;
+    }
+    if (displaced && (!swap || source === undefined)) {
+      bench.push(displaced);
+    }
+    setLineup({ starters: slots, replacementIds: bench });
   }
 
   function moveReplacement(index: number, direction: -1 | 1) {
-    setReplacementIds((previous) => {
-      const target = index + direction;
-      if (target < 0 || target >= previous.length) {
-        return previous;
-      }
-      const next = [...previous];
-      [next[index], next[target]] = [next[target], next[index]];
-      return next;
-    });
+    const target = index + direction;
+    if (target < 0 || target >= replacementIds.length) {
+      return;
+    }
+    const bench = [...replacementIds];
+    [bench[index], bench[target]] = [bench[target], bench[index]];
+    setLineup({ starters, replacementIds: bench });
   }
 
   function handleDropOnPitchSlot(targetSlot: number) {
@@ -137,92 +134,47 @@ export function MatchdayLineupPitch({
       return;
     }
     setDragOverSlot(null);
-
-    const displacedPlayerId = starters[targetSlot] ?? null;
-    if (displacedPlayerId === draggedPlayerId) {
-      setDraggedPlayerId(null);
-      return;
-    }
-
-    let sourcePitchSlot: number | null = null;
-    for (const [slotStr, pid] of Object.entries(starters)) {
-      if (pid === draggedPlayerId) {
-        sourcePitchSlot = Number(slotStr);
-        break;
-      }
-    }
-
-    setStarters((prev) => {
-      const next = { ...prev };
-      next[targetSlot] = draggedPlayerId;
-      if (sourcePitchSlot !== null) {
-        next[sourcePitchSlot] = null;
-      }
-      return next;
-    });
-
-    setReplacementIds((prev) => {
-      const withoutDragged = prev.filter((id) => id !== draggedPlayerId);
-      if (displacedPlayerId) {
-        const withoutDisplaced = withoutDragged.filter((id) => id !== displacedPlayerId);
-        return [...withoutDisplaced, displacedPlayerId];
-      }
-      return withoutDragged;
-    });
-
+    handleAssignPlayerToSlot(targetSlot, draggedPlayerId, false);
     setDraggedPlayerId(null);
   }
 
   function handleDropOnBench(targetIndex?: number) {
-    if (!draggedPlayerId) {
+    if (!draggedPlayerId || !playerById.has(draggedPlayerId)) {
       return;
     }
     setDragOverBenchIndex(null);
-
-    let sourcePitchSlot: number | null = null;
-    for (const [slotStr, pid] of Object.entries(starters)) {
-      if (pid === draggedPlayerId) {
-        sourcePitchSlot = Number(slotStr);
-        break;
-      }
+    const slots = { ...starters };
+    const source = Object.entries(slots).find(([, id]) => id === draggedPlayerId)?.[0];
+    if (source !== undefined) {
+      slots[Number(source)] = null;
     }
-
-    if (sourcePitchSlot !== null) {
-      setStarters((prev) => ({
-        ...prev,
-        [sourcePitchSlot]: null,
-      }));
-    }
-
-    setReplacementIds((prev) => {
-      const filtered = prev.filter((id) => id !== draggedPlayerId);
-      if (typeof targetIndex === "number" && targetIndex >= 0 && targetIndex <= filtered.length) {
-        const copy = [...filtered];
-        copy.splice(targetIndex, 0, draggedPlayerId);
-        return copy;
-      }
-      return [...filtered, draggedPlayerId];
-    });
-
+    const bench = replacementIds.filter((id) => id !== draggedPlayerId);
+    bench.splice(targetIndex ?? bench.length, 0, draggedPlayerId);
+    setLineup({ starters: slots, replacementIds: bench });
     setDraggedPlayerId(null);
   }
 
   function handleAutoFillLineup() {
-    const orderedIds = activePlayers.map((p) => p.id);
-    const nextStarters: Record<number, string | null> = {};
-    STARTING_POSITIONS.forEach((pos, idx) => {
-      nextStarters[pos.number] = orderedIds[idx] ?? null;
-    });
-    setStarters(nextStarters);
-    setReplacementIds(orderedIds.slice(15));
-    setStatusMessage("Auto-filled Starting XV and 10 Replacements.");
+    const lineup = autoAssignLineup(players);
+    setLineup(lineup);
+    const bench = lineup.replacementIds.length;
+    setStatusMessage(
+      activePlayers.length < STARTING_POSITIONS.length
+        ? "Not enough A-side players to fill the Starting XV."
+        : `Auto-filled Starting XV and ${bench} replacement${bench === 1 ? "" : "s"}.`,
+    );
   }
 
   async function handleSaveLineup() {
+    if (saving.current || draft.review) {
+      return;
+    }
+    saving.current = true;
     setIsSaving(true);
     setStatusMessage(null);
 
     try {
+      const expectedDraft = await draft.flush();
       const client = await loadAmplifyDataClient();
       const updates: Array<{ playerId: string; lineupSlot: number }> = [];
 
@@ -236,20 +188,29 @@ export function MatchdayLineupPitch({
         updates.push({ playerId: pid, lineupSlot: 16 + index });
       });
 
-      const { errors } = await client.mutations.saveManagerLineup({
+      const { data, errors } = await client.mutations.saveManagerLineup({
         managerProfileId,
-        assignments: JSON.stringify(updates),
+        expectedRevision: lineupRevision,
+        expectedDraft,
+        assignments: JSON.stringify(
+          updates.map((update) => ({
+            ...update,
+            previousSlot: playerById.get(update.playerId)?.lineupSlot ?? null,
+          })),
+        ),
       });
-      assertServiceResult(errors, "Could not save every lineup position.");
+      assertServiceResult(errors, "Please reload to verify the saved lineup.", data === true);
 
+      draft.finish();
       setStatusMessage("Matchday lineup & replacement order saved!");
-      onSaved?.();
+      await onSaved?.();
     } catch (error) {
       if (recover(error, handleSaveLineup)) {
         return;
       }
       setStatusMessage(error instanceof Error ? error.message : "Failed to save lineup.");
     } finally {
+      saving.current = false;
       setIsSaving(false);
     }
   }
@@ -268,6 +229,11 @@ export function MatchdayLineupPitch({
   );
   return (
     <Card className="min-w-0 border-slate-800">
+      {draft.review && (
+        <OfflineDraftReview title="Matchday Lineup" review={draft.review} resolve={draft.resolve}>
+          <LineupDifferences review={draft.review} players={playerById} />
+        </OfflineDraftReview>
+      )}
       <CardHeader className="flex flex-col gap-4 border-b border-slate-800 md:flex-row md:items-center md:justify-between">
         <div>
           <CardTitle className="text-xl font-bold">
@@ -280,7 +246,30 @@ export function MatchdayLineupPitch({
           </CardDescription>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <span role="status" className="text-xs text-slate-300">
+            {draft.ignored
+              ? "Squad changed. Outdated draft skipped."
+              : draft.pending
+                ? "Saving draft…"
+                : draft.dirty
+                  ? "Draft saved"
+                  : ""}
+          </span>
+          {draft.dirty && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={isSaving}
+              onClick={() => {
+                draft.discard();
+                setStatusMessage(null);
+              }}
+            >
+              Discard Draft
+            </Button>
+          )}
           <Button
             type="button"
             size="sm"
@@ -295,7 +284,7 @@ export function MatchdayLineupPitch({
         </div>
       </CardHeader>
 
-      <CardContent className="px-3 sm:px-6">
+      <CardContent inert={isSaving} className="px-3 sm:px-6">
         {statusMessage && (
           <div className="mb-4 rounded-md border border-sky-500/40 bg-sky-950/50 p-3 text-xs text-sky-300">
             {statusMessage}

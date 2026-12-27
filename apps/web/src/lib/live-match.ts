@@ -1,3 +1,5 @@
+import { DEFAULT_TACTICS, SavedTacticSchema } from "@rugbyteam-manager/schemas/match-tactics";
+import type { SavedTactic, TacticId } from "@rugbyteam-manager/schemas/match-tactics";
 import { z } from "zod";
 
 export const COUNTDOWN_WINDOW_MS = 300_000;
@@ -72,6 +74,8 @@ const snapshotSchema = z.object({
   homeTries: points,
   awayTries: points,
   winners: z.unknown().optional(),
+  managerStrategy: z.array(z.unknown()).optional(),
+  tacticsAvailable: z.boolean().optional(),
   match: z.object({
     homeTeamId: z.string(),
     awayTeamId: z.string(),
@@ -88,8 +92,17 @@ const snapshotSchema = z.object({
 // The Match row only receives scores at full-time. While playing, the server
 // checkpoints try counts and the last published sequence in MatchSession.
 export function readMatchSnapshot(raw: unknown) {
-  const { match, status, startedAtIso, eventSequence, homeTries, awayTries, winners } =
-    snapshotSchema.parse(fromJson.parse(raw));
+  const {
+    match,
+    status,
+    startedAtIso,
+    eventSequence,
+    homeTries,
+    awayTries,
+    winners,
+    managerStrategy,
+    tacticsAvailable,
+  } = snapshotSchema.parse(fromJson.parse(raw));
   const progress = initialProgress(startedAtIso);
   progress.finished = status === "completed" || match.status === "completed";
   // A pre-start read with sequence zero must not consume the actual start event.
@@ -120,7 +133,42 @@ export function readMatchSnapshot(raw: unknown) {
       awayScore,
     });
   });
-  return { match, progress };
+  const tactics = (managerStrategy ?? []).flatMap((rawSetting) => {
+    const parsed = SavedTacticSchema.safeParse(rawSetting);
+    return parsed.success ? [parsed.data] : [];
+  });
+  return { match, progress, tactics, tacticsAvailable: tacticsAvailable !== false };
+}
+
+const receiptSchema = z.object({
+  accepted: z.literal(true),
+  commandId: z.string(),
+  tactic: SavedTacticSchema.required(),
+});
+
+export function readTacticReceipt(raw: unknown, commandId: string, switchId: TacticId) {
+  const receipt = receiptSchema.safeParse(fromJson.parse(raw));
+  if (
+    !receipt.success ||
+    receipt.data.commandId !== commandId ||
+    receipt.data.tactic.switchId !== switchId
+  ) {
+    throw new Error("Could not reconnect to the saved tactical setting.");
+  }
+  return receipt.data.tactic;
+}
+
+// Pending switches are visual only and disappear when their request settles.
+// A delayed read cannot replace a newer acknowledged switch with a default.
+export function displayedTactics(
+  saved: ReadonlyArray<SavedTactic>,
+  pending: Partial<Record<TacticId, boolean>>,
+) {
+  const values = { ...DEFAULT_TACTICS };
+  for (const setting of saved) {
+    values[setting.switchId] = setting.enabled;
+  }
+  return { ...values, ...pending };
 }
 
 const scoreEvent = z.object({

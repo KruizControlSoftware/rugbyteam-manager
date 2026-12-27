@@ -2,14 +2,18 @@ import { z } from "zod";
 import { KitColorSchema } from "./kit.ts";
 import { MatchTimeGmtSchema } from "./season.ts";
 
+const emailSchema = z.email({
+  error: (issue) => (issue.code === "invalid_format" ? "Enter a valid email address" : undefined),
+});
+
 export const LoginSchema = z.object({
-  email: z.string().email("Enter a valid email address"),
+  email: emailSchema,
   password: z.string().min(8, "Password must be at least 8 characters"),
 });
 
 export const RegisterSchema = z
   .object({
-    email: z.string().email("Enter a valid email address"),
+    email: emailSchema,
     password: z
       .string()
       .min(8, "Minimum 8 characters")
@@ -23,7 +27,7 @@ export const RegisterSchema = z
   });
 
 export const ResetPasswordSchema = z.object({
-  email: z.string().email("Enter a valid email address"),
+  email: emailSchema,
   code: z.string().length(6, "Enter the 6-digit verification code"),
   newPassword: z.string().min(8, "Minimum 8 characters"),
 });
@@ -35,7 +39,7 @@ export const ClubDraftValuesSchema = z.strictObject({
   teamName: z.string().max(32),
   nationality: z.string().regex(/^[A-Z]{2}$/),
   preferredLanguage: SupportedLanguageSchema,
-  kickoff: MatchTimeGmtSchema.removeDefault(),
+  kickoff: MatchTimeGmtSchema.unwrap(),
   jerseyColor: KitColorSchema,
   shortsColor: KitColorSchema,
 });
@@ -171,8 +175,10 @@ export type SupportedLanguage = z.infer<typeof SupportedLanguageSchema>;
 export type TeamOnboardingInput = z.infer<typeof TeamOnboardingSchema>;
 
 export * from "./player.ts";
+export * from "./match-lineup.ts";
 export * from "./training.ts";
 export * from "./season.ts";
+export * from "./retention.ts";
 export * from "./daily-projection.ts";
 export * from "./kit.ts";
 export * from "./player-names.ts";

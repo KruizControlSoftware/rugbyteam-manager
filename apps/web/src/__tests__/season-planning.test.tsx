@@ -74,6 +74,7 @@ test("the planner displays the calendar week independently of the stored schedul
   const html = renderToStaticMarkup(
     <TooltipProvider>
       <WeeklyTrainingScheduler
+        trainingRevision="initial"
         currentWeek={1}
         displayWeek={4}
         managerProfileId="me"

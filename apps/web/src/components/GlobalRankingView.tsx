@@ -1,7 +1,13 @@
-import { useDashboardRevision } from "./DashboardRefresh";
-import { assertServiceResult, readDailyCache, writeManagerCache } from "@/lib/manager-data";
+import { useDashboardClub, useDashboardRevision } from "./DashboardRefresh";
+import {
+  clubScope,
+  assertServiceResult,
+  rankingCache,
+  readDailyCache,
+  writeManagerCache,
+} from "@/lib/manager-data";
 import { useRecovery } from "@/components/RecoveryProvider";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Button } from "@/components/ui/button";
@@ -19,26 +25,18 @@ import {
 const rankingListSchema = z.array(
   z.object({ teamName: z.string(), ranking: z.number().int(), delta: z.number().int() }),
 );
-type RankingRow = z.infer<typeof rankingListSchema>[number];
 type SortKey = "teamName" | "ranking" | "delta";
 const PAGE_SIZE = 25;
 
-function parseRankingPayload(value: unknown): Array<RankingRow> {
-  let payload = value;
-  if (typeof payload === "string") {
-    try {
-      payload = JSON.parse(payload);
-    } catch {
-      return [];
-    }
-  }
-  const parsed = rankingListSchema.safeParse(payload);
-  return parsed.success ? parsed.data : [];
-}
+const rankingPageSchema = z.object({ rows: rankingListSchema, pageCount: z.int().positive() });
+const rankingPayload = z.union([rankingListSchema, rankingPageSchema]);
 
-export function GlobalRankingView() {
-  const [rows, setRows] = useState<Array<RankingRow>>([]);
+export function GlobalRankingView({ completedId }: { completedId?: string }) {
+  const challenge = completedId?.startsWith("challenge-") ? completedId : undefined;
+  const refreshedChallenge = useRef<string | undefined>(undefined);
+  const [results, setResults] = useState<z.infer<typeof rankingPayload>>([]);
   const revision = useDashboardRevision();
+  const scope = clubScope(useDashboardClub());
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<SortKey>("ranking");
   const [sortAscending, setSortAscending] = useState(true);
@@ -46,39 +44,61 @@ export function GlobalRankingView() {
   const [loading, setLoading] = useState(true);
   const recover = useRecovery();
   const [error, setError] = useState<string | null>(null);
+  // Fetch names across the whole ranking only for explicit full-list operations.
+  // Never query again on every keystroke or while paging a local search.
+  const full = sortKey === "teamName" || search.trim() !== "";
+  const requestedPage = full ? undefined : page;
+  const byDelta = !full && sortKey === "delta";
+  const descending = !full && !sortAscending;
 
   useEffect(() => {
     let active = true;
-    const gmtDate = new Date().toISOString().slice(0, 10);
-    const cacheKey = `rugbyteam:global-ranking:${gmtDate}`;
+    const { prefix, key } = rankingCache(scope, new Date());
+    const first = requestedPage === 0 && !byDelta && !descending;
     async function load() {
       setLoading(true);
       setError(null);
       try {
-        let nextRows = readDailyCache(
-          "rugbyteam:global-ranking:",
-          cacheKey,
-          rankingListSchema,
-          revision > 0,
-        );
-        if (!nextRows) {
+        const changed = challenge !== undefined && challenge !== refreshedChallenge.current;
+        const cached = readDailyCache(prefix, key, rankingPayload, revision > 0 || changed);
+        let result = Array.isArray(cached) || first ? cached : undefined;
+        if (!result) {
           const client = await loadAmplifyDataClient();
-          const { data, errors } = await client.queries.getOrderedGlobalRanking();
-          assertServiceResult(errors, "Could not load team rankings.", !!data);
-          nextRows = parseRankingPayload(data);
           if (!active) {
             return;
           }
-          writeManagerCache(cacheKey, nextRows);
-        }
-        if (active) {
-          setRows(nextRows);
-        }
-      } catch (error_) {
-        if (active) {
-          if (recover(error_, load)) {
+          const { data, errors } = await client.queries.getOrderedGlobalRanking(
+            requestedPage === undefined ? {} : { page: requestedPage, byDelta, descending },
+          );
+          assertServiceResult(
+            errors,
+            "Could not load team rankings.",
+            data !== undefined && data !== null,
+          );
+          if (!active) {
             return;
           }
+          result = rankingPayload.parse(typeof data === "string" ? JSON.parse(data) : data);
+          if (!Array.isArray(result) && result.pageCount === 1) {
+            result = result.rows;
+          }
+          if (Array.isArray(result) || first) {
+            writeManagerCache(key, result);
+          }
+        }
+        if (active) {
+          refreshedChallenge.current = challenge;
+          setResults(result);
+          if (
+            !Array.isArray(result) &&
+            requestedPage !== undefined &&
+            requestedPage >= result.pageCount
+          ) {
+            setPage(result.pageCount - 1);
+          }
+        }
+      } catch (error_) {
+        if (active && !recover(error_, load)) {
           setError(error_ instanceof Error ? error_.message : "Could not load team rankings.");
         }
       } finally {
@@ -91,9 +111,11 @@ export function GlobalRankingView() {
     return () => {
       active = false;
     };
-  }, [recover, revision]);
+  }, [scope, recover, revision, requestedPage, byDelta, descending, challenge]);
 
-  const filteredRows = useMemo(() => {
+  const { podium, pageRows } = useMemo(() => {
+    const rows = Array.isArray(results) ? results : results.rows;
+    const podium = rows.filter((row) => row.ranking <= 3).sort((a, b) => a.ranking - b.ranking);
     const query = search.trim().toLocaleLowerCase();
     const filtered = rows.filter(
       (row) =>
@@ -103,26 +125,28 @@ export function GlobalRankingView() {
         String(row.delta).includes(query),
     );
     const direction = sortAscending ? 1 : -1;
-    return filtered.sort((left, right) => {
-      const compared =
-        sortKey === "teamName"
-          ? left.teamName.localeCompare(right.teamName)
-          : left[sortKey] - right[sortKey];
-      return compared * direction || left.ranking - right.ranking;
-    });
-  }, [rows, search, sortAscending, sortKey]);
+    const pageRows = filtered
+      .filter((row) => row.ranking > 3)
+      .sort((left, right) => {
+        const compared =
+          sortKey === "teamName"
+            ? left.teamName.localeCompare(right.teamName)
+            : left[sortKey] - right[sortKey];
+        return compared * direction || left.ranking - right.ranking;
+      });
+    return { podium, pageRows };
+  }, [results, search, sortAscending, sortKey]);
 
-  // Keep the global top three visible above the 25-row pageable section.
-  const podium = rows.filter((row) => row.ranking <= 3).sort((a, b) => a.ranking - b.ranking);
-  const pageRows = filteredRows.filter((row) => row.ranking > 3);
-  const pageCount = Math.max(1, Math.ceil(pageRows.length / (PAGE_SIZE - podium.length)));
-  if (page >= pageCount) {
+  // The featured teams count toward the page size even during a search.
+  const pageCount = Array.isArray(results)
+    ? Math.max(1, Math.ceil(pageRows.length / (PAGE_SIZE - podium.length)))
+    : results.pageCount;
+  if (Array.isArray(results) && page >= pageCount) {
     setPage(pageCount - 1);
   }
-  const visibleRows = pageRows.slice(
-    page * (PAGE_SIZE - podium.length),
-    (page + 1) * (PAGE_SIZE - podium.length),
-  );
+  const visibleRows = Array.isArray(results)
+    ? pageRows.slice(page * (PAGE_SIZE - podium.length), (page + 1) * (PAGE_SIZE - podium.length))
+    : pageRows;
 
   function chooseSort(key: SortKey) {
     if (sortKey === key) {
@@ -154,7 +178,7 @@ export function GlobalRankingView() {
       </div>
 
       {podium.length > 0 && (
-        <div className="grid gap-3 sm:grid-cols-3" aria-label="Top three teams">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3" aria-label="Top three teams">
           {podium.map((row) => (
             <Card
               key={row.ranking}
@@ -164,12 +188,12 @@ export function GlobalRankingView() {
                   : "border-slate-700 bg-card-deep text-slate-100"
               }
             >
-              <CardContent className="flex min-h-24 items-center justify-between gap-3 p-4">
-                <div className="min-w-0">
+              <CardContent className="flex min-h-24 flex-wrap items-center justify-between gap-2 p-4">
+                <div className="min-w-0 flex-1">
                   <p className="text-xs font-semibold uppercase tracking-wide text-slate-300">
                     #{row.ranking}
                   </p>
-                  <p className="truncate text-lg font-bold">{row.teamName}</p>
+                  <p className="wrap-anywhere text-lg font-bold">{row.teamName}</p>
                 </div>
                 <p
                   className={`shrink-0 text-xl font-bold tabular-nums ${row.delta > 0 ? "text-green-400" : row.delta < 0 ? "text-red-400" : "text-slate-300"}`}

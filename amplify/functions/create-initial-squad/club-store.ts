@@ -1,6 +1,7 @@
-import { ClubDraftSchema } from "@rugbyteam-manager/schemas";
+import { commitWithAlias } from "../shared/manager-alias";
+import { ClubDraftSchema, clubDraftExpiry } from "@rugbyteam-manager/schemas";
 import { commit, guardDeletion, key, read, table, valueOf } from "../shared/onboarding-store";
-import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
+import type { ConditionCheck, TransactWriteItem } from "@aws-sdk/client-dynamodb";
 
 export const conflict = "ConditionalCheckFailed: Reload to check the latest club setup.";
 
@@ -9,23 +10,47 @@ export async function getDraft(id: string) {
   if (!row) {
     return "null";
   }
+  if (row.expiresAt) {
+    const expires = Number(row.expiresAt.N);
+    if (!Number.isSafeInteger(expires)) {
+      throw new Error("Cannot verify the club draft expiry.");
+    }
+    if (expires <= Math.floor(Date.now() / 1000)) {
+      return "null";
+    }
+  }
+  if (row.retired?.BOOL) {
+    return "retired";
+  }
   if (!row.draft?.S) {
     throw new Error("Cannot read the club draft.");
   }
   return row.draft.S;
 }
 
-function condition(expected: string) {
+function condition(
+  expected: string,
+  now: number,
+): Pick<
+  ConditionCheck,
+  "ConditionExpression" | "ExpressionAttributeNames" | "ExpressionAttributeValues"
+> {
+  const timestamp = valueOf(Math.floor(now / 1000));
   if (expected === "null") {
-    return { ConditionExpression: "attribute_not_exists(id)" };
+    // An expired row may remain in DynamoDB until the TTL worker runs.
+    return {
+      ConditionExpression: "attribute_not_exists(id) OR expiresAt <= :now",
+      ExpressionAttributeValues: { ":now": timestamp },
+    };
   }
   if (expected.length > 2048) {
     throw new Error("Invalid club draft.");
   }
   return {
-    ConditionExpression: "#draft = :expected",
+    ConditionExpression:
+      "#draft = :expected AND (attribute_not_exists(expiresAt) OR expiresAt > :now)",
     ExpressionAttributeNames: { "#draft": "draft" },
-    ExpressionAttributeValues: { ":expected": valueOf(expected) },
+    ExpressionAttributeValues: { ":expected": valueOf(expected), ":now": timestamp },
   };
 }
 
@@ -46,6 +71,7 @@ export async function saveDraft(id: string, expected: string, next: string) {
   if (JSON.stringify(parsed) !== next) {
     throw new Error("Invalid club draft.");
   }
+  const now = Date.now();
   try {
     await commit([
       guardDeletion(id),
@@ -59,8 +85,8 @@ export async function saveDraft(id: string, expected: string, next: string) {
       {
         Put: {
           TableName: table("ClubDraft"),
-          Item: { ...key(id), draft: valueOf(next) },
-          ...condition(expected),
+          Item: { ...key(id), draft: valueOf(next), expiresAt: valueOf(clubDraftExpiry(now)) },
+          ...condition(expected, now),
         },
       },
     ]);
@@ -80,9 +106,10 @@ export async function saveDraft(id: string, expected: string, next: string) {
 export async function establishClub(
   id: string,
   expected: string,
-  details: Record<string, string | boolean | number | undefined>,
+  details: Record<string, string | boolean | number | undefined> & { alias: string },
 ) {
-  const now = new Date().toISOString();
+  const timestamp = Date.now();
+  const now = new Date(timestamp).toISOString();
   // Direct transactional puts must include Amplify's model defaults and metadata.
   const profile = {
     ...details,
@@ -115,15 +142,8 @@ export async function establishClub(
         ConditionExpression: "attribute_not_exists(id)",
       },
     },
-    { Delete: { TableName: table("ClubDraft"), Key: key(id), ...condition(expected) } },
+    { Delete: { TableName: table("ClubDraft"), Key: key(id), ...condition(expected, timestamp) } },
   ];
-  try {
-    await commit(writes);
-  } catch (error) {
-    if (isConflict(error)) {
-      throw new Error(conflict, { cause: error });
-    }
-    throw error;
-  }
+  await commitWithAlias(writes, id, details.alias);
   return true;
 }

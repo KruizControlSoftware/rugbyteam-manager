@@ -69,7 +69,7 @@ export const TrainingOptionInputSchema = z
     const cap = data.eligible === "active" ? 25 : 35;
     if (data.maxParticipants > cap) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["maxParticipants"],
         message: `Max participants cannot exceed ${cap} when eligibility is "${TRAINING_ELIGIBILITY_LABELS[data.eligible]}".`,
       });
@@ -748,15 +748,30 @@ export const TrainingScheduleEntrySchema = z
     durationDays: z.number().int().min(1).max(5),
     trainingLanes: z.number().int().min(1).max(MAX_TRAINING_LANES_PER_DAY),
     participantIds: z.array(z.string()).max(35),
+    updatedAt: z.string().optional(),
     daysCompleted: z.number().int().min(0).max(5).default(0),
     status: TrainingScheduleStatusSchema.default("scheduled"),
   })
   .refine((entry) => fitsTrainingWeek(entry.startDay, entry.durationDays), {
     message: "Training must start and finish between Monday and Friday.",
     path: ["durationDays"],
+  })
+  .refine((entry) => entry.laneIndex + entry.trainingLanes <= MAX_TRAINING_LANES_PER_DAY, {
+    message: "This exercise needs more lanes than are available.",
+    path: ["trainingLanes"],
   });
 
 export type TrainingScheduleEntry = z.infer<typeof TrainingScheduleEntrySchema>;
+
+export function sharesTrainingDay(
+  first: Pick<TrainingScheduleEntry, "startDay" | "durationDays">,
+  second: Pick<TrainingScheduleEntry, "startDay" | "durationDays">,
+) {
+  return (
+    first.startDay < second.startDay + second.durationDays &&
+    second.startDay < first.startDay + first.durationDays
+  );
+}
 
 export interface GmtDayInfo {
   gmtDateStr: string;

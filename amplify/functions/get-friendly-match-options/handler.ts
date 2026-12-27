@@ -1,4 +1,5 @@
 import { readOpponentLineup } from "../shared/match-availability";
+import { challengeOpponents, selectedChallengeOpponent } from "../shared/challenge-rankings";
 import { listGlobalRankings } from "../shared/list-global-rankings";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
@@ -65,21 +66,50 @@ export const handler = (async (event: {
     throw new Error("This match type is not available today.");
   }
 
-  const { data: requesterRanking, errors: requesterRankingErrors } =
-    await client.models.GlobalRanking.get({ id: managerProfileId });
-  if (requesterRankingErrors?.length) {
-    throw new Error(requesterRankingErrors[0]?.message ?? "Could not load your ranking.");
-  }
   const busy = await listUnavailableParticipants(client, now);
   if (busy.has(managerProfileId)) {
     throw new Error("Your team already has a match today.");
   }
 
   const ranking = event.arguments.ranking;
-  if (typeof ranking === "number") {
-    if (!Number.isInteger(ranking) || ranking < 1) {
-      throw new Error("A valid opponent ranking is required.");
+  if (typeof ranking === "number" && (!Number.isInteger(ranking) || ranking < 1)) {
+    throw new Error("A valid opponent ranking is required.");
+  }
+  if (mode === "challenge") {
+    const { data: requester, errors } = await client.models.GlobalRanking.get({
+      id: managerProfileId,
+    });
+    if (errors?.length) {
+      throw new Error(errors[0]?.message ?? "Could not load your ranking.", { cause: errors });
     }
+    const teams = await challengeOpponents(
+      client,
+      managerProfileId,
+      Number(requester?.ranking),
+      busy,
+      typeof ranking === "number" ? ranking : undefined,
+    );
+    if (typeof ranking !== "number") {
+      return {
+        kind: "teams",
+        teams: teams.map(({ teamName, ranking: position }) => ({ teamName, ranking: position })),
+      };
+    }
+    const expectedName = event.arguments.expectedTeamName;
+    const opponent = selectedChallengeOpponent(
+      teams,
+      ranking,
+      typeof expectedName === "string" ? expectedName : undefined,
+    );
+    return {
+      kind: "preview",
+      teamName: opponent.teamName,
+      division: opponent.division,
+      botControlled: opponent.botControlled,
+      lineup: await readOpponentLineup(client, opponent.teamId, "preview"),
+    };
+  }
+  if (typeof ranking === "number") {
     const matches = await client.models.GlobalRanking.listGlobalRankingsByGlobalRankingPartition({
       globalRankingPartition: "GLOBAL",
       ranking: { eq: ranking },
@@ -92,14 +122,6 @@ export const handler = (async (event: {
       throw new Error(
         "That ranking is no longer available. Refresh the opponent list and try again.",
       );
-    }
-    if (
-      mode === "challenge" &&
-      (!requesterRanking ||
-        typeof requesterRanking.ranking !== "number" ||
-        ranking <= requesterRanking.ranking)
-    ) {
-      throw new Error("Challenge matches are available only against higher-ranked teams.");
     }
     const selectedTeamId = String(matches.data[0]?.teamId ?? "");
     if (!selectedTeamId || selectedTeamId === managerProfileId) {
@@ -133,54 +155,6 @@ export const handler = (async (event: {
       botControlled: Boolean(opponent.deletionDate),
       lineup,
     };
-  }
-
-  if (mode === "challenge") {
-    if (typeof requesterRanking?.ranking !== "number") {
-      return { kind: "teams", teams: [] };
-    }
-    const teams: Array<RankedOpponent> = [];
-    let nextToken: string | null | undefined;
-    do {
-      const page = await client.models.GlobalRanking.listGlobalRankingsByGlobalRankingPartition({
-        globalRankingPartition: "GLOBAL",
-        ranking: { gt: requesterRanking.ranking },
-        limit: 25,
-        nextToken,
-      });
-      if (page.errors?.length) {
-        throw new Error(page.errors[0]?.message ?? "Could not load higher-ranked teams.");
-      }
-      const profiles = await Promise.all(
-        page.data.map(async (item) => {
-          const teamId = String(item.teamId ?? "");
-          const teamRanking = Number(item.ranking);
-          if (
-            !teamId ||
-            teamId === managerProfileId ||
-            busy.has(teamId) ||
-            !Number.isInteger(teamRanking)
-          ) {
-            return null;
-          }
-          const { data: opponent, errors: opponentErrors } = await client.models.ManagerProfile.get(
-            {
-              id: teamId,
-            },
-          );
-          if (opponentErrors?.length) {
-            throw new Error(opponentErrors[0]?.message ?? "Could not load higher-ranked teams.");
-          }
-          return opponent?.isSquadInitialized && !opponent.deletionStartedAt
-            ? { teamName: String(opponent.teamName), ranking: teamRanking }
-            : null;
-        }),
-      );
-      teams.push(...profiles.filter((item): item is RankedOpponent => item !== null));
-      nextToken = page.nextToken;
-    } while (nextToken && teams.length < 5);
-
-    return { kind: "teams", teams: teams.slice(0, 5) };
   }
 
   const rankings = await listGlobalRankings(client, "Could not load ranked teams.");

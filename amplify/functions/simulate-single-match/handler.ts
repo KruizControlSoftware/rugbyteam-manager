@@ -1,26 +1,41 @@
+import { latestTactics } from "@rugbyteam-manager/schemas/match-tactics";
+import type { SavedTactic } from "@rugbyteam-manager/schemas/match-tactics";
+import { savedTactic } from "../shared/match-tactics";
 import { Amplify } from "aws-amplify";
-import { generateClient as generateApiClient } from "aws-amplify/api";
 import { generateClient } from "aws-amplify/data";
-import type { GraphQLSubscription } from "aws-amplify/api";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import { DynamoDBClient, TransactWriteItemsCommand } from "@aws-sdk/client-dynamodb";
 import type { TransactWriteItemsCommandInput } from "@aws-sdk/client-dynamodb";
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
-import { matchKit } from "@rugbyteam-manager/schemas";
+import { isHigherRank } from "../shared/challenge-rankings";
+import { saveMatchHistory } from "../shared/match-history";
+import { requireScore } from "../shared/competition-job";
+import { completeMatch } from "../shared/match-admission";
+import {
+  isEarlyMatch,
+  isHumanParticipant,
+  isLateAdHocMatch,
+  POST_MATCH_RETRY_ERROR,
+} from "../shared/match-settlement";
+import { lineupPlayer } from "../shared/lineup-player";
+import { listAllPages } from "../shared/list-all-pages";
+import { effectiveMatchLineup, matchKit, MAX_ACTIVE_PLAYERS } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/simulate-single-match";
 import type { Schema } from "../../data/resource";
+import { createMatchCommandInbox } from "./command-inbox";
+import type { MatchCommandEnvelope } from "./command-inbox";
 
 declare const process: { env: Record<string, string | undefined> };
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
-const apiClient = generateApiClient();
 const lambdaClient = new LambdaClient({});
 const dynamoClient = new DynamoDBClient({});
 
 interface MatchEvent {
   matchId?: unknown;
+  finalizeOnly?: boolean;
   arguments?: { matchId?: unknown };
 }
 
@@ -129,258 +144,147 @@ function deterministicTryWinners(matchId: string, homeTeamId: string, awayTeamId
   });
 }
 
-function evaluateTriggersPlaceholder(matchId: string, managerProfileId: string) {
+function evaluateTriggersPlaceholder() {
   // TODO, engine step 12: evaluate this team's configured triggers against the
   // authoritative field/player state and apply resulting tactics/positions.
   // Trigger storage and command authorization exist; trigger semantics do not.
-  console.error("Trigger evaluation is not implemented", { matchId, managerProfileId });
 }
 
-const ALLOWED_MATCH_SWITCH_IDS = new Set([
-  "blitzDefense",
-  "territoryKick",
-  "wideTempo",
-  "pickAndGo",
-  "jackalContest",
-  "benchImpact",
-]);
-
-interface MatchManagerCommandPayload {
-  switchId?: unknown;
-  enabled?: unknown;
-  outPlayerId?: unknown;
-  inPlayerId?: unknown;
+interface Substitution {
+  version: string;
+  outgoing: string;
+  incoming: string;
+  applied: boolean;
 }
 
-function parseManagerCommandPayload(value: unknown): MatchManagerCommandPayload | undefined {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return undefined;
-  }
-  return {
-    switchId: "switchId" in value ? value.switchId : undefined,
-    enabled: "enabled" in value ? value.enabled : undefined,
-    outPlayerId: "outPlayerId" in value ? value.outPlayerId : undefined,
-    inPlayerId: "inPlayerId" in value ? value.inPlayerId : undefined,
-  };
-}
-
-function applyManagerCommand(
-  state: MatchInitialState,
-  managerProfileId: string,
-  commandType: string,
-  rawPayload: MatchManagerCommandPayload | undefined,
-): boolean {
-  const team = state.teams.find((candidate) => candidate.teamId === managerProfileId);
-  if (!team || team.isBot || !rawPayload) {
+function swapPlayers(team: MatchTeamState, outId: string, inId: string) {
+  const outgoing = team.players.find((player) => player.playerId === outId);
+  const incoming = team.players.find((player) => player.playerId === inId);
+  if (!outgoing || !incoming || !outgoing.position.onField || incoming.position.onField) {
     return false;
   }
-
-  if (
-    commandType === "strategy" &&
-    typeof rawPayload.switchId === "string" &&
-    ALLOWED_MATCH_SWITCH_IDS.has(rawPayload.switchId) &&
-    typeof rawPayload.enabled === "boolean"
-  ) {
-    const setting = team.managerStrategy.find((item) => item.switchId === rawPayload.switchId);
-    if (setting) {
-      setting.enabled = rawPayload.enabled;
-    } else {
-      team.managerStrategy.push({ switchId: rawPayload.switchId, enabled: rawPayload.enabled });
-    }
-    return true;
-  }
-
-  if (
-    commandType !== "replacement" ||
-    typeof rawPayload.outPlayerId !== "string" ||
-    typeof rawPayload.inPlayerId !== "string"
-  ) {
-    return false;
-  }
-  const outgoing = team.players.find((player) => player.playerId === rawPayload.outPlayerId);
-  const incoming = team.players.find((player) => player.playerId === rawPayload.inPlayerId);
-  if (
-    !outgoing ||
-    !incoming ||
-    outgoing === incoming ||
-    !outgoing.position.onField ||
-    incoming.position.onField
-  ) {
-    return false;
-  }
-  const outgoingPosition = outgoing.position;
-  const outgoingSlot = outgoing.lineupSlot;
-  outgoing.position = { ...incoming.position, onField: false };
+  const position = outgoing.position;
+  const slot = outgoing.lineupSlot;
+  outgoing.position = incoming.position;
   outgoing.lineupSlot = incoming.lineupSlot;
-  incoming.position = { ...outgoingPosition, onField: true };
-  incoming.lineupSlot = outgoingSlot;
+  incoming.position = position;
+  incoming.lineupSlot = slot;
   return true;
 }
 
-interface MatchCommandEnvelope {
-  id: string;
-  managerProfileId: string;
-  commandType: string;
-  payload: unknown;
+function applySubstitution(team: MatchTeamState, command: MatchCommandEnvelope) {
+  const payload = parseStoredJson(command.payload);
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    !("outPlayerId" in payload) ||
+    !("inPlayerId" in payload) ||
+    typeof payload.outPlayerId !== "string" ||
+    typeof payload.inPlayerId !== "string" ||
+    payload.outPlayerId === payload.inPlayerId
+  ) {
+    return;
+  }
+  const { outPlayerId, inPlayerId } = payload;
+  if (
+    ![outPlayerId, inPlayerId].every((id) =>
+      team.players.some((p) => p.playerId === id && p.status === "active"),
+    )
+  ) {
+    return;
+  }
+
+  // A later substitution may depend on the missing one. Rewind only the
+  // affected swaps, then apply that suffix in recorded order. Keep failed
+  // attempts too, since an earlier swap can make a later one possible.
+  const history = (team.substitutions ??= []);
+  let at = history.length;
+  while (at > 0 && history[at - 1].version > command.version) {
+    const swap = history[--at];
+    if (swap.applied) {
+      swapPlayers(team, swap.incoming, swap.outgoing);
+    }
+  }
+  history.splice(at, 0, {
+    version: command.version,
+    outgoing: outPlayerId,
+    incoming: inPlayerId,
+    applied: false,
+  });
+  for (let i = at; i < history.length; i++) {
+    const swap = history[i];
+    swap.applied = swapPlayers(team, swap.outgoing, swap.incoming);
+  }
 }
 
-interface MatchCommandSubscriptionData {
-  onCreateMatchCommand?: {
-    id?: string | null;
-    matchId?: string | null;
-    managerProfileId?: string | null;
-    commandType?: string | null;
-    payload?: unknown;
-  } | null;
-}
-
-class MatchCommandSubscriptionFailure {
-  private error: Error | undefined;
-
-  record(value: unknown) {
-    this.error = value instanceof Error ? value : new Error("Match command connection failed.");
-  }
-
-  throwIfFailed() {
-    if (this.error) {
-      throw new Error(this.error.message);
-    }
-  }
-}
-
-const MATCH_COMMAND_SUBSCRIPTION = /* GraphQL */ `
-  subscription MatchCommandForMatch($filter: ModelSubscriptionMatchCommandFilterInput) {
-    onCreateMatchCommand(filter: $filter) {
-      id
-      matchId
-      managerProfileId
-      commandType
-      payload
-    }
-  }
-`;
-
-function createMatchCommandInbox(matchId: string) {
-  const pending = new Map<string, MatchCommandEnvelope>();
-  let wakeWaiter: (() => void) | undefined;
-  const subscriptionFailure = new MatchCommandSubscriptionFailure();
-  const subscription = apiClient
-    .graphql<GraphQLSubscription<MatchCommandSubscriptionData>>({
-      // Amplify's model-generated subscription filter is mis-typed for this ID
-      // field in the installed schema package. Keep the GraphQL input explicit.
-      query: MATCH_COMMAND_SUBSCRIPTION,
-      variables: { filter: { matchId: { eq: matchId } } },
-    })
-    .subscribe({
-      next: (message) => {
-        const command = message.data.onCreateMatchCommand;
-        if (command?.id && command.managerProfileId) {
-          pending.set(String(command.id), {
-            id: String(command.id),
-            managerProfileId: String(command.managerProfileId),
-            commandType: String(command.commandType),
-            payload: command.payload,
-          });
-        }
-        wakeWaiter?.();
-      },
-      error: (error: unknown) => {
-        subscriptionFailure.record(error);
-        wakeWaiter?.();
-      },
-    });
-
-  async function loadBacklog() {
-    let page = await client.models.MatchCommand.listMatchCommandsByMatchAndTime({
-      matchId,
-      limit: 100,
-    });
-    if (page.errors?.length) {
-      throw new Error(page.errors[0]?.message ?? "Could not load queued match commands.");
-    }
-    for (;;) {
-      for (const command of page.data) {
-        pending.set(String(command.id), {
-          id: String(command.id),
-          managerProfileId: String(command.managerProfileId),
-          commandType: String(command.commandType),
-          payload: command.payload,
-        });
-      }
-      if (!page.nextToken) {
-        return;
-      }
-      page = await client.models.MatchCommand.listMatchCommandsByMatchAndTime({
-        matchId,
-        limit: 100,
-        nextToken: page.nextToken,
-      });
-      if (page.errors?.length) {
-        throw new Error(page.errors[0]?.message ?? "Could not load all queued match commands.");
-      }
-    }
-  }
-
-  async function applyPending(state: MatchInitialState) {
-    let changed = false;
-    for (const command of pending.values()) {
-      if (state.appliedCommandIds.includes(command.id)) {
+// Checkpoints written before per-switch versions remember the applied IDs.
+// Recover each missing version before a late, older row can overwrite it.
+function recoverTacticVersions(
+  state: MatchInitialState,
+  commands: ReadonlyArray<MatchCommandEnvelope>,
+  applied: ReadonlySet<string>,
+) {
+  let changed = false;
+  for (const team of state.teams) {
+    for (const setting of team.managerStrategy ?? []) {
+      if (setting.version) {
         continue;
       }
-      state.appliedCommandIds.push(command.id);
-      changed = true;
-      if (command.commandType === "trigger") {
-        evaluateTriggersPlaceholder(matchId, command.managerProfileId);
-      } else {
-        applyManagerCommand(
-          state,
-          command.managerProfileId,
-          command.commandType,
-          parseManagerCommandPayload(parseStoredJson(command.payload)),
-        );
-      }
-    }
-    pending.clear();
-    if (changed) {
-      const saved = await client.models.MatchSession.update({
-        id: matchId,
-        currentStateJson: JSON.stringify(state),
-      });
-      if (saved.errors?.length) {
-        throw new Error(saved.errors[0]?.message ?? "Could not checkpoint match commands.");
+      for (let index = commands.length - 1; index >= 0; index--) {
+        const command = commands[index];
+        if (
+          command.managerProfileId === team.teamId &&
+          command.commandType === "strategy" &&
+          applied.has(command.id) &&
+          savedTactic(command.payload, command.version)?.switchId === setting.switchId
+        ) {
+          setting.version = command.version;
+          changed = true;
+          break;
+        }
       }
     }
   }
+  return changed;
+}
 
-  async function waitUntil(targetMs: number): Promise<boolean> {
-    subscriptionFailure.throwIfFailed();
-    if (pending.size || Date.now() >= targetMs) {
-      return false;
+async function applyPending(commands: Array<MatchCommandEnvelope>, state: MatchInitialState) {
+  if (!commands.length) {
+    return;
+  }
+  const applied = new Set(state.appliedCommandIds);
+  let changed = recoverTacticVersions(state, commands, applied);
+  for (const command of commands) {
+    if (applied.has(command.id)) {
+      continue;
     }
-    const reachedDeadline = await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(
-        () => {
-          wakeWaiter = undefined;
-          resolve(true);
-        },
-        Math.max(1, targetMs - Date.now()),
-      );
-      wakeWaiter = () => {
-        clearTimeout(timer);
-        wakeWaiter = undefined;
-        resolve(false);
-      };
+    const team = state.teams.find((candidate) => candidate.teamId === command.managerProfileId);
+    if (!team || team.isBot) {
+      continue;
+    }
+    applied.add(command.id);
+    state.appliedCommandIds.push(command.id);
+    changed = true;
+    if (command.commandType === "strategy") {
+      const setting = savedTactic(command.payload, command.version);
+      if (setting) {
+        team.managerStrategy = latestTactics(team.managerStrategy, [setting]);
+      }
+    } else if (command.commandType === "replacement") {
+      applySubstitution(team, command);
+    } else if (command.commandType === "trigger") {
+      evaluateTriggersPlaceholder();
+    }
+  }
+  if (changed) {
+    const saved = await client.models.MatchSession.update({
+      id: state.matchId,
+      currentStateJson: JSON.stringify(state),
     });
-    subscriptionFailure.throwIfFailed();
-    return reachedDeadline;
+    if (saved.errors?.length) {
+      throw new Error(saved.errors[0]?.message ?? "Could not checkpoint match commands.");
+    }
   }
-
-  return {
-    loadBacklog,
-    applyPending,
-    waitUntil,
-    close: () => subscription.unsubscribe(),
-  };
 }
 
 async function listenUntil(
@@ -389,16 +293,10 @@ async function listenUntil(
   state: MatchInitialState,
 ) {
   while (Date.now() < targetMs) {
-    await commandInbox.applyPending(state);
-    const reachedEngineTick = await commandInbox.waitUntil(targetMs);
-    if (reachedEngineTick) {
-      // Reconcile at the engine tick as well as on the initial subscribe. This
-      // closes the brief connection-setup race and recovers any missed push event.
-      // The full engine should do this catch-up at its regular simulation cycle.
-      await commandInbox.loadBacklog();
-    }
+    await applyPending(commandInbox.drain(), state);
+    await commandInbox.waitUntil(targetMs);
   }
-  await commandInbox.applyPending(state);
+  await applyPending(commandInbox.drain(), state);
 }
 
 interface MatchEventPayload {
@@ -416,11 +314,6 @@ interface MatchEventPayload {
   completedAtIso?: string;
   homeTeamName?: string;
   awayTeamName?: string;
-}
-
-interface MatchStrategySetting {
-  switchId: string;
-  enabled: boolean;
 }
 
 interface MatchPlayerState {
@@ -441,7 +334,8 @@ interface MatchTeamState {
   shortsColor: string;
   division: number;
   chemistry: object;
-  managerStrategy: Array<MatchStrategySetting>;
+  managerStrategy: Array<SavedTactic>;
+  substitutions?: Array<Substitution>;
   players: Array<MatchPlayerState>;
 }
 
@@ -458,19 +352,19 @@ function safeId(value: string) {
   return encodeURIComponent(value).replaceAll("%", "_");
 }
 
-function parseCurrentMatchState(raw: unknown, fallback: MatchInitialState): MatchInitialState {
+function parseCurrentMatchState(raw: unknown, matchId: string): MatchInitialState | undefined {
   const parsed = parseStoredJson(raw);
   if (
     typeof parsed !== "object" ||
     parsed === null ||
     !("matchId" in parsed) ||
-    parsed.matchId !== fallback.matchId ||
+    parsed.matchId !== matchId ||
     !("teams" in parsed) ||
     !Array.isArray(parsed.teams) ||
     !("appliedCommandIds" in parsed) ||
     !Array.isArray(parsed.appliedCommandIds)
   ) {
-    return fallback;
+    return undefined;
   }
   // MatchSession is backend-only and this JSON was written by this worker.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
@@ -481,7 +375,7 @@ async function getOrCreateSession(
   matchId: string,
   startedAtIso: string,
   winners: Array<string>,
-  initialState: MatchInitialState,
+  buildInitialState: () => Promise<MatchInitialState>,
 ) {
   const { data: current, errors } = await client.models.MatchSession.get({ id: matchId });
   if (errors?.length) {
@@ -491,6 +385,7 @@ async function getOrCreateSession(
     return current;
   }
 
+  const initialState = await buildInitialState();
   const result = await client.models.MatchSession.create({
     id: matchId,
     matchId,
@@ -574,6 +469,7 @@ interface MatchPlayerSnapshot {
 }
 
 interface MatchPlayerSource {
+  slot?: unknown;
   id?: unknown;
   name?: unknown;
   status?: unknown;
@@ -663,37 +559,70 @@ function readPlayerSnapshot(player: MatchPlayerSource): MatchPlayerSnapshot {
   };
 }
 
+async function loadBotRoster(teamId: string): Promise<Array<MatchPlayerSnapshot>> {
+  const { data: bot, errors } = await client.models.BotTeam.get({ id: teamId });
+  if (errors?.length) {
+    throw new Error(errors[0]?.message ?? "Could not load bot roster.");
+  }
+  const rows = parseStoredJson(bot?.roster);
+  if (!Array.isArray(rows) || rows.length !== MAX_ACTIVE_PLAYERS) {
+    throw new Error("Incomplete bot roster.");
+  }
+
+  // BotTeam stores the original slot, without a Player record. Use that
+  // immutable slot for identity, never the array index or current field position.
+  const slots = new Set<number>();
+  const ids = new Set<string>();
+  return rows.map((row: unknown) => {
+    if (!isMatchPlayerSource(row)) {
+      throw new Error("Invalid bot roster entry.");
+    }
+    const slot = row.lineupSlot ?? row.slot;
+    if (
+      typeof slot !== "number" ||
+      !Number.isInteger(slot) ||
+      slot < 1 ||
+      slot > MAX_ACTIVE_PLAYERS ||
+      slots.has(slot)
+    ) {
+      throw new Error("Invalid or duplicate bot roster slot.");
+    }
+    const id = typeof row.id === "string" && row.id.trim() ? row.id : `bot:${teamId}:${slot}`;
+    if (ids.has(id)) {
+      throw new Error("Duplicate bot roster identity.");
+    }
+    slots.add(slot);
+    ids.add(id);
+    return { ...readPlayerSnapshot(row), id, lineupSlot: slot };
+  });
+}
+
 function placePlayer(slot: number | null, homeSide: boolean) {
   if (slot !== null && slot >= 1 && slot <= 15) {
     const [homeX, y] = STARTER_COORDINATES[slot - 1] ?? [50, 35];
-    return { x: homeSide ? homeX : 100 - homeX, y, onField: true };
+    // Mirroring the centre spot would put both scrum-halves on the ball.
+    const x = homeX === 50 ? 49 : homeX;
+    return { x: homeSide ? x : 100 - x, y, onField: true };
   }
   const benchIndex = Math.max(0, (slot ?? 16) - 16);
   return { x: homeSide ? 3 : 97, y: 15 + benchIndex * 4, onField: false };
 }
 
 async function listHumanPlayers(managerProfileId: string) {
-  const players: Array<MatchPlayerSnapshot> = [];
-  let page = await client.models.Player.listPlayersByManagerProfileId({
-    managerProfileId,
-    limit: 100,
-  });
-  if (page.errors?.length) {
-    throw new Error(page.errors[0]?.message ?? "Could not load match roster.");
-  }
-  players.push(...page.data.map(readPlayerSnapshot));
-  while (page.nextToken) {
-    page = await client.models.Player.listPlayersByManagerProfileId({
-      managerProfileId,
-      limit: 100,
-      nextToken: page.nextToken,
-    });
-    if (page.errors?.length) {
-      throw new Error(page.errors[0]?.message ?? "Could not load full match roster.");
-    }
-    players.push(...page.data.map(readPlayerSnapshot));
-  }
-  return players;
+  const players = await listAllPages(
+    (nextToken) =>
+      client.models.Player.listPlayersByManagerProfileId({
+        managerProfileId,
+        limit: 100,
+        nextToken,
+      }),
+    "Could not load the complete match roster.",
+  );
+  // Resolve only when creating the session. A retry resumes its saved positions.
+  return effectiveMatchLineup(players.map(lineupPlayer)).map(({ player, lineupSlot }) => ({
+    ...readPlayerSnapshot(player.row),
+    lineupSlot,
+  }));
 }
 
 async function loadTeamSnapshot(
@@ -706,19 +635,7 @@ async function loadTeamSnapshot(
   kit: { jerseyColor: string; shortsColor: string },
 ): Promise<MatchTeamState> {
   const profile = profileById.get(teamId);
-  let roster: Array<MatchPlayerSnapshot> = [];
-  if (rosterIsBot) {
-    const { data: bot, errors } = await client.models.BotTeam.get({ id: teamId });
-    if (errors?.length) {
-      throw new Error(errors[0]?.message ?? "Could not load bot roster.");
-    }
-    const raw = parseStoredJson(bot?.roster);
-    if (Array.isArray(raw)) {
-      roster = raw.filter(isMatchPlayerSource).map(readPlayerSnapshot);
-    }
-  } else {
-    roster = await listHumanPlayers(teamId);
-  }
+  const roster = rosterIsBot ? await loadBotRoster(teamId) : await listHumanPlayers(teamId);
   return {
     teamId,
     teamName,
@@ -738,38 +655,45 @@ async function loadTeamSnapshot(
     // Future engine integration: load persisted manager focus/strategy/triggers here.
     // These are client-only today and must become server-owned match inputs.
     managerStrategy: [],
-    players: roster.map((player) => {
-      const slot = typeof player.lineupSlot === "number" ? player.lineupSlot : null;
-      return {
-        playerId: String(player.id ?? ""),
-        name: String(player.name ?? "Player"),
-        status: String(player.status ?? "active"),
-        positionGroup: String(player.positionGroup ?? ""),
-        lineupSlot: slot,
-        attributes: {
-          constitution: player.constitution,
-          height: player.height,
-          strength: player.strength,
-          speed: player.speed,
-          agility: player.agility,
-          stamina: player.stamina,
-          handling: player.handling,
-          tackling: player.tackling,
-          rucking: player.rucking,
-          kicking: player.kicking,
-          vision: player.vision,
-          composure: player.composure,
-          discipline: player.discipline,
-          aggression: player.aggression,
-          energy: player.energy,
-          morale: player.morale,
-          managerAttunement: player.managerAttunement,
-          playerSynergies: parseStoredJson(player.playerSynergies),
-        },
-        position: placePlayer(slot, homeSide),
-      };
-    }),
+    players: placeRoster(roster, homeSide),
   };
+}
+
+function placeRoster(
+  roster: Array<MatchPlayerSnapshot>,
+  homeSide: boolean,
+): Array<MatchPlayerState> {
+  return roster.map((player) => {
+    const slot = typeof player.lineupSlot === "number" ? player.lineupSlot : null;
+    return {
+      playerId: String(player.id ?? ""),
+      name: String(player.name ?? "Player"),
+      status: String(player.status ?? "active"),
+      positionGroup: String(player.positionGroup ?? ""),
+      lineupSlot: slot,
+      attributes: {
+        constitution: player.constitution,
+        height: player.height,
+        strength: player.strength,
+        speed: player.speed,
+        agility: player.agility,
+        stamina: player.stamina,
+        handling: player.handling,
+        tackling: player.tackling,
+        rucking: player.rucking,
+        kicking: player.kicking,
+        vision: player.vision,
+        composure: player.composure,
+        discipline: player.discipline,
+        aggression: player.aggression,
+        energy: player.energy,
+        morale: player.morale,
+        managerAttunement: player.managerAttunement,
+        playerSynergies: parseStoredJson(player.playerSynergies),
+      },
+      position: placePlayer(slot, homeSide),
+    };
+  });
 }
 
 async function publishMatchEvent(
@@ -793,43 +717,14 @@ async function publishMatchEvent(
     owners,
     expiresAt,
   });
-  if (created.errors?.length) {
+  if (created.errors?.length || !created.data) {
     const recovered = await client.models.MatchLiveEvent.get({ id });
-    if (recovered.errors?.length || !recovered.data) {
-      throw new Error(created.errors[0]?.message ?? "Could not publish match event.");
-    }
-  }
-}
-
-async function createHistory(match: Schema["Match"]["type"], teamId: string, isHome: boolean) {
-  const opponentName = isHome ? String(match.awayTeamName) : String(match.homeTeamName);
-  const teamName = isHome ? String(match.homeTeamName) : String(match.awayTeamName);
-  const score = isHome ? Number(match.homeScore) : Number(match.awayScore);
-  const opponentScore = isHome ? Number(match.awayScore) : Number(match.homeScore);
-  const id = `history-${safeId(String(match.id))}-${safeId(teamId)}`;
-  const created = await client.models.MatchHistory.create({
-    id,
-    matchHistoryPartition: "GLOBAL",
-    managerProfileId: teamId,
-    seasonMonth: String(match.seasonMonth),
-    competitionType: String(match.competitionType),
-    division: match.competitionType === "league" ? match.division : null,
-    cupLevel: match.cupLevel,
-    cupRound: match.cupRound,
-    matchDateGmt: String(match.matchDateGmt),
-    matchTimeGmt: String(match.matchTimeGmt ?? "19:00"),
-    teamName,
-    opponentTeamName: opponentName,
-    isHome,
-    teamScore: score,
-    opponentScore,
-    opponentIsBot: Boolean(isHome ? match.awayIsBot : match.homeIsBot),
-    expiresAt: monthExpiryEpoch(String(match.seasonMonth)),
-  });
-  if (created.errors?.length) {
-    const recovered = await client.models.MatchHistory.get({ id });
-    if (recovered.errors?.length || !recovered.data) {
-      throw new Error(created.errors[0]?.message ?? "Could not persist match history.");
+    if (
+      recovered.errors?.length ||
+      recovered.data?.matchId !== matchId ||
+      recovered.data.sequence !== sequence
+    ) {
+      throw new Error(created.errors?.[0]?.message ?? "Could not publish match event.");
     }
   }
 }
@@ -918,41 +813,49 @@ async function settleChallengeRanking(match: Schema["Match"]["type"]) {
       if (
         typeof challengerRank !== "number" ||
         typeof opponentRank !== "number" ||
+        !Number.isSafeInteger(challengerRank) ||
+        challengerRank < 1 ||
+        !Number.isSafeInteger(opponentRank) ||
+        opponentRank < 1 ||
         challengerRank === opponentRank
       ) {
         throw new Error("Challenge teams do not have distinct global ranking positions.");
       }
 
-      actions.push(
-        {
-          Update: {
-            TableName: rankingTableName,
-            Key: { id: { S: challengerTeamId } },
-            UpdateExpression: "SET #ranking = :newRank, #delta = :delta",
-            ConditionExpression: "#ranking = :oldRank",
-            ExpressionAttributeNames: { "#ranking": "ranking", "#delta": "delta" },
-            ExpressionAttributeValues: {
-              ":oldRank": { N: String(challengerRank) },
-              ":newRank": { N: String(opponentRank) },
-              ":delta": { N: String(challengerRank - opponentRank) },
+      // A legacy claim or a changed ranking must never move a winning
+      // challenger down. Record the settlement even when no swap is due.
+      if (isHigherRank(opponentRank, challengerRank)) {
+        actions.push(
+          {
+            Update: {
+              TableName: rankingTableName,
+              Key: { id: { S: challengerTeamId } },
+              UpdateExpression: "SET #ranking = :newRank, #delta = :delta",
+              ConditionExpression: "#ranking = :oldRank",
+              ExpressionAttributeNames: { "#ranking": "ranking", "#delta": "delta" },
+              ExpressionAttributeValues: {
+                ":oldRank": { N: String(challengerRank) },
+                ":newRank": { N: String(opponentRank) },
+                ":delta": { N: String(challengerRank - opponentRank) },
+              },
             },
           },
-        },
-        {
-          Update: {
-            TableName: rankingTableName,
-            Key: { id: { S: opponentTeamId } },
-            UpdateExpression: "SET #ranking = :newRank, #delta = :delta",
-            ConditionExpression: "#ranking = :oldRank",
-            ExpressionAttributeNames: { "#ranking": "ranking", "#delta": "delta" },
-            ExpressionAttributeValues: {
-              ":oldRank": { N: String(opponentRank) },
-              ":newRank": { N: String(challengerRank) },
-              ":delta": { N: String(opponentRank - challengerRank) },
+          {
+            Update: {
+              TableName: rankingTableName,
+              Key: { id: { S: opponentTeamId } },
+              UpdateExpression: "SET #ranking = :newRank, #delta = :delta",
+              ConditionExpression: "#ranking = :oldRank",
+              ExpressionAttributeNames: { "#ranking": "ranking", "#delta": "delta" },
+              ExpressionAttributeValues: {
+                ":oldRank": { N: String(opponentRank) },
+                ":newRank": { N: String(challengerRank) },
+                ":delta": { N: String(opponentRank - challengerRank) },
+              },
             },
           },
-        },
-      );
+        );
+      }
     }
 
     actions.push({
@@ -960,7 +863,7 @@ async function settleChallengeRanking(match: Schema["Match"]["type"]) {
         TableName: sessionTableName,
         Key: { id: { S: String(match.id) } },
         UpdateExpression: "SET #settledAt = :settledAt",
-        ConditionExpression: "attribute_not_exists(#settledAt)",
+        ConditionExpression: "attribute_exists(id) AND attribute_not_exists(#settledAt)",
         ExpressionAttributeNames: { "#settledAt": "challengeRankingSettledAtIso" },
         ExpressionAttributeValues: { ":settledAt": { S: nowIso } },
       },
@@ -1109,29 +1012,200 @@ async function finalizeAdHocClaim(match: Schema["Match"]["type"]) {
   throw new Error("Could not mark the friendly claim complete after concurrent updates.");
 }
 
+async function settleParticipant(
+  matchId: string,
+  managerProfileId: string,
+  trigger: "pre-match" | "post-match",
+) {
+  const result = await lambdaClient.send(
+    new InvokeCommand({
+      FunctionName: env.DAILY_NEGLECT_DECAY_FUNCTION_NAME,
+      InvocationType: "RequestResponse",
+      Payload: new TextEncoder().encode(JSON.stringify({ managerProfileId, trigger, matchId })),
+    }),
+  );
+  if (result.FunctionError || result.StatusCode !== 200) {
+    throw new Error(`Daily settlement failed (${trigger}).`);
+  }
+}
+
+type Match = Schema["Match"]["type"];
+type ScoredMatch = Match & { homeScore: number; awayScore: number };
+
+function postMatchFailure(cause: unknown) {
+  const error = new Error("Could not finish post-match processing.", { cause });
+  error.name = POST_MATCH_RETRY_ERROR;
+  return error;
+}
+
+async function loadParticipants(teamIds: Array<string>) {
+  const profiles = await Promise.all(teamIds.map((id) => client.models.ManagerProfile.get({ id })));
+  const error = profiles.find((result) => result.errors?.length)?.errors?.[0];
+  if (error) {
+    throw new Error(error.message ?? "Could not load match participants.");
+  }
+  const owners = profiles.flatMap((result) =>
+    result.data?.owner ? [String(result.data.owner)] : [],
+  );
+  return { profiles, owners };
+}
+
+async function closeSession(
+  match: ScoredMatch,
+  owners: Array<string>,
+  expiresAt: number,
+  checkpoint?: {
+    homeTries: number;
+    awayTries: number;
+    tryWinnersJson: string;
+    currentStateJson: string;
+  },
+) {
+  const completedAtIso = match.status === "completed" ? match.updatedAt : new Date().toISOString();
+  await publishMatchEvent(
+    match.id,
+    4,
+    "completed",
+    {
+      matchId: match.id,
+      homeScore: match.homeScore,
+      awayScore: match.awayScore,
+      homeTeamName: String(match.homeTeamName),
+      awayTeamName: String(match.awayTeamName),
+      completedAtIso,
+    },
+    owners,
+    expiresAt,
+  );
+  const result = await client.models.MatchSession.update({
+    id: match.id,
+    ...checkpoint,
+    status: "completed",
+    eventSequence: 4,
+    completedAtIso,
+    engineLeaseUntilEpochSeconds: 0,
+    expiresAt,
+  });
+  if (result.errors?.length || result.data?.status !== "completed") {
+    throw new Error(result.errors?.[0]?.message ?? "Could not mark match session complete.");
+  }
+}
+
+async function recoverFullTime(match: Match, teamIds: Array<string>) {
+  const session = await client.models.MatchSession.get({ id: match.id });
+  if (session.errors?.length) {
+    throw new Error("Could not check the full-time notification.", { cause: session.errors });
+  }
+  // Never recreate an expired session or replay simulation, claims or rankings.
+  if (!session.data || session.data.status === "completed") {
+    return;
+  }
+  const { homeScore, awayScore } = match;
+  if (typeof homeScore !== "number" || typeof awayScore !== "number") {
+    throw new Error("The completed match has no saved score.");
+  }
+  const { owners } = await loadParticipants(teamIds);
+  // The final try checkpoint is already stored. Repair just the terminal event
+  // and status, using the same event key as the original worker.
+  await closeSession(
+    { ...match, homeScore, awayScore },
+    owners,
+    Number(
+      match.expiresAt ?? session.data.expiresAt ?? monthExpiryEpoch(String(match.seasonMonth)),
+    ),
+  );
+}
+
+async function notifyCompetition(match: Match) {
+  const variable =
+    match.competitionType === "league"
+      ? "RESULT_STANDINGS_FUNCTION"
+      : match.competitionType === "cup" && match.cupRound !== 4
+        ? "RESULT_CUP_FUNCTION"
+        : null;
+  if (!variable || match.seasonMonth !== new Date().toISOString().slice(0, 7)) {
+    return;
+  }
+  const target = process.env[variable];
+  if (!target) {
+    throw new Error("Missing competition result destination.");
+  }
+  // Send only the key and day. The receiving worker verifies the persisted
+  // result and all other fixtures before it can update a table or draw.
+  const response = await lambdaClient.send(
+    new InvokeCommand({
+      FunctionName: target,
+      InvocationType: "Event",
+      Payload: new TextEncoder().encode(
+        JSON.stringify({ result: { id: match.id, day: match.matchDateGmt } }),
+      ),
+    }),
+  );
+  if (response.StatusCode !== 202) {
+    throw new Error("Competition result could not be queued.");
+  }
+}
+
+async function finishMatch(match: Match, teamIds: Array<string>, notify: () => Promise<void>) {
+  // The fixture result is committed. A failed notification or participant must
+  // not prevent the other club from completing its own idempotent daily work.
+  const results = await Promise.allSettled([
+    notify(),
+    notifyCompetition(match).catch(() => {
+      // This work has an independent, scheduled fallback. Never replay a
+      // match or block its terminal event because the early pass was missed.
+      console.error("Competition notification failed. Scheduled reconciliation remains due.");
+    }),
+    ...(isEarlyMatch(match) ? teamIds : []).flatMap((id) =>
+      isHumanParticipant(match, id) ? [settleParticipant(match.id, id, "post-match")] : [],
+    ),
+  ]);
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) {
+    throw postMatchFailure(failure.reason);
+  }
+}
+
 export const handler = async (event: MatchEvent) => {
   const matchId = extractMatchId(event);
-  const { data: match, errors: matchErrors } = await client.models.Match.get({ id: matchId });
+  const { data: match, errors: matchErrors } = await client.models.Match.get({ id: matchId }).catch(
+    (error: unknown) => {
+      throw postMatchFailure(error);
+    },
+  );
   if (matchErrors?.length) {
-    throw new Error(matchErrors[0]?.message ?? "Could not load match.");
+    throw postMatchFailure(matchErrors);
   }
   if (!match) {
     return { matchId, status: "not_found" };
   }
+  if (event.finalizeOnly && match.status !== "completed") {
+    throw postMatchFailure(new Error("Waiting for the committed result."));
+  }
 
+  // Only the dispatcher or an atomic ad hoc claim may open a game.
+  if (match.status !== "live" && match.status !== "completed") {
+    return { matchId, status: "not_started" };
+  }
   const homeTeamId = String(match.homeTeamId);
   const awayTeamId = String(match.awayTeamId);
   const teamIds = [...new Set([homeTeamId, awayTeamId])];
-  const profileResults = await Promise.all(
-    teamIds.map((id) => client.models.ManagerProfile.get({ id })),
-  );
-  const profileError = profileResults.find((result) => result.errors?.length)?.errors?.[0];
-  if (profileError) {
-    throw new Error(profileError.message ?? "Could not load match participants.");
+  if (match.status === "completed") {
+    if (match.competitionType === "cup") {
+      requireScore(match);
+    }
+    // The score transaction also released both clubs. Never reopen the engine
+    // or settle the outgoing slot again, even if the session still says live.
+    await finishMatch(match, teamIds, () => recoverFullTime(match, teamIds));
+    return { matchId, status: "completed" };
   }
-  const owners = profileResults.flatMap((result) =>
-    result.data?.owner ? [String(result.data.owner)] : [],
-  );
+  if (isLateAdHocMatch(match)) {
+    // Admission has reserved both teams. Wait for both daily journals before
+    // reading chemistry or players, even when resuming an interrupted start.
+    const humanIds = teamIds.filter((id) => isHumanParticipant(match, id));
+    await Promise.all(humanIds.map((id) => settleParticipant(matchId, id, "pre-match")));
+  }
+  const { profiles: profileResults, owners } = await loadParticipants(teamIds);
   const profileById = new Map(
     profileResults.flatMap((result) =>
       result.data
@@ -1187,7 +1261,9 @@ export const handler = async (event: MatchEvent) => {
   const awayProfile = profileById.get(awayTeamId);
   const homeKit = matchKit(homeBotControlled, homeProfile);
   const awayKit = matchKit(awayBotControlled, awayProfile);
-  const initialState = {
+  const homeBotRoster = Boolean(match.homeIsBot) && !homeProfile;
+  const awayBotRoster = Boolean(match.awayIsBot) && !awayProfile;
+  const buildInitialState = async (): Promise<MatchInitialState> => ({
     matchId,
     field: { length: 100, width: 70, unit: "relative-units" },
     ball: { x: 50, y: 35, carrierTeamId: null },
@@ -1197,7 +1273,7 @@ export const handler = async (event: MatchEvent) => {
       await loadTeamSnapshot(
         homeTeamId,
         String(match.homeTeamName),
-        Boolean(match.homeIsBot) && !profileById.has(homeTeamId),
+        homeBotRoster,
         homeBotControlled,
         true,
         profileById,
@@ -1206,44 +1282,46 @@ export const handler = async (event: MatchEvent) => {
       await loadTeamSnapshot(
         awayTeamId,
         String(match.awayTeamName),
-        Boolean(match.awayIsBot) && !profileById.has(awayTeamId),
+        awayBotRoster,
         awayBotControlled,
         false,
         profileById,
         awayKit,
       ),
     ],
-  };
+  });
   const startIso = String(match.liveStartedAtIso ?? new Date().toISOString());
-  if (
-    match.status !== "completed" &&
-    (match.status !== "live" ||
-      Boolean(match.homeIsBot) !== homeBotControlled ||
-      Boolean(match.awayIsBot) !== awayBotControlled)
-  ) {
-    const started = await client.models.Match.update({
-      id: matchId,
-      status: "live",
-      liveStartedAtIso: startIso,
-      homeIsBot: homeBotControlled,
-      awayIsBot: awayBotControlled,
-    });
-    if (started.errors?.length) {
-      throw new Error(started.errors[0]?.message ?? "Could not start match.");
-    }
-  }
-
   const plannedWinners = deterministicTryWinners(matchId, homeTeamId, awayTeamId);
-  const session = await getOrCreateSession(matchId, startIso, plannedWinners, initialState);
+  const session = await getOrCreateSession(matchId, startIso, plannedWinners, buildInitialState);
   if (session.status === "completed") {
+    if (isEarlyMatch(match)) {
+      // The fixture read preceded the terminal session update. Re-read it on
+      // retry so settlement only uses the confirmed, completed fixture.
+      throw postMatchFailure(new Error("Waiting for the completed fixture."));
+    }
     return { matchId, status: "completed" };
   }
   const engineLeaseToken = await acquireEngineLease(matchId);
   if (!engineLeaseToken) {
     return { matchId, status: "already_running" };
   }
-  const liveState = parseCurrentMatchState(session.currentStateJson, initialState);
-  if (!session.currentStateJson) {
+  const checkpoint = parseCurrentMatchState(session.currentStateJson, matchId);
+  const liveState = checkpoint ?? (await buildInitialState());
+  let initialize = !checkpoint;
+  // Old sessions stored every generated bot player with an empty identity and
+  // no slot. Repair only that team's players, never replay a valid kickoff.
+  for (const team of liveState.teams) {
+    const home = team.teamId === homeTeamId;
+    const generated = home ? homeBotRoster : team.teamId === awayTeamId && awayBotRoster;
+    if (
+      generated &&
+      team.players.every((player) => player.playerId === "" && player.lineupSlot === null)
+    ) {
+      team.players = placeRoster(await loadBotRoster(team.teamId), home);
+      initialize = true;
+    }
+  }
+  if (initialize) {
     const initialized = await client.models.MatchSession.update({
       id: matchId,
       currentStateJson: JSON.stringify(liveState),
@@ -1252,7 +1330,11 @@ export const handler = async (event: MatchEvent) => {
       throw new Error(initialized.errors[0]?.message ?? "Could not initialize live match state.");
     }
   }
-  const commandInbox = createMatchCommandInbox(matchId);
+  const commandInbox = createMatchCommandInbox(
+    client,
+    matchId,
+    !homeBotControlled || !awayBotControlled,
+  );
   try {
     await commandInbox.loadBacklog();
     const parsedWinners: unknown = JSON.parse(String(session.tryWinnersJson ?? "[]")) as unknown;
@@ -1345,29 +1427,15 @@ export const handler = async (event: MatchEvent) => {
     }
 
     await listenUntil(commandInbox, startMs + 240_000, liveState);
-    const homeScore = homeTries * 5;
-    const awayScore = awayTries * 5;
-    const completed = await client.models.Match.update({
-      id: matchId,
-      homeScore,
-      awayScore,
-      homeIsBot: homeBotControlled,
-      awayIsBot: awayBotControlled,
+    // A valid three-try plan always has a winner. In the full engine, keep
+    // a tied Cup match live past regulation until either side scores, then
+    // finalize immediately. Reject invalid checkpoints before any final writes.
+    const { homeScore, awayScore } = requireScore({
+      competitionType: match.competitionType,
       status: "completed",
-      expiresAt: expiry,
+      homeScore: homeTries * 5,
+      awayScore: awayTries * 5,
     });
-    if (completed.errors?.length) {
-      const recovered = await client.models.Match.get({ id: matchId });
-      if (
-        recovered.errors?.length ||
-        recovered.data?.status !== "completed" ||
-        recovered.data.homeScore !== homeScore ||
-        recovered.data.awayScore !== awayScore
-      ) {
-        throw new Error(completed.errors[0]?.message ?? "Could not finalize match result.");
-      }
-    }
-
     const finalMatch = {
       ...match,
       homeScore,
@@ -1398,61 +1466,32 @@ export const handler = async (event: MatchEvent) => {
       }
     }
     for (const teamId of accountTeamIds) {
-      await createHistory(finalMatch, teamId, teamId === homeTeamId);
+      await saveMatchHistory(client, teamId, finalMatch);
     }
     await finalizeAdHocClaim(finalMatch);
     await settleChallengeRanking(finalMatch);
-    await publishMatchEvent(
-      matchId,
-      4,
-      "completed",
-      {
-        matchId,
+    // Keep the game live and resumable until the claim and ranking have settled.
+    try {
+      await completeMatch({ id: matchId, homeTeamId, awayTeamId }, accountTeamIds, {
         homeScore,
         awayScore,
-        homeTeamName: String(match.homeTeamName),
-        awayTeamName: String(match.awayTeamName),
-        completedAtIso: new Date().toISOString(),
-      },
-      owners,
-      expiry,
-    );
-    const sessionUpdated = await client.models.MatchSession.update({
-      id: matchId,
-      status: "completed",
-      homeTries,
-      awayTries,
-      eventSequence: 4,
-      tryWinnersJson: JSON.stringify(winners),
-      currentStateJson: JSON.stringify(liveState),
-      completedAtIso: new Date().toISOString(),
-      engineLeaseUntilEpochSeconds: 0,
-      expiresAt: expiry,
-    });
-    if (sessionUpdated.errors?.length) {
-      throw new Error(
-        sessionUpdated.errors[0]?.message ?? "Could not mark match session complete.",
-      );
+        homeIsBot: homeBotControlled,
+        awayIsBot: awayBotControlled,
+        expiresAt: expiry,
+      });
+    } catch (error) {
+      // Even the verification read can fail after a successful transaction.
+      // Let the workflow re-read the fixture before attempting any further work.
+      throw postMatchFailure(error);
     }
-
-    // Keep the existing settlement timing: pre-16:00 matches settle both human
-    // teams immediately after full time; the daily job handles later matches.
-    if (String(match.matchTimeGmt ?? "19:00") < "16:00") {
-      for (const teamId of accountTeamIds) {
-        const settlement = await lambdaClient.send(
-          new InvokeCommand({
-            FunctionName: env.DAILY_NEGLECT_DECAY_FUNCTION_NAME,
-            InvocationType: "RequestResponse",
-            Payload: new TextEncoder().encode(
-              JSON.stringify({ managerProfileId: teamId, trigger: "post-match", matchId }),
-            ),
-          }),
-        );
-        if (settlement.FunctionError) {
-          throw new Error(`Post-match settlement failed for ${teamId}.`);
-        }
-      }
-    }
+    const notify = () =>
+      closeSession(finalMatch, owners, expiry, {
+        homeTries,
+        awayTries,
+        tryWinnersJson: JSON.stringify(winners),
+        currentStateJson: JSON.stringify(liveState),
+      });
+    await finishMatch(finalMatch, accountTeamIds, notify);
 
     return { matchId, status: "completed", homeScore, awayScore };
   } finally {

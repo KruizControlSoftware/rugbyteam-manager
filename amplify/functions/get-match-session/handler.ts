@@ -1,3 +1,8 @@
+import { latestTactics, SavedTacticSchema } from "@rugbyteam-manager/schemas/match-tactics";
+import type { SavedTactic } from "@rugbyteam-manager/schemas/match-tactics";
+import { instructionVersion, savedTactic } from "../shared/match-tactics";
+import { listPages } from "../shared/list-all-pages";
+import { matchSubject, ownsTeam } from "../shared/match-identity";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -47,11 +52,112 @@ function readKitSnapshot(
   return kitByTeamId;
 }
 
-export const handler: Schema["getActiveMatchSession"]["functionHandler"] = async (event) => {
-  const identity = event.identity;
-  if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
-    throw new Error("Unauthorized");
+const privateSnapshot = z.object({
+  matchId: z.string(),
+  teams: z.array(
+    z.object({
+      teamId: z.string(),
+      managerStrategy: z.array(z.unknown()).optional(),
+    }),
+  ),
+});
+
+function checkpointTactics(value: unknown, matchId: string, managerProfileId: string) {
+  try {
+    const snapshot = privateSnapshot.safeParse(
+      typeof value === "string" ? JSON.parse(value) : value,
+    );
+    if (!snapshot.success || snapshot.data.matchId !== matchId) {
+      return [];
+    }
+    const team = snapshot.data.teams.find((item) => item.teamId === managerProfileId);
+    return (team?.managerStrategy ?? []).flatMap((entry) => {
+      const parsed = SavedTacticSchema.safeParse(entry);
+      return parsed.success ? [parsed.data] : [];
+    });
+  } catch {
+    return [];
   }
+}
+
+// A manager can reconnect after a successful write but before the worker's
+// next checkpoint. Read only their accepted settings, never return command rows.
+async function acceptedTactics(
+  matchId: string,
+  managerProfileId: string,
+  checkpoint: Array<SavedTactic>,
+) {
+  let latest = checkpoint;
+  for await (const rows of listPages(
+    (nextToken) =>
+      client.models.MatchCommand.listMatchCommandsByMatchAndTime(
+        {
+          matchId,
+          nextToken,
+          limit: 100,
+          filter: { managerProfileId: { eq: managerProfileId }, commandType: { eq: "strategy" } },
+        },
+        {
+          selectionSet: [
+            "id",
+            "matchId",
+            "managerProfileId",
+            "commandType",
+            "submittedAtIso",
+            "payload",
+          ],
+        },
+      ),
+    "Could not reconnect to the team's tactical settings.",
+  )) {
+    for (const row of rows) {
+      if (
+        row.matchId !== matchId ||
+        row.managerProfileId !== managerProfileId ||
+        row.commandType !== "strategy"
+      ) {
+        continue;
+      }
+      const setting = savedTactic(row.payload, instructionVersion(row.id, row.submittedAtIso));
+      if (setting) {
+        latest = latestTactics(latest, [setting]);
+      }
+    }
+  }
+  return latest;
+}
+
+// The simulator keeps its full try plan for deterministic recovery. Only
+// include events already published, even when reconnecting mid-match.
+function publishedTries(raw: unknown, sequence: number, home: string, away: string) {
+  if (
+    typeof raw !== "string" ||
+    !raw ||
+    !Number.isSafeInteger(sequence) ||
+    sequence < 1 ||
+    sequence > 4
+  ) {
+    return "[]";
+  }
+  try {
+    const plan: unknown = JSON.parse(raw);
+    if (Array.isArray(plan)) {
+      const tries: Array<unknown> = plan.slice(0, Math.min(3, sequence));
+      if (tries.every((id) => id === home || id === away)) {
+        return JSON.stringify(tries);
+      }
+    }
+  } catch {
+    // Keep the checkpoint scores available if legacy commentary is unreadable.
+  }
+  return "[]";
+}
+
+export async function handler(event: {
+  arguments: Parameters<Schema["getActiveMatchSession"]["functionHandler"]>[0]["arguments"];
+  identity?: unknown;
+}) {
+  const subject = matchSubject(event.identity);
   const matchId = String(event.arguments.matchId ?? "");
   const managerProfileId = String(event.arguments.managerProfileId ?? "");
   const [matchResult, profileResult, sessionResult] = await Promise.all([
@@ -67,14 +173,28 @@ export const handler: Schema["getActiveMatchSession"]["functionHandler"] = async
   if (
     !match ||
     !profile ||
-    !(
-      profile.owner === identity.sub || String(profile.owner ?? "").startsWith(`${identity.sub}::`)
-    ) ||
+    !ownsTeam(subject, profile.owner) ||
     (match.homeTeamId !== managerProfileId && match.awayTeamId !== managerProfileId)
   ) {
     throw new Error("Not authorized to view this match.");
   }
-  const snapshottedKits = readKitSnapshot(sessionResult.data?.initialStateJson);
+  const session = sessionResult.data;
+  const eventSequence = Number(session?.eventSequence ?? 0);
+  const botControlled = match.homeTeamId === managerProfileId ? match.homeIsBot : match.awayIsBot;
+  const canManage = !botControlled && !profile.deletionDate && !profile.deletionStartedAt;
+  let managerStrategy = canManage
+    ? checkpointTactics(session?.currentStateJson, matchId, managerProfileId)
+    : [];
+  let tacticsAvailable = true;
+  if (canManage && match.status === "live" && session?.status !== "completed") {
+    try {
+      managerStrategy = await acceptedTactics(matchId, managerProfileId, managerStrategy);
+    } catch {
+      // Preserve the scoreboard, kits and last complete checkpoint if a page fails.
+      tacticsAvailable = false;
+    }
+  }
+  const snapshottedKits = readKitSnapshot(session?.initialStateJson);
   let homeKit = snapshottedKits.get(String(match.homeTeamId));
   let awayKit = snapshottedKits.get(String(match.awayTeamId));
   if (!homeKit || !awayKit) {
@@ -109,13 +229,20 @@ export const handler: Schema["getActiveMatchSession"]["functionHandler"] = async
   }
   return {
     matchId,
-    status: String(sessionResult.data?.status ?? match.status ?? "scheduled"),
-    startedAtIso: String(sessionResult.data?.startedAtIso ?? match.liveStartedAtIso ?? ""),
-    completedAtIso: sessionResult.data?.completedAtIso ?? null,
-    homeTries: Number(sessionResult.data?.homeTries ?? 0),
-    awayTries: Number(sessionResult.data?.awayTries ?? 0),
-    eventSequence: Number(sessionResult.data?.eventSequence ?? 0),
-    winners: String(sessionResult.data?.tryWinnersJson ?? "[]"),
+    status: match.status === "completed" ? "completed" : (session?.status ?? match.status),
+    startedAtIso: String(session?.startedAtIso ?? match.liveStartedAtIso ?? ""),
+    completedAtIso: session?.completedAtIso ?? null,
+    homeTries: Number(session?.homeTries ?? 0),
+    awayTries: Number(session?.awayTries ?? 0),
+    eventSequence,
+    managerStrategy,
+    tacticsAvailable,
+    winners: publishedTries(
+      session?.tryWinnersJson,
+      eventSequence,
+      String(match.homeTeamId),
+      String(match.awayTeamId),
+    ),
     match: {
       homeTeamId: match.homeTeamId,
       homeTeamName: match.homeTeamName,
@@ -130,4 +257,4 @@ export const handler: Schema["getActiveMatchSession"]["functionHandler"] = async
       awayShortsColor: awayKit.shortsColor,
     },
   };
-};
+}

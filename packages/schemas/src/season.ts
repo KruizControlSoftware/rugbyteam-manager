@@ -5,6 +5,8 @@ import type { PositionGroup } from "./player.ts";
 
 export const TEAMS_PER_LEAGUE = 11;
 export const TEAMS_PER_CUP = 16;
+// Keep the last GMT date together when a match history page reaches this size.
+export const MATCH_HISTORY_PAGE_SIZE = 25;
 export const DEFAULT_MATCH_TIME_GMT = "19:00";
 export const SUNDAY_CUP_BUFFER_MS = 15 * 60_000;
 
@@ -44,6 +46,16 @@ export const MatchTimeGmtSchema = z
   .string()
   .regex(/^([01]\d|2[0-3]):00$/)
   .default(DEFAULT_MATCH_TIME_GMT);
+
+// Monday through Saturday changes start next Monday. On Sunday the new week
+// is already locked, so the change waits until the Monday after that.
+export function kickoffChangeDate(now = new Date()) {
+  return new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 8 - now.getUTCDay()),
+  )
+    .toISOString()
+    .slice(0, 10);
+}
 
 export const ScheduledMatchFixtureSchema = z
   .object({
@@ -467,7 +479,11 @@ export function generateCupOpeningRound(params: {
   firstCupDateGmt: string;
 }): Array<ScheduledMatchFixture> {
   const { seasonMonth, cupLevel, teams16, firstCupDateGmt } = params;
-  const randomized = shuffleArray(teams16);
+  // Names and preferred times may change between attempts at a partial draw.
+  const entries = new Map(teams16.map((team) => [team.id, team]));
+  const randomized = shuffleArray([...entries.keys()].sort(), seasonMonth + ":" + cupLevel).map(
+    (id) => entries.get(id),
+  );
   const fixtures: Array<ScheduledMatchFixture> = [];
 
   for (let i = 0; i < randomized.length; i += 2) {
@@ -612,80 +628,6 @@ export function hasRemainingSeasonDates(
 ): boolean {
   const { championshipDates, cupDates } = getSeasonCalendarDates(year, month1To12);
   return [...championshipDates, ...cupDates].some((date) => date >= todayGmtDate);
-}
-
-export function pickHighestPlacedBotId(params: {
-  botIds: ReadonlyArray<string>;
-  completedLeagueMatches: ReadonlyArray<{
-    homeTeamId: string;
-    awayTeamId: string;
-    homeScore: number | null;
-    awayScore: number | null;
-    status: string | null;
-  }>;
-}): string | undefined {
-  const { botIds, completedLeagueMatches } = params;
-  if (botIds.length === 0) {
-    return undefined;
-  }
-  if (botIds.length === 1) {
-    return botIds[0];
-  }
-
-  const stats = new Map<string, { points: number; diff: number; scored: number }>();
-  for (const id of botIds) {
-    stats.set(id, { points: 0, diff: 0, scored: 0 });
-  }
-
-  for (const m of completedLeagueMatches) {
-    if (m.status !== "completed") {
-      continue;
-    }
-    if (typeof m.homeScore !== "number" || typeof m.awayScore !== "number") {
-      continue;
-    }
-
-    const home = stats.get(m.homeTeamId);
-    const away = stats.get(m.awayTeamId);
-
-    if (home) {
-      home.diff += m.homeScore - m.awayScore;
-      home.scored += m.homeScore;
-      if (m.homeScore > m.awayScore) {
-        home.points += 4;
-      } else if (m.homeScore === m.awayScore) {
-        home.points += 2;
-      } else if (m.awayScore - m.homeScore <= 7) {
-        home.points += 1;
-      }
-    }
-
-    if (away) {
-      away.diff += m.awayScore - m.homeScore;
-      away.scored += m.awayScore;
-      if (m.awayScore > m.homeScore) {
-        away.points += 4;
-      } else if (m.awayScore === m.homeScore) {
-        away.points += 2;
-      } else if (m.homeScore - m.awayScore <= 7) {
-        away.points += 1;
-      }
-    }
-  }
-
-  const ranked = [...botIds].sort((a, b) => {
-    const sa = stats.get(a) ?? { points: 0, diff: 0, scored: 0 };
-    const sb = stats.get(b) ?? { points: 0, diff: 0, scored: 0 };
-    if (sb.points !== sa.points) {
-      return sb.points - sa.points;
-    }
-    if (sb.diff !== sa.diff) {
-      return sb.diff - sa.diff;
-    }
-    return sb.scored - sa.scored;
-  });
-
-  return ranked[0];
 }
 
 //  Temporary to facilitate testing of the daily, weekly and monthly cycles

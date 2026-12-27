@@ -1,3 +1,4 @@
+import { clubScope } from "@/lib/manager-data";
 import { assertServiceResult } from "@/lib/manager-data";
 import { useOnboardingGuard } from "@/lib/use-onboarding-guard";
 import { RatingValue } from "@/components/ui/rating";
@@ -46,6 +47,7 @@ const SKILL_GROUPS: ReadonlyArray<{
 ];
 
 export const Route = createFileRoute("/_authenticated/onboarding-chemistry")({
+  gcTime: 0,
   loader: {
     staleReloadMode: "blocking",
     handler: async ({ context: { profile: rawProfile } }) => {
@@ -64,6 +66,7 @@ export const Route = createFileRoute("/_authenticated/onboarding-chemistry")({
       return {
         profile: {
           id: String(rawProfile.id),
+          createdAt: rawProfile.createdAt,
           teamName: String(rawProfile.teamName),
           savedDraft:
             typeof rawProfile.onboardingPlayerDraft === "string"
@@ -74,16 +77,17 @@ export const Route = createFileRoute("/_authenticated/onboarding-chemistry")({
       };
     },
   },
-  component: OnboardingChemistryPage,
+  component: function ClubEditor() {
+    const { profile } = Route.useLoaderData();
+    return <OnboardingChemistryPage key={clubScope(profile)} />;
+  },
 });
 
 function OnboardingChemistryPage() {
   const { profile, pooledPoints } = Route.useLoaderData();
   const navigate = useNavigate();
 
-  const [draft] = useState(() =>
-    createChemistryDraft(profile.id, profile.savedDraft, pooledPoints),
-  );
+  const [draft] = useState(() => createChemistryDraft(profile, profile.savedDraft, pooledPoints));
   const recover = useRecovery();
   const [skills, setSkills] = useState(draft.skills);
   const [submitted, setSubmitted] = useState(draft.submitted);

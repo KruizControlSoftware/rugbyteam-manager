@@ -52,7 +52,7 @@ function renderDraft(
 
 function renderSquad(players: Array<VirtualPlayer>, savedDraft: string | null) {
   vi.spyOn(Route, "useLoaderData").mockReturnValue({
-    profile: { id: "fixture", teamName: "Test", savedDraft },
+    profile: { id: "fixture", createdAt: "2026-01-01T10:00:00.000Z", teamName: "Test", savedDraft },
     players,
   });
   const Squad = Route.options.component!;

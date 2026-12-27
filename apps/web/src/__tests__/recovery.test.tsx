@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { expect, test, vi } from "vite-plus/test";
 import { classifyFailure, viewRecovery } from "../lib/recovery";
 import { RecoveryDialog } from "../components/RecoveryDialog";
+import { LineupDifferences, OfflineDraftReview } from "../components/OfflineDraftReview";
 import { requireAuthenticatedUser } from "../lib/auth-guard";
 
 // Render the real dialog contents without the browser-only portal.
@@ -19,6 +20,50 @@ vi.mock("@/components/ui/dialog", () => {
     DialogHeader: part,
     DialogFooter: part,
   };
+});
+
+function lineup(first: string, reserve: string) {
+  return JSON.stringify({
+    starters: Object.fromEntries(
+      Array.from({ length: 15 }, (_, i) => [i + 1, i === 0 ? first : null]),
+    ),
+    replacementIds: [reserve],
+  });
+}
+
+test.each([true, false])("offline lineup comparison, compatible squad %s", (compatible) => {
+  const review = {
+    current: lineup("player-a", "player-b"),
+    offline: lineup(compatible ? "player-b" : "player-c", "player-a"),
+    compatible,
+  };
+  const players = new Map([
+    ["player-a", { name: "Aria" }],
+    ["player-b", { name: "Blake" }],
+  ]);
+  const html = renderToStaticMarkup(
+    <OfflineDraftReview title="Matchday Lineup" review={review} resolve={vi.fn()}>
+      <LineupDifferences review={review} players={players} />
+    </OfflineDraftReview>,
+  );
+  expect(html).toContain("Review Offline Changes");
+  expect(html).toContain("Loosehead Prop");
+  expect(html).toContain("Bench 1");
+  expect(html).toContain("Aria");
+  expect(html).toContain("Blake");
+  expect(html).not.toContain("Hooker");
+  expect(html).not.toContain("player-");
+  if (compatible) {
+    expect(html).toContain("Keep current version");
+    expect(html).toContain("Use offline edit");
+    expect(html).toContain("Apply Choice");
+    expect(html).toContain('disabled=""');
+    expect(html).not.toContain('checked=""');
+  } else {
+    expect(html).toContain("Unavailable");
+    expect(html).toContain("Keep Current Lineup");
+    expect(html).not.toContain("Use offline edit");
+  }
 });
 
 test.each(["conflict", "reload", "connection"] as const)("one recovery action for %s", (sync) => {
@@ -47,6 +92,8 @@ test.each([
 
 test.each([
   "The manager profile changed while it was being updated.",
+  "The training schedule was updated elsewhere. Please reload.",
+  "Could not verify the training change. Please reload.",
   "Refresh the opponent list and try again.",
   "Your session changed. Reload before continuing.",
   "The squad has changed.",

@@ -1,3 +1,5 @@
+import { latestTactics } from "@rugbyteam-manager/schemas/match-tactics";
+import type { SavedTactic, TacticId } from "@rugbyteam-manager/schemas/match-tactics";
 import { assertServiceResult } from "@/lib/manager-data";
 import { useDashboardRevision } from "./DashboardRefresh";
 import { useRecovery, useRecoveryPending } from "@/components/RecoveryProvider";
@@ -11,6 +13,8 @@ import {
   matchClock,
   mergeMatchSnapshot,
   readMatchSnapshot,
+  displayedTactics,
+  readTacticReceipt,
   COUNTDOWN_WINDOW_MS,
   LIVE_MATCH_WINDOW_MS,
 } from "@/lib/live-match";
@@ -22,7 +26,7 @@ import type { MatchFlowKind } from "@/components/MatchFlowNotification";
 import type { SeasonMatchItem } from "./SeasonScheduleView";
 
 interface TacticalInstruction {
-  id: string;
+  id: TacticId;
   label: string;
   category: string;
   tooltip: string;
@@ -351,7 +355,7 @@ export function LiveMatchWindow({
   const manual = manualMatch?.id === candidate.id;
   return (
     <MatchSession
-      key={candidate.id}
+      key={JSON.stringify([candidate.id, myTeamId])}
       candidateMatch={candidate}
       myTeamId={myTeamId}
       manual={manual}
@@ -403,14 +407,10 @@ function MatchSession({
   const [matchKitColors, setMatchKitColors] = useState<MatchKitColors>(DEFAULT_MATCH_KIT_COLORS);
   const [commandError, setCommandError] = useState<string | null>(null);
   const [reconnectNonce, setReconnectNonce] = useState(0);
-  const [switches, setSwitches] = useState<Record<string, boolean>>({
-    blitzDefense: false,
-    territoryKick: true,
-    wideTempo: false,
-    pickAndGo: true,
-    jackalContest: false,
-    benchImpact: false,
-  });
+  const [settings, setSettings] = useState<Array<SavedTactic>>([]);
+  const [pending, setPending] = useState<Partial<Record<TacticId, boolean>>>({});
+  const [tacticsReady, setTacticsReady] = useState(false);
+  const switches = displayedTactics(settings, pending);
 
   // Draggable splitter percentages
   const [leftColPct, setLeftColPct] = useState<number>(64);
@@ -473,6 +473,13 @@ function MatchSession({
   // Subscribe when Watch becomes available, before scheduled kick-off.
   const observe = clock.canWatch || (due && !isMatchFinished);
   const readSession = useRef<(() => void) | null>(null);
+  const showTacticFailure = useEffectEvent(() => {
+    if (isModalOpen) {
+      recover(new Error("Could not reconnect to the tactical settings."), () =>
+        setReconnectNonce((value) => value + 1),
+      );
+    }
+  });
   useEffect(() => {
     if (!observe) {
       return;
@@ -480,6 +487,8 @@ function MatchSession({
     let disposed = false;
     let subscription: { unsubscribe: () => void } | undefined;
     let reading = false;
+    let readAgain = false;
+    let stopListening: (() => void) | undefined;
     function interrupted(error: unknown) {
       if (disposed) {
         return;
@@ -489,12 +498,19 @@ function MatchSession({
       }
     }
     async function connect() {
-      const client = await loadAmplifyDataClient();
+      const [client, { onMatchReconnect }] = await Promise.all([
+        loadAmplifyDataClient(),
+        import("@/lib/match-reconnect"),
+      ]);
       if (disposed) {
         return;
       }
       async function refresh() {
-        if (disposed || reading) {
+        if (disposed) {
+          return;
+        }
+        if (reading) {
+          readAgain = true;
           return;
         }
         reading = true;
@@ -507,7 +523,12 @@ function MatchSession({
             return;
           }
           assertServiceResult(errors, "Could not reconnect to the match session.", !!data);
-          const { match, progress: saved } = readMatchSnapshot(data);
+          const { match, progress: saved, tactics, tacticsAvailable } = readMatchSnapshot(data);
+          setSettings((current) => latestTactics(current, tactics));
+          setTacticsReady(tacticsAvailable);
+          if (!tacticsAvailable) {
+            showTacticFailure();
+          }
           setProgress((current) => mergeMatchSnapshot(current, saved));
           setMatchKitColors({
             home: {
@@ -524,6 +545,10 @@ function MatchSession({
           interrupted(error);
         } finally {
           reading = false;
+          if (!disposed && readAgain) {
+            readAgain = false;
+            void refresh();
+          }
         }
       }
       subscription = client.models.MatchLiveEvent.onCreate().subscribe({
@@ -544,12 +569,14 @@ function MatchSession({
         error: () => interrupted(new Error("The live match connection was interrupted.")),
       });
       readSession.current = () => void refresh();
+      stopListening = onMatchReconnect(readSession.current);
       await refresh();
     }
     void connect().catch(interrupted);
     return () => {
       disposed = true;
       readSession.current = null;
+      stopListening?.();
       subscription?.unsubscribe();
     };
   }, [observe, matchId, homeId, myTeamId, reconnectNonce, revision, recover]);
@@ -634,30 +661,37 @@ function MatchSession({
     };
   }, []);
 
-  async function toggleTactic(switchId: string) {
-    const enabled = !switches[switchId];
-    setSwitches((current) => ({ ...current, [switchId]: enabled }));
-    if (started === null || isMatchFinished) {
+  async function toggleTactic(switchId: TacticId) {
+    if (started === null || isMatchFinished || !tacticsReady || pending[switchId] !== undefined) {
       return;
     }
+    const enabled = !switches[switchId];
+    setPending((current) => ({ ...current, [switchId]: enabled }));
+    setCommandError(null);
     try {
       const client = await loadAmplifyDataClient();
+      const commandId = crypto.randomUUID();
       const result = await client.mutations.submitMatchCommand({
         matchId,
         managerProfileId: myTeamId,
-        commandId: crypto.randomUUID(),
+        commandId,
         commandType: "strategy",
         payload: { switchId, enabled },
       });
       assertServiceResult(result.errors, "Could not save this tactic.");
+      const saved = readTacticReceipt(result.data, commandId, switchId);
+      setSettings((current) => latestTactics(current, [saved]));
     } catch (error) {
-      setSwitches((current) =>
-        current[switchId] === enabled ? { ...current, [switchId]: !enabled } : current,
-      );
-      // Reconnect to read the outcome. Never send a second command with a new ID.
+      // Retry reads the outcome of the original request. Never resend a toggle.
       if (!recover(error, () => setReconnectNonce((value) => value + 1))) {
         setCommandError(error instanceof Error ? error.message : "Could not save this tactic.");
       }
+    } finally {
+      setPending((current) => {
+        const next = { ...current };
+        delete next[switchId];
+        return next;
+      });
     }
   }
 
@@ -913,7 +947,13 @@ function MatchSession({
                               role="switch"
                               aria-checked={isOn}
                               aria-label={instr.label}
-                              disabled={started === null || isMatchFinished}
+                              disabled={
+                                started === null ||
+                                isMatchFinished ||
+                                !tacticsReady ||
+                                pending[instr.id] !== undefined
+                              }
+                              aria-busy={pending[instr.id] !== undefined}
                               onClick={() => void toggleTactic(instr.id)}
                               className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
                                 isOn ? "bg-emerald-500" : "bg-slate-700"

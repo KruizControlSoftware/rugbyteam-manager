@@ -1,4 +1,8 @@
-import { POSITION_ATTRIBUTE_PRIORITIES, STARTING_POSITIONS } from "@rugbyteam-manager/schemas";
+import {
+  POSITION_ATTRIBUTE_PRIORITIES,
+  STARTING_POSITIONS,
+  templatePosition,
+} from "@rugbyteam-manager/schemas";
 import type {
   PositionGroup,
   PriorityAttributeKey,
@@ -24,10 +28,6 @@ export function rosterPositions(speciality: PositionGroup | "ALL") {
 export function rosterPosition(player: VirtualPlayer) {
   const position = templatePosition(player);
   return position === null ? "CUSTOM" : String(position);
-}
-
-function templatePosition(player: PlayerTemplateSelection) {
-  return player.templateApplied === false ? null : (player.templatePosition ?? null);
 }
 
 export function rosterPositionOrder(player: VirtualPlayer) {
@@ -126,13 +126,7 @@ export function synergyTeammates(
   });
 }
 
-// A bulk save gives all players the same timestamp. Initial IDs end in a numeric slot.
-type CreatedPlayer = { createdAt: string; id: string };
-export function byCreationOrder(a: CreatedPlayer, b: CreatedPlayer) {
-  return (
-    a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id, "en", { numeric: true })
-  );
-}
+export { autoAssignLineup, byCreationOrder, starterIds } from "@rugbyteam-manager/schemas";
 
 // Preserve creation order within ties. Custom players follow numbered templates.
 export function orderedRoster(players: ReadonlyArray<VirtualPlayer>) {
@@ -145,15 +139,6 @@ export function orderedRoster(players: ReadonlyArray<VirtualPlayer>) {
     (a, b) =>
       Number(a.status === "youth") - Number(b.status === "youth") || position(a) - position(b),
   );
-}
-
-export function starterIds(players: ReadonlyArray<VirtualPlayer>) {
-  const active = players.filter((p) => p.status === "active");
-  const starters = active.filter((p) => p.lineupSlot !== null && p.lineupSlot <= 15);
-  const provisional = active
-    .filter((p) => p.lineupSlot === null)
-    .slice(0, Math.max(0, 15 - starters.length));
-  return new Set([...starters, ...provisional].map((p) => p.id));
 }
 
 // The desktop columns, mobile cards and player tooltips share the same order.

@@ -1,3 +1,4 @@
+import { DashboardClub } from "../components/DashboardRefresh";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test, vi } from "vite-plus/test";
 import {
@@ -319,17 +320,19 @@ test("a lopsided score and team names use matching centered grid tracks", () => 
 const schedule = (pending: string | null) =>
   renderToStaticMarkup(
     <TooltipProvider>
-      <SeasonScheduleView
-        displayMode="schedule"
-        myTeamId="mine"
-        currentDivision={1}
-        seasonMonth="2026-12"
-        preferredMatchTimeGmt="17:00"
-        pendingPreferredMatchTimeGmt={pending}
-        preferredMatchTimeEffectiveDateGmt="2026-12-28"
-        matches={[]}
-        archives={[]}
-      />
+      <DashboardClub.Provider value={{ id: "mine", createdAt: "2026-12-01T10:00:00.000Z" }}>
+        <SeasonScheduleView
+          displayMode="schedule"
+          myTeamId="mine"
+          currentDivision={1}
+          seasonMonth="2026-12"
+          preferredMatchTimeGmt="17:00"
+          pendingPreferredMatchTimeGmt={pending}
+          preferredMatchTimeEffectiveDateGmt="2026-12-28"
+          matches={[]}
+          archives={[]}
+        />
+      </DashboardClub.Provider>
     </TooltipProvider>,
   );
 test("only a changed home kick-off is amber until the effective GMT midnight", () => {

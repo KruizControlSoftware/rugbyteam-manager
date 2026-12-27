@@ -1,45 +1,14 @@
-import { useDashboardRevision } from "./DashboardRefresh";
-import { assertServiceResult, readDailyCache, writeManagerCache } from "@/lib/manager-data";
+import { useDashboardClub, useDashboardRevision } from "./DashboardRefresh";
+import { matchHistoryCache, readDailyCache, writeManagerCache } from "@/lib/manager-data";
 import { useRecovery } from "@/components/RecoveryProvider";
 import { BotAvatar, TeamName } from "./BotAvatar";
 import { localDateTime } from "@/lib/local-time";
+import { useDayStart } from "@/lib/use-day-start";
 import { useEffect, useMemo, useState } from "react";
-import { z } from "zod";
-import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
+import { matchHistorySchema, loadMatchHistory, retainedMatches } from "@/lib/match-history";
+import type { HistoryMatch } from "@/lib/match-history";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-
-const matchHistorySchema = z.array(
-  z.object({
-    id: z.string(),
-    seasonMonth: z.string(),
-    competitionType: z.string(),
-    division: z.number().optional(),
-    cupLevel: z.number().optional(),
-    cupRound: z.number().optional(),
-    matchDateGmt: z.string(),
-    matchTimeGmt: z.string(),
-    teamName: z.string(),
-    opponentTeamName: z.string(),
-    teamScore: z.number().int(),
-    opponentScore: z.number().int(),
-    opponentIsBot: z.boolean(),
-  }),
-);
-type HistoryMatch = z.infer<typeof matchHistorySchema>[number];
-
-function parseHistory(value: unknown): Array<HistoryMatch> {
-  let payload = value;
-  if (typeof payload === "string") {
-    try {
-      payload = JSON.parse(payload);
-    } catch {
-      return [];
-    }
-  }
-  const parsed = matchHistorySchema.safeParse(payload);
-  return parsed.success ? parsed.data : [];
-}
 
 function competitionLabel(match: HistoryMatch) {
   if (match.competitionType === "league") {
@@ -51,9 +20,17 @@ function competitionLabel(match: HistoryMatch) {
   return match.competitionType === "challenge" ? "Challenge" : "Friendly";
 }
 
-export function RecentMatchesView({ managerProfileId }: { managerProfileId: string }) {
+export function RecentMatchesView({
+  managerProfileId,
+  matchEventVersion = 0,
+}: {
+  managerProfileId: string;
+  matchEventVersion?: number;
+}) {
   const [matches, setMatches] = useState<Array<HistoryMatch>>([]);
   const revision = useDashboardRevision();
+  const club = useDashboardClub();
+  const day = useDayStart("GMT");
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const recover = useRecovery();
@@ -61,25 +38,19 @@ export function RecentMatchesView({ managerProfileId }: { managerProfileId: stri
 
   useEffect(() => {
     let active = true;
-    const gmtDate = new Date().toISOString().slice(0, 10);
-    const cacheKey = `rugbyteam:match-history:${managerProfileId}:v3:${gmtDate}`;
+    const { prefix, key: cacheKey } = matchHistoryCache(club, new Date(day));
     async function load() {
       setLoading(true);
       setError(null);
       try {
         let nextMatches = readDailyCache(
-          `rugbyteam:match-history:${managerProfileId}:`,
+          prefix,
           cacheKey,
           matchHistorySchema,
-          revision > 0,
+          revision > 0 || matchEventVersion > 0,
         );
         if (!nextMatches) {
-          const client = await loadAmplifyDataClient();
-          const { data, errors } = await client.queries.getManagerMatchHistory({
-            managerProfileId,
-          });
-          assertServiceResult(errors, "Could not load recent matches.", !!data);
-          nextMatches = parseHistory(data);
+          nextMatches = await loadMatchHistory(managerProfileId, () => active);
           if (!active) {
             return;
           }
@@ -105,11 +76,11 @@ export function RecentMatchesView({ managerProfileId }: { managerProfileId: stri
     return () => {
       active = false;
     };
-  }, [managerProfileId, recover, revision]);
+  }, [club, managerProfileId, recover, revision, matchEventVersion, day]);
 
   const visibleMatches = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
-    return matches.filter(
+    return retainedMatches(matches, new Date(day)).filter(
       (match) =>
         !query ||
         [
@@ -126,7 +97,7 @@ export function RecentMatchesView({ managerProfileId }: { managerProfileId: stri
               : "draw",
         ].some((value) => value.toLocaleLowerCase().includes(query)),
     );
-  }, [matches, search]);
+  }, [matches, search, day]);
 
   return (
     <section className="space-y-section" aria-label="Recent match results">
@@ -134,7 +105,7 @@ export function RecentMatchesView({ managerProfileId }: { managerProfileId: stri
         <div>
           <h2 className="text-xl font-semibold">Recent matches</h2>
           <p className="text-sm text-slate-300">
-            Completed matches from the current and previous seasons.
+            Completed matches from this month and the previous two calendar months.
           </p>
         </div>
         <Input

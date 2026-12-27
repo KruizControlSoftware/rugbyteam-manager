@@ -1,6 +1,7 @@
 import { defineBackend } from "@aws-amplify/backend";
 import { auth } from "./auth/resource";
 import { data } from "./data/resource";
+import { restrictDataAccess } from "./data/function-access";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as tasks from "aws-cdk-lib/aws-stepfunctions-tasks";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
@@ -22,6 +23,7 @@ import { updatePreferredMatchTime } from "./functions/update-preferred-match-tim
 import { dailyMatchDispatcher } from "./functions/daily-match-dispatcher/resource";
 import { recordManagerHeartbeat } from "./functions/record-manager-heartbeat/resource";
 import { simulateSingleMatch } from "./functions/simulate-single-match/resource";
+import { POST_MATCH_RETRY_ERROR } from "./functions/shared/match-settlement";
 import { weeklyTrainingCycle } from "./functions/weekly-training-cycle/resource";
 import { recomputeLeagueStandings } from "./functions/recompute-league-standings/resource";
 import { weeklyCupDraw } from "./functions/weekly-cup-draw/resource";
@@ -85,25 +87,26 @@ const backend = defineBackend({
   submitMatchCommand,
 });
 
-backend.storage.resources.bucket.grantDelete(
-  backend.deleteManagerProfile.resources.lambda,
-  "avatars/*",
+restrictDataAccess(backend.data.resources.graphqlApi, backend);
+
+// Profile updates inspect and copy a staged object, then remove obsolete keys.
+// Neither worker needs bucket listing, version access or permanent avatar reads.
+const avatarObjects = backend.storage.resources.bucket.arnForObjects("avatars/*");
+const stagedObjects = backend.storage.resources.bucket.arnForObjects("avatar-staging/*");
+backend.deleteManagerProfile.resources.lambda.addToRolePolicy(
+  new iam.PolicyStatement({ resources: [avatarObjects], actions: ["s3:DeleteObject"] }),
 );
-backend.storage.resources.bucket.grantDelete(
-  backend.updateUserProfile.resources.lambda,
-  "avatars/*",
+backend.updateUserProfile.resources.lambda.addToRolePolicy(
+  new iam.PolicyStatement({
+    resources: [avatarObjects],
+    actions: ["s3:PutObject", "s3:DeleteObject"],
+  }),
 );
-backend.storage.resources.bucket.grantReadWrite(
-  backend.updateUserProfile.resources.lambda,
-  "avatars/*",
-);
-backend.storage.resources.bucket.grantReadWrite(
-  backend.updateUserProfile.resources.lambda,
-  "avatar-staging/*",
-);
-backend.storage.resources.bucket.grantDelete(
-  backend.updateUserProfile.resources.lambda,
-  "avatar-staging/*",
+backend.updateUserProfile.resources.lambda.addToRolePolicy(
+  new iam.PolicyStatement({
+    resources: [stagedObjects],
+    actions: ["s3:GetObject", "s3:DeleteObject"],
+  }),
 );
 backend.storage.resources.cfnResources.cfnBucket.lifecycleConfiguration = {
   rules: [
@@ -115,6 +118,14 @@ backend.storage.resources.cfnResources.cfnBucket.lifecycleConfiguration = {
     },
   ],
 };
+const managerPool = backend.auth.resources.userPool;
+backend.deleteManagerProfile.addEnvironment("MANAGER_USER_POOL_ID", managerPool.userPoolId);
+backend.deleteManagerProfile.resources.lambda.addToRolePolicy(
+  new iam.PolicyStatement({
+    resources: [managerPool.userPoolArn],
+    actions: ["cognito-idp:AdminDeleteUser"],
+  }),
+);
 backend.deleteManagerProfile.addEnvironment(
   "AVATAR_BUCKET_NAME",
   backend.storage.resources.bucket.bucketName,
@@ -141,43 +152,250 @@ const clubDrafts = new dynamodb.Table(
   "ClubDrafts",
   {
     partitionKey: { name: "id", type: dynamodb.AttributeType.STRING },
+    timeToLiveAttribute: "expiresAt",
     billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
     removalPolicy: RemovalPolicy.DESTROY,
   },
 );
-function onboardingAccess(fn: typeof backend.createPlayer, model: string, actions: Array<string>) {
+// A reservation is an internal uniqueness constraint, never a public profile.
+const managerAliases = new dynamodb.Table(
+  Stack.of(backend.createInitialSquad.resources.lambda),
+  "ManagerAliases",
+  {
+    partitionKey: { name: "id", type: dynamodb.AttributeType.STRING },
+    billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+    removalPolicy: RemovalPolicy.DESTROY,
+  },
+);
+function tableAccess(
+  fn: typeof backend.createPlayer,
+  model: string,
+  actions: Array<string>,
+  conditions?: iam.PolicyStatementProps["conditions"],
+) {
   const target =
     model === "Allocation"
       ? allocations
       : model === "ClubDraft"
         ? clubDrafts
-        : backend.data.resources.tables[model];
+        : model === "ManagerAlias"
+          ? managerAliases
+          : backend.data.resources.tables[model];
   fn.addEnvironment("ONBOARDING_" + model, target.tableName);
   fn.resources.lambda.addToRolePolicy(
     new iam.PolicyStatement({
       resources: [target.tableArn],
       actions: actions.map((action) => "dynamodb:" + action),
+      conditions,
     }),
   );
 }
-onboardingAccess(backend.createInitialSquad, "ClubDraft", ["GetItem", "PutItem", "DeleteItem"]);
-onboardingAccess(backend.createInitialSquad, "ManagerProfile", ["ConditionCheckItem", "PutItem"]);
-onboardingAccess(backend.createInitialSquad, "ProfileDeletionRun", ["ConditionCheckItem"]);
-for (const fn of [backend.createPlayer, backend.initializeFirstSeason]) {
-  onboardingAccess(fn, "ManagerProfile", ["GetItem", "UpdateItem"]);
-  onboardingAccess(fn, "ProfileDeletionRun", ["ConditionCheckItem"]);
+tableAccess(backend.createInitialSquad, "ClubDraft", ["GetItem", "PutItem", "DeleteItem"]);
+const inTransaction = { StringEquals: { "dynamodb:EnclosingOperation": "TransactWriteItems" } };
+tableAccess(backend.recomputeLeagueStandings, "LeagueStanding", ["UpdateItem"], inTransaction);
+tableAccess(backend.recomputeLeagueStandings, "LeagueStanding", ["GetItem"]);
+tableAccess(backend.recomputeLeagueStandings, "Match", ["GetItem"]);
+// Only the standings snapshot prefix is writable here. The season lease,
+// phase and deletion checkpoints use bare month keys and remain inaccessible.
+const standingsKeys = {
+  "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["standings:*"] },
+  Null: { "dynamodb:LeadingKeys": "false" },
+};
+tableAccess(backend.recomputeLeagueStandings, "MonthlyRolloverRun", ["GetItem"], standingsKeys);
+tableAccess(backend.recomputeLeagueStandings, "MonthlyRolloverRun", ["PutItem"], {
+  ...standingsKeys,
+  ...inTransaction,
+});
+// Temporary Cup handovers share expiry storage with the rollover checkpoints.
+// Neither club setup nor the draw may access the actual season checkpoints.
+const cupHandoverKeys = {
+  "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["cup-handover:*"] },
+  Null: { "dynamodb:LeadingKeys": "false" },
+};
+tableAccess(backend.initializeFirstSeason, "MonthlyRolloverRun", ["PutItem"], {
+  ...cupHandoverKeys,
+  ...inTransaction,
+});
+tableAccess(backend.initializeFirstSeason, "Match", ["ConditionCheckItem"], inTransaction);
+tableAccess(backend.weeklyCupDraw, "MonthlyRolloverRun", ["GetItem"], cupHandoverKeys);
+tableAccess(backend.weeklyCupDraw, "MonthlyRolloverRun", ["ConditionCheckItem"], {
+  ...cupHandoverKeys,
+  ...inTransaction,
+});
+tableAccess(backend.weeklyCupDraw, "Match", ["PutItem", "ConditionCheckItem"], inTransaction);
+tableAccess(backend.weeklyCupDraw, "Match", ["GetItem"]);
+tableAccess(backend.weeklyCupDraw, "ManagerProfile", ["ConditionCheckItem"], inTransaction);
+tableAccess(
+  backend.createInitialSquad,
+  "ManagerProfile",
+  ["ConditionCheckItem", "PutItem"],
+  inTransaction,
+);
+tableAccess(backend.createInitialSquad, "ProfileDeletionRun", ["ConditionCheckItem"]);
+tableAccess(backend.createInitialSquad, "ManagerAlias", ["PutItem"], inTransaction);
+tableAccess(backend.updateUserProfile, "ManagerAlias", ["PutItem", "DeleteItem"], inTransaction);
+tableAccess(backend.updateUserProfile, "ManagerProfile", ["UpdateItem"], inTransaction);
+tableAccess(backend.deleteManagerProfile, "ManagerAlias", ["DeleteItem"], inTransaction);
+tableAccess(backend.deleteManagerProfile, "ManagerProfile", ["GetItem"]);
+tableAccess(backend.deleteManagerProfile, "ManagerProfile", ["DeleteItem"], inTransaction);
+tableAccess(
+  backend.deleteManagerProfile,
+  "ProfileDeletionRun",
+  ["ConditionCheckItem", "DeleteItem"],
+  inTransaction,
+);
+tableAccess(backend.deleteManagerProfile, "ClubDraft", ["PutItem"], inTransaction);
+
+// Registration checks one owner's key. Only avatar cleanup checks other profiles.
+function projectedRead(attributes: Array<string>) {
+  return {
+    "ForAllValues:StringEquals": { "dynamodb:Attributes": attributes },
+    Null: { "dynamodb:Attributes": "false" },
+    StringEqualsIfExists: { "dynamodb:Select": "SPECIFIC_ATTRIBUTES" },
+  };
 }
-onboardingAccess(backend.createPlayer, "Player", ["GetItem", "PutItem", "UpdateItem"]);
-onboardingAccess(backend.initializeFirstSeason, "Player", ["UpdateItem", "ConditionCheckItem"]);
-onboardingAccess(backend.initializeFirstSeason, "Allocation", ["GetItem", "PutItem"]);
-onboardingAccess(backend.initializeFirstSeason, "GlobalRanking", [
+tableAccess(
+  backend.createInitialSquad,
+  "ManagerProfile",
+  ["GetItem"],
+  projectedRead(["id", "owner"]),
+);
+tableAccess(
+  backend.updateUserProfile,
+  "ManagerProfile",
+  ["Scan"],
+  projectedRead(["id", "avatarKey", "avatarCleanupKey"]),
+);
+tableAccess(
+  backend.deleteManagerProfile,
+  "SeasonArchive",
+  ["Scan"],
+  projectedRead(["id", "standings"]),
+);
+tableAccess(
+  backend.deleteManagerProfile,
+  "ManagerProfile",
+  ["Scan"],
+  projectedRead([
+    "id",
+    "avatarKey",
+    "avatarCleanupKey",
+    "dailyChallengeOpponentTeamId",
+    "friendlyMatchClaimsJson",
+  ]),
+);
+tableAccess(backend.deleteManagerProfile, "SeasonArchive", ["UpdateItem"], inTransaction);
+for (const fn of [backend.createPlayer, backend.initializeFirstSeason]) {
+  tableAccess(fn, "ManagerProfile", ["GetItem", "UpdateItem"]);
+  tableAccess(fn, "ProfileDeletionRun", ["ConditionCheckItem"]);
+}
+tableAccess(backend.createPlayer, "Player", ["GetItem", "PutItem", "UpdateItem"]);
+tableAccess(backend.initializeFirstSeason, "Player", ["UpdateItem", "ConditionCheckItem"]);
+tableAccess(backend.initializeFirstSeason, "Allocation", ["GetItem", "PutItem"]);
+tableAccess(backend.initializeFirstSeason, "GlobalRanking", [
   "GetItem",
   "Scan",
   "PutItem",
   "ConditionCheckItem",
 ]);
-onboardingAccess(backend.initializeFirstSeason, "BotTeam", ["DeleteItem"]);
-onboardingAccess(backend.initializeFirstSeason, "Match", ["Scan", "UpdateItem"]);
+tableAccess(backend.initializeFirstSeason, "BotTeam", ["DeleteItem"]);
+tableAccess(backend.initializeFirstSeason, "Match", ["Scan", "UpdateItem"]);
+
+// Only the two server functions can commit these multi-record changes.
+// DynamoDB authorizes each operation in a transaction against its own table.
+for (const fn of [backend.dailyNeglectDecay, backend.saveManagerLineup]) {
+  tableAccess(fn, "ProfileDeletionRun", ["ConditionCheckItem"]);
+}
+tableAccess(backend.saveManagerLineup, "ManagerProfile", [
+  "GetItem",
+  "UpdateItem",
+  "ConditionCheckItem",
+]);
+tableAccess(backend.dailyNeglectDecay, "ManagerProfile", [
+  "GetItem",
+  "UpdateItem",
+  "ConditionCheckItem",
+]);
+tableAccess(backend.saveManagerLineup, "Player", ["UpdateItem", "ConditionCheckItem"]);
+tableAccess(backend.dailyNeglectDecay, "Player", ["UpdateItem"]);
+tableAccess(backend.dailyNeglectDecay, "DailySettlement", ["GetItem", "PutItem", "UpdateItem"]);
+tableAccess(backend.dailyNeglectDecay, "TrainingSchedule", ["GetItem", "UpdateItem"]);
+
+// Each planner mutation compares the same manager revision in its transaction.
+for (const fn of [
+  backend.createTrainingSchedule,
+  backend.updateTrainingParticipants,
+  backend.deleteTrainingSchedule,
+  backend.weeklyTrainingCycle,
+]) {
+  tableAccess(fn, "ManagerProfile", ["GetItem", "UpdateItem"]);
+  tableAccess(fn, "ProfileDeletionRun", ["ConditionCheckItem"]);
+}
+for (const fn of [backend.createTrainingSchedule, backend.updateTrainingParticipants]) {
+  tableAccess(fn, "TrainingOption", ["GetItem", "ConditionCheckItem"]);
+  tableAccess(fn, "Player", ["ConditionCheckItem"]);
+}
+tableAccess(backend.createTrainingSchedule, "TrainingSchedule", [
+  "GetItem",
+  "PutItem",
+  "ConditionCheckItem",
+]);
+tableAccess(backend.updateTrainingParticipants, "TrainingSchedule", [
+  "GetItem",
+  "UpdateItem",
+  "ConditionCheckItem",
+]);
+tableAccess(backend.deleteTrainingSchedule, "TrainingSchedule", ["GetItem", "DeleteItem"]);
+tableAccess(backend.deleteTrainingSchedule, "DailySettlement", ["GetItem", "UpdateItem"]);
+tableAccess(backend.deleteTrainingSchedule, "WeeklyCycleRun", ["GetItem", "UpdateItem"]);
+tableAccess(backend.weeklyTrainingCycle, "TrainingSchedule", [
+  "GetItem",
+  "ConditionCheckItem",
+  "PutItem",
+  "DeleteItem",
+]);
+tableAccess(backend.weeklyTrainingCycle, "WeeklyCycleRun", ["GetItem", "PutItem"]);
+
+// Only weekly rollover can activate a pending kick-off and reschedule fixtures.
+tableAccess(backend.updatePreferredMatchTime, "ManagerProfile", ["GetItem", "UpdateItem"]);
+tableAccess(backend.updatePreferredMatchTime, "ProfileDeletionRun", ["ConditionCheckItem"]);
+tableAccess(backend.weeklyTrainingCycle, "Match", ["UpdateItem"]);
+
+// Monthly checkpoints and per-club changes share the existing tables.
+const monthly = backend.monthlySeasonRollover;
+tableAccess(monthly, "MonthlyRolloverRun", ["GetItem", "UpdateItem"]);
+tableAccess(monthly, "ManagerProfile", ["GetItem", "UpdateItem", "ConditionCheckItem"]);
+tableAccess(monthly, "ProfileDeletionRun", ["ConditionCheckItem"]);
+tableAccess(monthly, "Player", ["UpdateItem", "DeleteItem"]);
+tableAccess(monthly, "TrainingSchedule", ["UpdateItem", "DeleteItem"]);
+tableAccess(monthly, "Match", ["GetItem"]);
+tableAccess(monthly, "MatchSession", ["BatchGetItem"], {
+  "ForAllValues:StringEquals": { "dynamodb:Attributes": ["id", "status"] },
+  StringEqualsIfExists: { "dynamodb:Select": "SPECIFIC_ATTRIBUTES" },
+  Null: { "dynamodb:Attributes": "false" },
+});
+monthly.addEnvironment(
+  "RECOVERY_DISPATCHER_NAME",
+  backend.dailyMatchDispatcher.resources.lambda.functionName,
+);
+backend.dailyMatchDispatcher.resources.lambda.grantInvoke(monthly.resources.lambda);
+
+// All paths to a live game share the same per-manager reservation.
+for (const fn of [
+  backend.claimFriendlyMatch,
+  backend.claimDailyChallenge,
+  backend.dailyMatchDispatcher,
+]) {
+  tableAccess(fn, "ManagerProfile", ["GetItem", "UpdateItem"]);
+  tableAccess(fn, "ProfileDeletionRun", ["ConditionCheckItem"]);
+}
+for (const fn of [backend.claimFriendlyMatch, backend.claimDailyChallenge]) {
+  tableAccess(fn, "Match", ["GetItem", "PutItem", "ConditionCheckItem"]);
+  tableAccess(fn, "GlobalRanking", ["ConditionCheckItem"]);
+}
+tableAccess(backend.dailyMatchDispatcher, "Match", ["GetItem", "UpdateItem", "ConditionCheckItem"]);
+tableAccess(backend.simulateSingleMatch, "Match", ["GetItem", "UpdateItem"]);
+tableAccess(backend.simulateSingleMatch, "ManagerProfile", ["UpdateItem"]);
 
 const globalRankingTable = backend.data.resources.tables.GlobalRanking;
 const matchSessionTable = backend.data.resources.tables.MatchSession;
@@ -188,7 +406,7 @@ backend.simulateSingleMatch.addEnvironment(
 backend.simulateSingleMatch.addEnvironment("MATCH_SESSION_TABLE_NAME", matchSessionTable.tableName);
 backend.simulateSingleMatch.resources.lambda.addToRolePolicy(
   new iam.PolicyStatement({
-    actions: ["dynamodb:TransactWriteItems"],
+    actions: ["dynamodb:UpdateItem"],
     resources: [globalRankingTable.tableArn, matchSessionTable.tableArn],
   }),
 );
@@ -239,6 +457,12 @@ for (const modelName of ttlModels) {
     enabled: true,
   };
 }
+// Legacy MatchHistory.expiresAt points at the very next month. Enabling
+// that field would erase the previous season while it is still visible.
+backend.data.resources.cfnResources.amplifyDynamoDbTables.MatchHistory.timeToLiveAttribute = {
+  attributeName: "historyExpiresAt",
+  enabled: true,
+};
 
 // Keep the simulator in the function stack with its Lambda integrations. This
 // avoids a cross-stack cycle between the dispatcher environment and simulator.
@@ -257,7 +481,9 @@ simulateMatchTask.addRetry({
     "Lambda.SdkClientException",
     "Lambda.TooManyRequestsException",
     "Lambda.Unknown",
+    "Sandbox.Timedout",
     "States.Timeout",
+    POST_MATCH_RETRY_ERROR,
   ],
   interval: Duration.seconds(5),
   backoffRate: 2,
@@ -294,6 +520,18 @@ for (const claimFunction of [backend.claimDailyChallenge, backend.claimFriendlyM
   );
   matchSimulatorStateMachine.grantStartExecution(claimFunction.resources.lambda);
 }
+// Keep retries tied to the original 23:59 UTC run, even after midnight.
+const dailySchedules = backend.dailyNeglectDecay.resources.lambda.node
+  .findAll()
+  .filter(CfnResource.isCfnResource)
+  .filter((resource) => resource.cfnResourceType === scheduler.CfnSchedule.CFN_RESOURCE_TYPE_NAME);
+if (dailySchedules.length !== 1) {
+  throw new Error("Expected one daily settlement schedule.");
+}
+dailySchedules[0].addPropertyOverride(
+  "Target.Input",
+  JSON.stringify({ time: "<aws.scheduler.scheduled-time>" }),
+);
 backend.dailyNeglectDecay.resources.lambda.grantInvoke(
   backend.dailyMatchDispatcher.resources.lambda,
 );
@@ -308,6 +546,21 @@ backend.simulateSingleMatch.addEnvironment(
   "DAILY_NEGLECT_DECAY_FUNCTION_NAME",
   backend.dailyNeglectDecay.resources.lambda.functionName,
 );
+
+// Result signals are asynchronous. Their scheduled invocations remain the
+// recovery path, so the match worker never needs to start a rollover.
+for (const [variable, worker] of [
+  ["RESULT_STANDINGS_FUNCTION", backend.recomputeLeagueStandings],
+  ["RESULT_CUP_FUNCTION", backend.weeklyCupDraw],
+] as const) {
+  backend.simulateSingleMatch.addEnvironment(variable, worker.resources.lambda.functionName);
+  backend.simulateSingleMatch.resources.lambda.addToRolePolicy(
+    new iam.PolicyStatement({
+      actions: ["lambda:InvokeFunction"],
+      resources: [worker.resources.lambda.functionArn],
+    }),
+  );
+}
 
 const midnightJobsStack = backend.createStack("MidnightSeasonJobsStack");
 const midnightJobFailureQueue = new sqs.Queue(midnightJobsStack, "MidnightJobFailureQueue", {
@@ -353,7 +606,16 @@ const createMidnightTask = (
 const monthlyRolloverTask = createMidnightTask(
   "RunMonthlyRollover",
   backend.monthlySeasonRollover.resources.lambda,
+  sfn.TaskInput.fromObject({ scheduledTime: "{% $states.input.scheduledTime %}" }),
 );
+// Also retry a failed checkpoint, a live game delaying deletion, or a timed-out
+// invocation. The final attempts outlast the five-minute worker and its lease.
+monthlyRolloverTask.addRetry({
+  errors: ["States.ALL"],
+  interval: Duration.seconds(45),
+  backoffRate: 2,
+  maxAttempts: 4,
+});
 const weeklyTrainingTask = createMidnightTask(
   "RunWeeklyTrainingRollover",
   backend.weeklyTrainingCycle.resources.lambda,
@@ -363,7 +625,22 @@ const leagueStandingsTask = createMidnightTask(
   backend.recomputeLeagueStandings.resources.lambda,
   sfn.TaskInput.fromObject({ scheduledTime: "{% $states.input.scheduledTime %}" }),
 );
-const cupDrawTask = createMidnightTask("DrawNextCupRound", backend.weeklyCupDraw.resources.lambda);
+const cupDrawTask = createMidnightTask(
+  "DrawNextCupRound",
+  backend.weeklyCupDraw.resources.lambda,
+  sfn.TaskInput.fromObject({ scheduledTime: "{% $states.input.scheduledTime %}" }),
+);
+// A transient read, transaction conflict or unfinished result needs another
+// pass even when the Lambda service itself was reachable. Allow enough time
+// for a four-minute game. Exhausted retries use the existing failure queue.
+for (const task of [leagueStandingsTask, cupDrawTask]) {
+  task.addRetry({
+    errors: ["States.ALL"],
+    interval: Duration.seconds(30),
+    backoffRate: 2,
+    maxAttempts: 4,
+  });
+}
 
 const succeeded = new sfn.Succeed(midnightJobsStack, "MidnightJobsCompleted");
 const isMonday = sfn.Condition.jsonata(
@@ -450,11 +727,23 @@ const failedExecutionRule = new events.Rule(midnightJobsStack, "MidnightJobsFail
     source: ["aws.states"],
     detailType: ["Step Functions Execution Status Change"],
     detail: {
-      stateMachineArn: [midnightSeasonStateMachine.stateMachineArn],
+      stateMachineArn: [
+        midnightSeasonStateMachine.stateMachineArn,
+        matchSimulatorStateMachine.stateMachineArn,
+      ],
       status: ["FAILED", "TIMED_OUT", "ABORTED"],
     },
   },
 });
 failedExecutionRule.addTarget(
-  new targets.SqsQueue(midnightJobFailureQueue, { deadLetterQueue: failedEventDeliveryQueue }),
+  new targets.SqsQueue(midnightJobFailureQueue, {
+    deadLetterQueue: failedEventDeliveryQueue,
+    // Keep game input and output out of the operational notification.
+    message: events.RuleTargetInput.fromObject({
+      executionArn: events.EventField.fromPath("$.detail.executionArn"),
+      stateMachineArn: events.EventField.fromPath("$.detail.stateMachineArn"),
+      status: events.EventField.fromPath("$.detail.status"),
+      time: events.EventField.time,
+    }),
+  }),
 );

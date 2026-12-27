@@ -1,10 +1,22 @@
+import { isOwnedAvatarPath } from "../shared/avatar-path";
+import { commitWithAlias, staleProfile } from "../shared/manager-alias";
 import {
-  CopyObjectCommand,
+  fieldsForUpdate,
+  key,
+  notDeleting,
+  scan,
+  table,
+  valueOf,
+} from "../shared/onboarding-store";
+import {
+  GetObjectCommand,
   DeleteObjectCommand,
-  HeadObjectCommand,
+  PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
+import { maxAvatarBytes, normalizeAvatar } from "./avatar";
 import { Amplify } from "aws-amplify";
+import { z } from "zod";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import {
@@ -13,7 +25,16 @@ import {
   SupportedLanguageSchema,
   TeamOnboardingSchema,
 } from "@rugbyteam-manager/schemas";
+import {
+  DashboardFieldSchema,
+  draftColumn,
+  draftConflict,
+  parseDashboardDraft,
+  ProfileDraftFields,
+  publishedDraft,
+} from "@rugbyteam-manager/schemas/dashboard-drafts";
 import type { TeamOnboardingInput } from "@rugbyteam-manager/schemas";
+import type { DraftColumn } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import { env } from "$amplify/env/update-user-profile";
 import type { Schema } from "../../data/resource";
 
@@ -48,16 +69,92 @@ type ConditionalProfileUpdateInput = {
   avatarKey?: string;
   avatarUpdateLeaseToken?: string | null;
   avatarUpdateLeaseUntilEpochSeconds?: number | null;
-};
+} & Partial<Record<DraftColumn, string>>;
 
 interface ProfileAvatarVersion {
   avatarKey: string | null;
   avatarCleanupKey: string | null;
 }
 
+const detailFields = [
+  "teamName",
+  "nationality",
+  "preferredLanguage",
+  "jerseyColor",
+  "shortsColor",
+] as const;
+type DetailField = (typeof detailFields)[number];
+type OriginalValue = { field: DetailField | DraftColumn; value: string | null };
+type UpdateProfileHandler = Schema["updateUserProfile"]["functionHandler"];
+type ProfileArguments = Parameters<UpdateProfileHandler>[0]["arguments"];
+type DraftArguments = Parameters<Schema["saveDashboardDraft"]["functionHandler"]>[0]["arguments"];
+
+// Check what the editor actually saw. Keep the raw stored value for the atomic
+// condition, even when an older profile renders a missing kit colour as white.
+function originalValues(
+  args: ProfileArguments,
+  updates: ConditionalProfileUpdateInput,
+  profile: Pick<Schema["ManagerProfile"]["type"], "id" | DetailField | DraftColumn | "alias">,
+) {
+  const expected = {
+    teamName: args.expectedTeamName,
+    nationality: args.expectedNationality,
+    preferredLanguage: args.expectedPreferredLanguage,
+    jerseyColor: args.expectedJerseyColor,
+    shortsColor: args.expectedShortsColor,
+  };
+  const originals: Array<OriginalValue> = [];
+  for (const field of detailFields) {
+    if (updates[field] === undefined) {
+      continue;
+    }
+    const value = profile[field] ?? null;
+    if (value !== null && typeof value !== "string") {
+      throw new Error(staleProfile);
+    }
+    const displayed =
+      field === "jerseyColor" || field === "shortsColor" ? normalizeKitColor(value) : value;
+    // An acknowledged write whose response was lost can be repeated safely.
+    // A client without a baseline may only submit the already stored value.
+    if (
+      displayed !== updates[field] &&
+      (typeof expected[field] !== "string" || expected[field] !== displayed)
+    ) {
+      throw new Error(staleProfile);
+    }
+    originals.push({ field, value });
+  }
+  // Consume only the submitted fields, in the same write as their final values.
+  const drafts = z
+    .record(z.string(), z.string().max(16_384).nullable())
+    .parse(typeof args.expectedDrafts === "string" ? JSON.parse(args.expectedDrafts) : {});
+  for (const field of ProfileDraftFields) {
+    if (updates[field] === undefined) {
+      continue;
+    }
+    const column = draftColumn(field);
+    const prior = drafts[field] ?? null;
+    const marker = prior && publishedDraft(field, prior);
+    const current = profile[column] ?? null;
+    // A lost reply can leave the consumed marker and the requested value.
+    if (current !== prior && !(current === marker && profile[field] === updates[field])) {
+      throw new Error(draftConflict);
+    }
+    if (marker) {
+      updates[column] = marker;
+    }
+    originals.push({ field: column, value: current });
+  }
+  return originals;
+}
+
 type ProfileCondition = {
   and?: Array<ProfileCondition>;
   or?: Array<ProfileCondition>;
+  owner?: { eq: string };
+  createdAt?: { eq: string };
+  isSquadInitialized?: { eq: boolean };
+  lineupRevision?: { eq?: number; attributeExists?: boolean; attributeType?: "_null" };
   deletionDate?: { attributeExists?: boolean };
   deletionStartedAt?: { attributeExists?: boolean };
   avatarKey?: { attributeExists?: boolean; attributeType?: "_null"; eq?: string };
@@ -69,18 +166,111 @@ type ProfileCondition = {
     eq?: number;
     le?: number;
   };
-};
+} & Partial<
+  Record<
+    DetailField | DraftColumn | "alias",
+    { attributeExists?: boolean; attributeType?: "_null"; eq?: string }
+  >
+>;
+
+function fieldCondition(
+  field: OriginalValue["field"] | "alias",
+  value: string | null,
+): ProfileCondition {
+  return value === null
+    ? {
+        or: [{ [field]: { attributeExists: false } }, { [field]: { attributeType: "_null" } }],
+      }
+    : { [field]: { eq: value } };
+}
+
+async function saveDraft(
+  args: {
+    field: string;
+    expectedCreatedAt: string;
+    nextDraft: string;
+    expectedDraft?: string | null;
+  },
+  profile: Pick<Schema["ManagerProfile"]["type"], "id" | DetailField | DraftColumn | "alias">,
+  owner: string,
+) {
+  const field = DashboardFieldSchema.parse(args.field);
+  const column = draftColumn(field);
+  const expected = args.expectedDraft ?? null;
+  const next = parseDashboardDraft(field, args.nextDraft);
+  const conditions: Array<ProfileCondition> = [
+    { owner: { eq: owner } },
+    { createdAt: { eq: args.expectedCreatedAt } },
+    { isSquadInitialized: { eq: true } },
+    { deletionDate: { attributeExists: false } },
+    { deletionStartedAt: { attributeExists: false } },
+    // Repeating the identical operation after a lost reply is harmless.
+    { or: [fieldCondition(column, expected), fieldCondition(column, args.nextDraft)] },
+  ];
+  if ("value" in next) {
+    if (field === "lineup") {
+      const version = Number(next.base);
+      conditions.push(
+        version === 0
+          ? {
+              or: [
+                { lineupRevision: { eq: 0 } },
+                { lineupRevision: { attributeExists: false } },
+                { lineupRevision: { attributeType: "_null" } },
+              ],
+            }
+          : { lineupRevision: { eq: version } },
+      );
+    } else {
+      const previous = profile[field] ?? null;
+      if (typeof previous !== "string" && previous !== null) {
+        throw new Error(draftConflict);
+      }
+      const displayed =
+        field === "jerseyColor" || field === "shortsColor" ? normalizeKitColor(previous) : previous;
+      if (next.base !== displayed) {
+        throw new Error(draftConflict);
+      }
+      conditions.push(fieldCondition(field, previous));
+    }
+  }
+  await updateProfile({ id: profile.id, [column]: args.nextDraft }, { and: conditions });
+  return true;
+}
+
+// Amplify can reject with a GraphQL response or return errors in the response.
+function profileFailure(error: unknown): never {
+  if (error && typeof error === "object" && "errors" in error && Array.isArray(error.errors)) {
+    const failure = z
+      .object({ errorType: z.string().nullish(), message: z.string().nullish() })
+      .safeParse(error.errors[0]).data;
+    if (
+      /ConditionalCheckFailed|conditional request failed/i.test(
+        `${failure?.errorType} ${failure?.message}`,
+      )
+    ) {
+      throw new Error(staleProfile, { cause: error });
+    }
+    throw new Error(failure?.message ?? "Could not save the manager profile.", { cause: error });
+  }
+  throw error;
+}
 
 async function updateProfile(
   input: ConditionalProfileUpdateInput,
   condition: ProfileCondition,
 ): Promise<void> {
-  const result = await client.graphql({
-    query: CONDITIONAL_PROFILE_UPDATE,
-    variables: { input, condition },
-  });
+  let result;
+  try {
+    result = await client.graphql({
+      query: CONDITIONAL_PROFILE_UPDATE,
+      variables: { input, condition },
+    });
+  } catch (error) {
+    profileFailure(error);
+  }
   if ("errors" in result && result.errors?.length) {
-    throw new Error(result.errors[0]?.message ?? "Could not save the manager profile.");
+    profileFailure(result);
   }
 }
 
@@ -107,69 +297,117 @@ function versionCondition(version: ProfileAvatarVersion): ProfileCondition {
   };
 }
 
-function isOwnedAvatarPath(
-  key: string,
-  userSub: string,
-  prefix: "avatars" | "avatar-staging",
-): boolean {
-  const parts = key.split("/");
-  return (
-    parts.length === 4 &&
-    parts[0] === prefix &&
-    /^[a-z0-9-]+:[a-f0-9-]{36}$/i.test(parts[1] ?? "") &&
-    parts[2] === userSub &&
-    /^avatar-[A-Za-z0-9-]+\.jpg$/.test(parts[3] ?? "")
-  );
-}
-
-async function checkProfileReferences(
-  id: string,
-  alias: string | undefined,
-  keys: Array<string | null>,
-) {
+async function otherAvatarReferences(id: string, keys: Array<string | null>) {
   const result = new Set<string>();
-  const normalized = alias?.trim().toLowerCase();
-  let nextToken: string | undefined;
-  const seenTokens = new Set<string>();
-  do {
-    const page = await client.models.ManagerProfile.list({
-      nextToken,
-      selectionSet: ["id", "avatarKey", "alias"],
-    });
-    if (page.errors?.length) {
-      throw new Error(page.errors[0]?.message ?? "Could not verify profile details.");
+  for await (const row of scan("ManagerProfile", ["id", "avatarKey", "avatarCleanupKey"])) {
+    if (row.id?.S === id) {
+      continue;
     }
-    for (const item of page.data) {
-      if (item.id === id) {
-        continue;
-      }
-      if (
-        normalized &&
-        String(item.alias ?? "")
-          .trim()
-          .toLowerCase() === normalized
-      ) {
-        throw new Error("That manager alias is already taken. Please choose another.");
-      }
-      if (typeof item.avatarKey === "string" && keys.includes(item.avatarKey)) {
-        result.add(item.avatarKey);
+    for (const avatar of [row.avatarKey?.S, row.avatarCleanupKey?.S]) {
+      if (avatar && keys.includes(avatar)) {
+        result.add(avatar);
       }
     }
-    nextToken = page.nextToken ?? undefined;
-    if (nextToken && seenTokens.has(nextToken)) {
-      throw new Error("Manager profile query returned a repeated continuation token.");
-    }
-    if (nextToken) {
-      seenTokens.add(nextToken);
-    }
-  } while (nextToken);
+  }
   return result;
 }
 
-type UpdateProfileHandler = Schema["updateUserProfile"]["functionHandler"];
+// Commit all submitted fields together, including the avatar pointer if this
+// request also copied a staged upload. On failure its cleanup marker survives.
+async function saveDetails(
+  updates: ConditionalProfileUpdateInput,
+  originals: Array<OriginalValue>,
+  leaseToken: string | undefined,
+  previousAlias: string,
+  owner: string,
+  avatar?: ProfileAvatarVersion,
+) {
+  const { id, ...changes } = updates;
+  if (changes.alias === undefined) {
+    const conditions: Array<ProfileCondition> = [
+      { owner: { eq: owner } },
+      { deletionDate: { attributeExists: false } },
+      { deletionStartedAt: { attributeExists: false } },
+    ];
+    if (leaseToken) {
+      conditions.push({ avatarUpdateLeaseToken: { eq: leaseToken } });
+    }
+    for (const { field, value } of originals) {
+      conditions.push(fieldCondition(field, value));
+    }
+    if (avatar) {
+      conditions.push(versionCondition(avatar));
+    }
+    return updateProfile(updates, { and: conditions });
+  }
+  if (!leaseToken) {
+    throw new Error(staleProfile);
+  }
+  const fields = Object.fromEntries(
+    Object.entries(changes).map(([field, value]) => [field, valueOf(value)]),
+  );
+  const update = fieldsForUpdate({ ...fields, updatedAt: valueOf(new Date().toISOString()) });
+  const conditions = [
+    "#owner = :owner",
+    "#alias = :previous",
+    "avatarUpdateLeaseToken = :lease",
+    notDeleting,
+    "(attribute_not_exists(deletionStartedAt) OR attribute_type(deletionStartedAt, :nullType))",
+  ];
+  for (const { field, value } of originals) {
+    // Only the fixed detailFields allowlist can contribute attribute names.
+    const name = "#original_" + field;
+    update.ExpressionAttributeNames[name] = field;
+    if (value === null) {
+      conditions.push(`(attribute_not_exists(${name}) OR attribute_type(${name}, :nullType))`);
+    } else {
+      const token = ":original_" + field;
+      conditions.push(`${name} = ${token}`);
+      update.ExpressionAttributeValues[token] = valueOf(value);
+    }
+  }
+  if (avatar) {
+    conditions.push("avatarCleanupKey = :pending");
+    update.ExpressionAttributeValues[":pending"] = valueOf(avatar.avatarCleanupKey);
+    if (avatar.avatarKey === null) {
+      conditions.push("(attribute_not_exists(avatarKey) OR attribute_type(avatarKey, :nullType))");
+    } else {
+      conditions.push("avatarKey = :current");
+      update.ExpressionAttributeValues[":current"] = valueOf(avatar.avatarKey);
+    }
+  }
+  await commitWithAlias(
+    [
+      {
+        Update: {
+          TableName: table("ManagerProfile"),
+          Key: key(id),
+          UpdateExpression: update.UpdateExpression,
+          ConditionExpression: conditions.join(" AND "),
+          ExpressionAttributeNames: {
+            ...update.ExpressionAttributeNames,
+            "#owner": "owner",
+            "#alias": "alias",
+          },
+          ExpressionAttributeValues: {
+            ...update.ExpressionAttributeValues,
+            ":owner": valueOf(owner),
+            ":previous": valueOf(previousAlias),
+            ":lease": valueOf(leaseToken),
+            ":nullType": valueOf("NULL"),
+          },
+        },
+      },
+    ],
+    id,
+    changes.alias,
+    previousAlias,
+  );
+}
+
 export const handler = (async (event: {
   identity?: unknown;
-  arguments: Parameters<UpdateProfileHandler>[0]["arguments"];
+  arguments: ProfileArguments & Partial<DraftArguments>;
 }) => {
   const identity = event.identity;
   if (
@@ -195,7 +433,7 @@ export const handler = (async (event: {
     detailsInput.alias = event.arguments.alias;
   }
   if (typeof event.arguments.teamName === "string") {
-    detailsInput.teamName = event.arguments.teamName;
+    detailsInput.teamName = event.arguments.teamName.trim();
   }
   if (typeof event.arguments.nationality === "string") {
     detailsInput.nationality = event.arguments.nationality.toUpperCase();
@@ -225,10 +463,9 @@ export const handler = (async (event: {
   }
   if (
     !initialProfile ||
-    !(
-      initialProfile.owner === userSub ||
-      String(initialProfile.owner ?? "").startsWith(`${userSub}::`)
-    )
+    typeof initialProfile.owner !== "string" ||
+    typeof initialProfile.alias !== "string" ||
+    !(initialProfile.owner === userSub || initialProfile.owner.startsWith(`${userSub}::`))
   ) {
     throw new Error("Not authorized to update this manager profile.");
   }
@@ -238,9 +475,57 @@ export const handler = (async (event: {
   if (initialProfile.deletionStartedAt) {
     throw new Error("A profile whose deletion has started cannot be updated.");
   }
+  if (typeof event.arguments.nextDraft === "string" && typeof event.arguments.field === "string") {
+    if (!initialProfile.isSquadInitialized) {
+      throw new Error("Please reload to check the squad.");
+    }
+    const { expectedCreatedAt } = event.arguments;
+    if (!expectedCreatedAt || expectedCreatedAt !== initialProfile.createdAt) {
+      throw new Error(draftConflict);
+    }
+    return saveDraft(
+      {
+        expectedCreatedAt,
+        field: event.arguments.field,
+        expectedDraft: z.string().max(16_384).nullish().parse(event.arguments.expectedDraft),
+        nextDraft: event.arguments.nextDraft,
+      },
+      initialProfile,
+      initialProfile.owner,
+    );
+  }
 
-  // Serialize profile edits. The lease is longer than this Lambda timeout, so a timed-out
-  // invocation becomes retryable after expiry. Every write below is fenced by this token.
+  const updates: ConditionalProfileUpdateInput = { id: managerProfileId };
+  if (details.alias !== undefined) {
+    updates.alias = details.alias.trim();
+  }
+  if (details.teamName !== undefined) {
+    updates.teamName = details.teamName.trim();
+  }
+  if (details.nationality !== undefined) {
+    updates.nationality = details.nationality.toUpperCase();
+  }
+  if (details.preferredLanguage !== undefined) {
+    updates.preferredLanguage = details.preferredLanguage;
+  }
+  if (jerseyColor !== undefined) {
+    updates.jerseyColor = jerseyColor;
+  }
+  if (shortsColor !== undefined) {
+    updates.shortsColor = shortsColor;
+  }
+
+  // Independent detail edits need only a single conditional update. A pending
+  // cleanup still goes through the lease so it can be resumed safely.
+  if (!stagedAvatarKey && !updates.alias && !initialProfile.avatarCleanupKey) {
+    const originals = originalValues(event.arguments, updates, initialProfile);
+    if (originals.length) {
+      await saveDetails(updates, originals, undefined, initialProfile.alias, initialProfile.owner);
+    }
+    return true;
+  }
+
+  // Serialize alias and avatar work. The lease is longer than this Lambda timeout.
   const leaseToken = crypto.randomUUID();
   const leaseUntil = Math.floor(Date.now() / 1000) + 120;
   const now = Math.floor(Date.now() / 1000);
@@ -252,6 +537,7 @@ export const handler = (async (event: {
     },
     {
       and: [
+        { owner: { eq: initialProfile.owner } },
         { deletionDate: { attributeExists: false } },
         { deletionStartedAt: { attributeExists: false } },
         {
@@ -275,29 +561,48 @@ export const handler = (async (event: {
     if (
       !profile ||
       profile.avatarUpdateLeaseToken !== leaseToken ||
+      typeof profile.owner !== "string" ||
+      typeof profile.alias !== "string" ||
+      profile.owner !== initialProfile.owner ||
       profile.deletionDate ||
       profile.deletionStartedAt
     ) {
       throw new Error("The manager profile changed while it was being updated.");
     }
 
+    const originals = originalValues(event.arguments, updates, profile);
+    // A retry can find the requested alias already saved.
+    if (
+      details.alias !== undefined &&
+      details.alias !== profile.alias &&
+      event.arguments.expectedAlias !== profile.alias
+    ) {
+      throw new Error(staleProfile);
+    }
     const permanentAvatarKey = stagedAvatarKey?.replace(/^avatar-staging\//, "avatars/");
     const currentAvatarKey = typeof profile.avatarKey === "string" ? profile.avatarKey : null;
+    // The browser's previous pointer must match before any copy or cleanup.
+    // A first upload, including onboarding, expects an empty pointer.
+    if (
+      permanentAvatarKey &&
+      permanentAvatarKey !== currentAvatarKey &&
+      (event.arguments.expectedAvatarKey ?? "") !== (currentAvatarKey ?? "")
+    ) {
+      throw new Error(staleProfile);
+    }
     const currentCleanupKey =
       typeof profile.avatarCleanupKey === "string" ? profile.avatarCleanupKey : null;
-    const references =
-      stagedAvatarKey || details.alias || currentCleanupKey
-        ? await checkProfileReferences(managerProfileId, details.alias, [
-            currentCleanupKey,
-            currentAvatarKey,
-          ])
-        : new Set<string>();
-    const isReferencedByAnotherProfile = (key: string) => references.has(key);
+    let references: Set<string> | undefined;
     const deleteIfUnreferenced = async (key: string) => {
       if (!isOwnedAvatarPath(key, userSub, "avatars")) {
         throw new Error("A saved avatar cleanup path does not belong to this manager.");
       }
-      if (!isReferencedByAnotherProfile(key)) {
+      // Check for shared legacy files only when removing a permanent object.
+      references ??= await otherAvatarReferences(managerProfileId, [
+        currentCleanupKey,
+        currentAvatarKey,
+      ]);
+      if (!references.has(key)) {
         await s3Client.send(new DeleteObjectCommand({ Bucket: env.AVATAR_BUCKET_NAME, Key: key }));
       }
     };
@@ -323,40 +628,20 @@ export const handler = (async (event: {
       );
     }
 
-    const updates: ConditionalProfileUpdateInput = { id: managerProfileId };
-    if (details.alias !== undefined) {
-      updates.alias = details.alias.trim();
-    }
-    if (details.teamName !== undefined) {
-      updates.teamName = details.teamName.trim();
-    }
-    if (details.nationality !== undefined) {
-      updates.nationality = details.nationality.toUpperCase();
-    }
-    if (details.preferredLanguage !== undefined) {
-      updates.preferredLanguage = details.preferredLanguage;
-    }
-    if (jerseyColor !== undefined) {
-      updates.jerseyColor = jerseyColor;
-    }
-    if (shortsColor !== undefined) {
-      updates.shortsColor = shortsColor;
-    }
-
     if (stagedAvatarKey && permanentAvatarKey && permanentAvatarKey !== currentAvatarKey) {
       const source = await s3Client.send(
-        new HeadObjectCommand({ Bucket: env.AVATAR_BUCKET_NAME, Key: stagedAvatarKey }),
+        new GetObjectCommand({
+          Bucket: env.AVATAR_BUCKET_NAME,
+          Key: stagedAvatarKey,
+          // Inclusive end. One byte over the limit distinguishes large uploads.
+          Range: "bytes=0-" + maxAvatarBytes,
+        }),
       );
-      if (
-        !source.ETag ||
-        source.ContentType !== "image/jpeg" ||
-        !source.ContentLength ||
-        source.ContentLength > 1_048_576
-      ) {
+      if (!source.Body) {
         throw new Error("Please upload a valid small JPEG avatar.");
       }
-      // Record the destination as cleanup work before copying. A retry or account deletion can
-      // then remove it even if the pointer swap fails after the S3 copy succeeds.
+      const jpeg = normalizeAvatar(await source.Body.transformToByteArray(), source.ContentType);
+      // Record cleanup before writing so a failed pointer swap remains recoverable.
       await updateProfile(
         { id: managerProfileId, avatarCleanupKey: permanentAvatarKey },
         {
@@ -367,22 +652,18 @@ export const handler = (async (event: {
         },
       );
       await s3Client.send(
-        new CopyObjectCommand({
+        new PutObjectCommand({
           Bucket: env.AVATAR_BUCKET_NAME,
           Key: permanentAvatarKey,
-          CopySource: `${env.AVATAR_BUCKET_NAME}/${stagedAvatarKey.split("/").map(encodeURIComponent).join("/")}`,
-          CopySourceIfMatch: source.ETag,
-          MetadataDirective: "REPLACE",
+          Body: jpeg,
           ContentType: "image/jpeg",
         }),
       );
       updates.avatarKey = permanentAvatarKey;
       updates.avatarCleanupKey = currentAvatarKey;
-      await updateProfile(updates, {
-        and: [
-          leaseCondition,
-          versionCondition({ avatarKey: currentAvatarKey, avatarCleanupKey: permanentAvatarKey }),
-        ],
+      await saveDetails(updates, originals, leaseToken, profile.alias, profile.owner, {
+        avatarKey: currentAvatarKey,
+        avatarCleanupKey: permanentAvatarKey,
       });
       try {
         await s3Client.send(
@@ -404,9 +685,7 @@ export const handler = (async (event: {
         },
       );
     } else if (Object.keys(updates).length > 1) {
-      await updateProfile(updates, {
-        and: [leaseCondition, { deletionDate: { attributeExists: false } }],
-      });
+      await saveDetails(updates, originals, leaseToken, profile.alias, profile.owner);
     }
     return true;
   } finally {

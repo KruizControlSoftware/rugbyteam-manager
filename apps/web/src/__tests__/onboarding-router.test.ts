@@ -1,3 +1,4 @@
+import { clubScope } from "../lib/manager-data";
 import { createMemoryHistory, createRouter } from "@tanstack/react-router";
 import { QueryClient } from "@tanstack/react-query";
 import { expect, test, vi } from "vite-plus/test";
@@ -16,11 +17,18 @@ import {
 import { saveDraft } from "../lib/onboarding-draft";
 import { routeTree } from "../routeTree.gen";
 
-const mocks = vi.hoisted(() => ({ profiles: vi.fn(), players: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  profiles: vi.fn(),
+  players: vi.fn(),
+  current: vi.fn(async (): Promise<{ userId: string } | null> => ({ userId: "me" })),
+  signOut: vi.fn(),
+  getClubDraft: vi.fn(),
+}));
 vi.mock("../lib/amplify-config", () => ({}));
-vi.mock("aws-amplify/auth", () => ({ getCurrentUser: async () => ({ userId: "me" }) }));
+vi.mock("aws-amplify/auth", () => ({ getCurrentUser: mocks.current, signOut: mocks.signOut }));
 vi.mock("../lib/load-amplify-data-client", () => ({
   loadAmplifyDataClient: async () => ({
+    queries: { getClubDraft: mocks.getClubDraft },
     models: {
       ManagerProfile: { list: mocks.profiles },
       Player: { listPlayersByManagerProfileId: mocks.players },
@@ -39,7 +47,15 @@ test.each([
   ["/onboarding-squad", true, "/onboarding-chemistry"],
 ] as const)("restores a signed-in window at %s", async (initial, isPlayersLocked, expected) => {
   mocks.profiles.mockResolvedValue({
-    data: [{ id: "club", owner: "me", teamName: "Test", isPlayersLocked }],
+    data: [
+      {
+        id: "club",
+        owner: "me",
+        createdAt: "2026-01-01T10:00:00.000Z",
+        teamName: "Test",
+        isPlayersLocked,
+      },
+    ],
   });
   mocks.players.mockResolvedValue({
     data: isPlayersLocked
@@ -73,7 +89,7 @@ test("restores a player draft only for its manager and current squad slot", () =
       positionGroup: "Front Row",
       speed: 45,
     });
-    const key = "rugby:squad:club";
+    const key = clubScope({ id: "club", createdAt: "2026-01-01T10:00:00.000Z" }) + "squad";
     saveDraft(key, {
       count: 0,
       editingId: null,
@@ -90,7 +106,12 @@ test("restores a player draft only for its manager and current squad slot", () =
       position: 2,
       stats: { speed: 45 },
     });
-    expect(restorePlayerDraft("rugby:squad:other", [], "active")).toBeUndefined();
+    for (const other of [
+      { id: "other", createdAt: "2026-01-01T10:00:00.000Z" },
+      { id: "club", createdAt: "2026-02-01T10:00:00.000Z" },
+    ]) {
+      expect(restorePlayerDraft(clubScope(other) + "squad", [], "active")).toBeUndefined();
+    }
     expect(restorePlayerDraft(key, [player], "active")).toBeUndefined();
     const remote = values.get(key);
     saveDraft(key, null);
@@ -266,7 +287,15 @@ test("custom cards preserve the selected position for editing, including older s
 
 test("refreshing after Generate All preserves numeric slot order and editable roles", async () => {
   mocks.profiles.mockResolvedValue({
-    data: [{ id: "club", owner: "me", teamName: "Test", isPlayersLocked: false }],
+    data: [
+      {
+        id: "club",
+        owner: "me",
+        createdAt: "2026-01-01T10:00:00.000Z",
+        teamName: "Test",
+        isPlayersLocked: false,
+      },
+    ],
   });
   mocks.players.mockResolvedValue({ data: [] });
   const router = createRouter({
@@ -299,3 +328,45 @@ test("refreshing after Generate All preserves numeric slot order and editable ro
     players.map((_, slot) => (slot < 15 ? "Starters" : slot < 25 ? "Replacement" : "Youth")),
   );
 });
+
+test.each([true, false])(
+  "retirement redirects an old tab and protects a replacement sign-in, same login %s",
+  async (same) => {
+    mocks.profiles
+      .mockReset()
+      .mockResolvedValueOnce({ data: [] })
+      .mockResolvedValue({
+        data: [
+          {
+            id: "other",
+            owner: "other",
+            teamName: "New",
+            createdAt: "2026-02-01T10:00:00.000Z",
+            isPlayersLocked: false,
+          },
+        ],
+      });
+    mocks.players.mockResolvedValue({ data: [] });
+    mocks.getClubDraft.mockResolvedValue({ data: "retired" });
+    mocks.current
+      .mockResolvedValueOnce({ userId: "me" })
+      .mockResolvedValue(same ? { userId: "me" } : { userId: "other" });
+    mocks.signOut.mockReset().mockImplementation(async () => mocks.current.mockResolvedValue(null));
+    try {
+      const router = createRouter({
+        routeTree,
+        history: createMemoryHistory({ initialEntries: ["/onboarding"] }),
+        context: { queryClient: new QueryClient() },
+        isServer: false,
+        origin: "http://localhost",
+      });
+      await router.load();
+      await vi.waitFor(() =>
+        expect(router.state.location.pathname).toBe(same ? "/auth" : "/onboarding-squad"),
+      );
+      expect(mocks.signOut).toHaveBeenCalledTimes(same ? 1 : 0);
+    } finally {
+      mocks.current.mockResolvedValue({ userId: "me" });
+    }
+  },
+);

@@ -4,12 +4,23 @@ import type { generateClient } from "aws-amplify/data";
 import type { Schema } from "../../data/resource";
 import { assertFreeMatchDay } from "./match-availability";
 import { matchIndexDivision, fixtureExpiryEpoch } from "./match-index";
+import { admit, attributes, conditionalFailure } from "./match-admission";
+import type { OutgoingClaim } from "./match-admission";
+import { read, table } from "./onboarding-store";
+import type { Row } from "./onboarding-store";
 
 type BackendDataClient = ReturnType<typeof generateClient<Schema>>;
-type AdHocMatchInput = Omit<Schema["Match"]["type"], "createdAt" | "updatedAt"> & {
+type AdHocMatchInput = {
+  id: string;
+  competitionType: "friendly" | "challenge";
   homeTeamId: string;
+  homeTeamName: string;
   awayTeamId: string;
+  awayTeamName: string;
+  awayIsBot: boolean;
   matchDateGmt: string;
+  initiatorFriendlySlot?: number;
+  initiatorFriendlyWeek?: string;
 };
 
 export async function startMatchWorkflow(
@@ -17,90 +28,122 @@ export async function startMatchWorkflow(
   stateMachineArn: string,
   matchId: string,
   now = new Date(),
+  purpose: "play" | "finalize" = "play",
 ) {
-  let hash = 2_166_136_261;
-  for (const char of matchId) {
-    hash = Math.imul(hash ^ char.charCodeAt(0), 16_777_619) >>> 0;
-  }
-  const name = `match-${hash.toString(16)}-${Math.floor(now.getTime() / 3_600_000)}`;
+  // Standard workflows deduplicate the same name and input. A terminal
+  // repair must not collide with an already failed hourly execution.
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(matchId));
+  const hash = Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  const name =
+    purpose === "finalize"
+      ? "end-" + hash + "-" + Math.floor(now.getTime() / 300_000)
+      : "match-" + hash + "-" + Math.floor(now.getTime() / 3_600_000);
   try {
     await sfnClient.send(
       new StartExecutionCommand({
         stateMachineArn,
         name,
-        input: JSON.stringify({ matches: [{ matchId }] }),
+        input: JSON.stringify({
+          matches: [purpose === "finalize" ? { matchId, finalizeOnly: true } : { matchId }],
+        }),
       }),
     );
   } catch (error) {
-    // Same match/hour retries may reach StartExecution while its first execution
-    // is already running. A different worker is unnecessary; the next hourly
-    // dispatch gets a new name if the first execution failed after closing.
-    if (!(error instanceof Error) || !error.name.includes("ExecutionAlreadyExists")) {
+    if (!(error instanceof Error) || error.name !== "ExecutionAlreadyExists") {
       throw error;
     }
   }
 }
 
+// A workflow start cannot share DynamoDB's transaction. Keep the durable live
+// match on interruption. Reopening or the dispatcher can start that same game.
 export async function startAdHocMatch(
   client: BackendDataClient,
   sfnClient: SFNClient,
   stateMachineArn: string,
   input: AdHocMatchInput,
+  claim: OutgoingClaim,
 ) {
-  const { data: current, errors: getErrors } = await client.models.Match.get({
-    id: String(input.id),
-  });
-  if (getErrors?.length) {
-    throw new Error(getErrors[0]?.message ?? "Could not inspect match claim.");
+  if (!stateMachineArn || input.homeTeamId === input.awayTeamId || !claim.owner) {
+    throw new Error("Cannot start this match.");
   }
+  async function resume(match: Row) {
+    if (
+      match.competitionType?.S !== input.competitionType ||
+      match.initiatorTeamId?.S !== input.homeTeamId ||
+      match.homeTeamId?.S !== input.homeTeamId ||
+      match.awayTeamId?.S !== input.awayTeamId
+    ) {
+      throw new Error("The match was updated elsewhere. Please reload.");
+    }
+    if (match.status?.S === "live") {
+      await startMatchWorkflow(
+        sfnClient,
+        stateMachineArn,
+        input.id,
+        new Date(match.liveStartedAtIso?.S ?? Date.now()),
+      );
+    } else if (match.status?.S !== "completed") {
+      throw new Error("Please reload to check the match status.");
+    }
+    return true;
+  }
+  const current = await read("Match", input.id);
   if (current) {
-    if (
-      current.competitionType !== input.competitionType ||
-      current.initiatorTeamId !== input.initiatorTeamId ||
-      current.homeTeamId !== input.homeTeamId ||
-      current.awayTeamId !== input.awayTeamId
-    ) {
-      throw new Error("The idempotent match claim conflicts with another match.");
-    }
-    if (current.status !== "completed") {
-      await startMatchWorkflow(sfnClient, stateMachineArn, String(current.id));
-    }
-    return String(current.id);
+    return resume(current);
   }
-
-  // An interrupted claim can be resumed later, even after the cup buffer
-  // has begun. Recheck before creating a game, never when reopening one.
-  await assertFreeMatchDay(client, input.homeTeamId, input.awayTeamId, input.matchDateGmt);
-  const created = await client.models.Match.create({
-    ...input,
-    division: matchIndexDivision(input),
-    status: "live",
-    liveStartedAtIso: new Date().toISOString(),
-    // Keep a match that starts just before month rollover long enough to finish.
-    expiresAt: Math.max(
-      fixtureExpiryEpoch(String(input.seasonMonth)),
-      Math.floor(Date.now() / 1000) + 3600,
-    ),
-  });
-  let matchId = created.data ? String(created.data.id) : "";
-  if (created.errors?.length || !matchId) {
-    const recovered = await client.models.Match.get({ id: String(input.id) });
-    if (recovered.errors?.length || !recovered.data) {
-      throw new Error(created.errors?.[0]?.message ?? "Could not create the shared match.");
+  let now: Date;
+  try {
+    now = await assertFreeMatchDay(client, input.homeTeamId, input.awayTeamId, input.matchDateGmt);
+    const iso = now.toISOString();
+    const seasonMonth = iso.slice(0, 7);
+    const division = matchIndexDivision(input);
+    await admit({
+      matchId: input.id,
+      profileIds: [input.homeTeamId, input.awayTeamId],
+      outgoing: { claim, opponent: { name: input.awayTeamName, bot: input.awayIsBot } },
+      game: {
+        Put: {
+          TableName: table("Match"),
+          ConditionExpression: "attribute_not_exists(id)",
+          Item: attributes({
+            ...input,
+            __typename: "Match",
+            matchPartition: "GLOBAL",
+            seasonMonth,
+            division,
+            "division#competitionType": division + "#" + input.competitionType,
+            matchTimeGmt: iso.slice(11, 16),
+            homeIsBot: false,
+            initiatorTeamId: input.homeTeamId,
+            initiatedByHomeTeam: true,
+            status: "live",
+            liveStartedAtIso: iso,
+            createdAt: iso,
+            updatedAt: iso,
+            expiresAt: Math.max(
+              fixtureExpiryEpoch(seasonMonth),
+              Math.floor(now.getTime() / 1000) + 3600,
+            ),
+          }),
+        },
+      },
+    });
+  } catch (error) {
+    // Another tab can win during eligibility checks or the write can lose its response.
+    const winner = await read("Match", input.id);
+    if (winner) {
+      return resume(winner);
     }
-    if (
-      recovered.data.competitionType !== input.competitionType ||
-      recovered.data.initiatorTeamId !== input.initiatorTeamId ||
-      recovered.data.homeTeamId !== input.homeTeamId ||
-      recovered.data.awayTeamId !== input.awayTeamId
-    ) {
-      throw new Error("A competing request created a different match for this claim.");
+    if (conditionalFailure(error)) {
+      throw new Error("The opponent or match was updated elsewhere. Please reload.", {
+        cause: error,
+      });
     }
-    matchId = String(recovered.data.id);
+    throw error;
   }
-
-  // The Step Functions worker is the single server-side match authority.
-  // Duplicate executions are safe because MatchSession and event IDs are stable.
-  await startMatchWorkflow(sfnClient, stateMachineArn, matchId);
-  return matchId;
+  await startMatchWorkflow(sfnClient, stateMachineArn, input.id, now);
+  return false;
 }

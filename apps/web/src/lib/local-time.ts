@@ -34,13 +34,7 @@ export function kickoffOptions(day = new Date().toISOString().slice(0, 10)) {
   });
 }
 
-export function kickoffChangeDate(now = new Date()) {
-  return new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 8 - now.getUTCDay()),
-  )
-    .toISOString()
-    .slice(0, 10);
-}
+export { kickoffChangeDate } from "@rugbyteam-manager/schemas";
 
 // Week 1 includes the first day of the month. Subsequent weeks start on Monday.
 export function seasonWeek(now: Date) {

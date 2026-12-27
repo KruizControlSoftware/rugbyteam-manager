@@ -1,0 +1,273 @@
+import { beforeEach, expect, test, vi } from "vite-plus/test";
+import { handler as read } from "./handler";
+import { handler as send } from "../submit-match-command/handler";
+
+const db = vi.hoisted(() => ({
+  session: vi.fn(),
+  match: vi.fn(),
+  profile: vi.fn(),
+  create:
+    vi.fn<
+      (
+        command: ReturnType<typeof stored>,
+      ) => Promise<{ data?: object; errors?: Array<{ message: string }> }>
+    >(),
+  previousCommand: vi.fn(),
+  commands: vi.fn(),
+}));
+vi.mock("aws-amplify", () => ({ Amplify: { configure: vi.fn() } }));
+vi.mock("@aws-amplify/backend/function/runtime", () => ({
+  getAmplifyDataClientConfig: async () => ({}),
+}));
+vi.mock("$amplify/env/get-match-session", () => ({ env: {} }));
+vi.mock("$amplify/env/submit-match-command", () => ({ env: {} }));
+vi.mock("aws-amplify/data", () => ({
+  generateClient: () => ({
+    models: {
+      Match: { get: db.match },
+      ManagerProfile: { get: db.profile },
+      MatchSession: { get: db.session },
+      MatchCommand: {
+        get: db.previousCommand,
+        create: db.create,
+        listMatchCommandsByMatchAndTime: db.commands,
+      },
+    },
+  }),
+}));
+const game = { homeTeamId: "home", awayTeamId: "away", status: "live" };
+const plan = ["away", "home", "away"];
+const session = {
+  status: "live",
+  tryWinnersJson: JSON.stringify(plan),
+  initialStateJson: JSON.stringify({
+    teams: [{ teamId: "home", private: "private-roster" }, { teamId: "away" }],
+  }),
+};
+function request(sub: string, id: string) {
+  return {
+    identity: { sub },
+    arguments: {
+      matchId: "fixture",
+      managerProfileId: id,
+      commandId: "test-command",
+      commandType: "strategy",
+      payload: JSON.stringify({ switchId: "wideTempo", enabled: true }),
+    },
+  };
+}
+beforeEach(() => {
+  vi.resetAllMocks();
+  db.profile.mockImplementation(async ({ id }) => ({
+    data: { id, owner: id + "::account", training: "private-training" },
+  }));
+  db.match.mockResolvedValue({ data: game });
+  db.session.mockResolvedValue({ data: { ...session, eventSequence: 0 } });
+  db.previousCommand.mockResolvedValue({ data: null });
+  db.create.mockResolvedValue({ data: {} });
+  db.commands.mockResolvedValue({ data: [] });
+});
+
+test.each([0, 1, 2, 3, 4])(
+  "only published tries reach each participant at checkpoint %i",
+  async (eventSequence) => {
+    db.session.mockResolvedValue({ data: { ...session, eventSequence } });
+    for (const id of ["home", "away"]) {
+      const response = await read(request(id, id));
+      expect(response.winners).toBe(JSON.stringify(plan.slice(0, eventSequence)));
+      expect(JSON.stringify(response)).not.toContain("private-");
+    }
+  },
+);
+
+test.each([
+  ["other", "home"],
+  ["home", "away"],
+  ["other", "other"],
+  ["", "home"],
+  ["home::account", "home"],
+])("separate manager %s cannot use %s to read or submit", async (sub, id) => {
+  const input = request(sub, id);
+  await expect(read(input)).rejects.toThrow();
+  await expect(send(input)).rejects.toThrow();
+  expect(db.create).not.toHaveBeenCalled();
+  expect(db.commands).not.toHaveBeenCalled();
+});
+test("only the correct live team can submit a command", async () => {
+  await expect(send(request("home", "home"))).resolves.toMatchObject({ accepted: true });
+  db.match.mockResolvedValue({ data: { ...game, awayIsBot: true } });
+  await expect(send(request("away", "away"))).rejects.toThrow();
+  db.match.mockResolvedValue({
+    data: { ...game, status: "completed", homeScore: 5, awayScore: 10 },
+  });
+  await expect(send(request("home", "home"))).rejects.toThrow();
+  expect(db.create).toHaveBeenCalledTimes(1);
+  expect((await read(request("away", "away"))).status).toBe("completed");
+});
+test.each([
+  { eventSequence: -1 },
+  { eventSequence: 99 },
+  { eventSequence: 1, tryWinnersJson: "bad" },
+  { eventSequence: 1, tryWinnersJson: '["unknown"]' },
+])("invalid commentary fails closed %j", async (fields) => {
+  db.session.mockResolvedValue({ data: { ...session, ...fields } });
+  expect((await read(request("home", "home"))).winners).toBe("[]");
+});
+
+function stored(id: string, enabled: boolean, team = "home", time = 0) {
+  return {
+    id,
+    managerProfileId: team,
+    matchId: "fixture",
+    commandType: "strategy",
+    submittedAtIso: new Date(Date.parse("2026-12-27T16:00:00Z") + time).toISOString(),
+    payload: JSON.stringify({ switchId: "wideTempo", enabled, extra: "private-command" }),
+  };
+}
+
+const checkpoint = {
+  ...session,
+  currentStateJson: JSON.stringify({
+    matchId: "fixture",
+    teams: [
+      {
+        teamId: "home",
+        managerStrategy: [
+          { switchId: "territoryKick", enabled: false, extra: "private-details" },
+          { switchId: "wideTempo", enabled: true },
+          { switchId: "unknown", enabled: true },
+          { switchId: "benchImpact", enabled: "false" },
+        ],
+      },
+      { teamId: "away", managerStrategy: [{ switchId: "pickAndGo", enabled: false }] },
+    ],
+    appliedCommandIds: ["private-previous"],
+  }),
+};
+
+test("a reconnect returns only each manager's switches and catches accepted commands before a checkpoint", async () => {
+  db.session.mockResolvedValue({ data: checkpoint });
+  db.commands.mockImplementation(({ nextToken }: { nextToken?: string }) =>
+    nextToken
+      ? {
+          data: [
+            stored("private-earlier", true, "home", 10),
+            stored("private-other-team", true, "away", 50),
+            { ...stored("private-other-match", true, "home", 50), matchId: "unrelated" },
+            { ...stored("private-instruction", true, "home", 55), commandType: "replacement" },
+            { ...stored("private-malformed", true, "home", 60), payload: "invalid" },
+          ],
+        }
+      : { data: [stored("private-later", false, "home", 20)], nextToken: "more" },
+  );
+  const home = await read(request("home", "home"));
+  const away = await read(request("away", "away"));
+  expect(db.commands).toHaveBeenCalledTimes(4);
+  expect(db.commands).toHaveBeenCalledWith(
+    expect.objectContaining({
+      matchId: "fixture",
+      filter: { managerProfileId: { eq: "home" }, commandType: { eq: "strategy" } },
+    }),
+    expect.anything(),
+  );
+  expect(home.managerStrategy).toEqual([
+    { switchId: "territoryKick", enabled: false },
+    { switchId: "wideTempo", enabled: false, version: expect.any(String) },
+  ]);
+  expect(away.managerStrategy).toEqual([
+    { switchId: "pickAndGo", enabled: false },
+    { switchId: "wideTempo", enabled: true, version: expect.any(String) },
+  ]);
+  expect(JSON.stringify([home, away])).not.toContain("private-");
+});
+
+test("a newer saved switch wins over an older command page and a duplicate returns the original receipt", async () => {
+  const input = request("home", "home");
+  const receipt = await send(input);
+  const [command] = db.create.mock.calls[0];
+  expect(receipt.tactic).toEqual({
+    switchId: "wideTempo",
+    enabled: true,
+    version: expect.any(String),
+  });
+  db.session.mockResolvedValue({
+    data: {
+      ...session,
+      currentStateJson: {
+        matchId: "fixture",
+        teams: [{ teamId: "home", managerStrategy: [receipt.tactic] }],
+      },
+    },
+  });
+  db.commands.mockResolvedValue({
+    data: [{ ...stored("earlier", false), submittedAtIso: "2020-01-01T00:00:00.000Z" }],
+  });
+  expect((await read(input)).managerStrategy).toEqual([receipt.tactic]);
+  db.previousCommand.mockResolvedValue({ data: command });
+  input.arguments.payload = JSON.stringify({ switchId: "wideTempo", enabled: false });
+  expect(await send(input)).toMatchObject({ duplicate: true, tactic: receipt.tactic });
+  expect(db.create).toHaveBeenCalledTimes(1);
+});
+
+test("a lost response recovers the original stored setting instead of the resubmitted value", async () => {
+  db.create.mockResolvedValue({ errors: [{ message: "write interrupted" }] });
+  db.previousCommand
+    .mockResolvedValueOnce({ data: null })
+    .mockResolvedValueOnce({ data: stored("test-command", false) });
+  expect(await send(request("home", "home"))).toMatchObject({
+    accepted: true,
+    duplicate: true,
+    tactic: { switchId: "wideTempo", enabled: false },
+  });
+});
+
+test("equal timestamps give the same answer regardless of command order", async () => {
+  const rows = [stored("a", true), stored("b", false)];
+  db.commands
+    .mockResolvedValueOnce({ data: rows })
+    .mockResolvedValueOnce({ data: [rows[1], rows[0]] });
+  const first = await read(request("home", "home"));
+  expect(first.managerStrategy).toHaveLength(1);
+  expect((await read(request("home", "home"))).managerStrategy).toEqual(first.managerStrategy);
+});
+
+test("a failed page retains the last complete checkpoint and score for a retry", async () => {
+  db.session.mockResolvedValue({ data: { ...checkpoint, homeTries: 1, eventSequence: 1 } });
+  db.commands
+    .mockResolvedValueOnce({ data: [stored("later", false)], nextToken: "second" })
+    .mockResolvedValueOnce({ errors: [{ message: "offline" }] });
+  const result = await read(request("home", "home"));
+  expect(result).toMatchObject({
+    tacticsAvailable: false,
+    homeTries: 1,
+    managerStrategy: [
+      { switchId: "territoryKick", enabled: false },
+      { switchId: "wideTempo", enabled: true },
+    ],
+  });
+  expect((await read(request("home", "home"))).tacticsAvailable).toBe(true);
+});
+
+test("a completed match needs no index read and ignores a different fixture's checkpoint", async () => {
+  db.session.mockResolvedValue({
+    data: {
+      ...checkpoint,
+      currentStateJson: checkpoint.currentStateJson.replace("fixture", "unrelated"),
+    },
+  });
+  db.match.mockResolvedValue({ data: { ...game, status: "completed" } });
+  expect((await read(request("home", "home"))).managerStrategy).toEqual([]);
+  expect(db.commands).not.toHaveBeenCalled();
+});
+
+test.each([
+  "{}",
+  "not json",
+  '{"switchId":"__proto__","enabled":true}',
+  '{"switchId":"wideTempo","enabled":"false"}',
+])("malformed strategy %s is rejected before recording", async (payload) => {
+  const input = request("home", "home");
+  input.arguments.payload = payload;
+  await expect(send(input)).rejects.toThrow("valid tactical switch");
+  expect(db.create).not.toHaveBeenCalled();
+});

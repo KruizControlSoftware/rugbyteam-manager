@@ -42,6 +42,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 async function open() {
@@ -122,4 +123,34 @@ test("submission flushes the latest edit and completion stops all draft writes",
   await first.flush();
   expect(local.size).toBe(0);
   expect(api.save).toHaveBeenCalledTimes(1);
+});
+
+test("an abandoned offline edit is discarded after 30 days without republishing it", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-01T01:00:00Z"));
+  const first = await open();
+  first.stage(values);
+  vi.setSystemTime(new Date("2026-12-31T00:59:59Z"));
+  expect((await open()).values).toEqual(values);
+  vi.setSystemTime(new Date("2026-12-31T01:00:00Z"));
+  await expect(first.flush()).rejects.toThrow("ConditionalCheckFailed");
+  const empty = await open();
+  expect(empty.resume).toBe(false);
+  expect(empty.values.alias).toBe("");
+  expect(local.has(key)).toBe(false);
+  expect(api.save).not.toHaveBeenCalled();
+  empty.stage(values);
+  await empty.flush();
+  expect((await open()).values).toEqual(values);
+});
+
+test("only a confirmed retirement discards a pending club setup", async () => {
+  local.set(key, JSON.stringify(values));
+  api.get.mockRejectedValueOnce(new Error("offline"));
+  await expect(fetchClubDraft("owner")).rejects.toThrow("offline");
+  expect(local.has(key)).toBe(true);
+  api.get.mockResolvedValueOnce({ data: "retired" });
+  await expect(fetchClubDraft("owner")).resolves.toBe("retired");
+  expect(local.has(key)).toBe(false);
+  expect(api.save).not.toHaveBeenCalled();
 });

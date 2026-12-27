@@ -1,4 +1,5 @@
 import { onboardingPath } from "@/lib/onboarding-progress";
+import { cleanEstablishedClubCache } from "@/lib/manager-data";
 import { redirect } from "@tanstack/react-router";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { GENERATE_SQUAD_DRAFT, TOTAL_INITIAL_SQUAD_SIZE } from "@rugbyteam-manager/schemas";
@@ -16,6 +17,7 @@ export async function checkManagerStep(userId: string, path: string) {
       (p) => p.owner === userId || String(p.owner ?? "").startsWith(userId + "::"),
     );
     if (profile) {
+      cleanEstablishedClubCache(userId, profile);
       const to = onboardingPath(profile);
       if (path !== to && !(path === "/about" && to === "/")) {
         throw redirect({ to, replace: true });

@@ -5,59 +5,14 @@ import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtim
 import { SFNClient } from "@aws-sdk/client-sfn";
 import { env } from "$amplify/env/claim-friendly-match";
 import { startAdHocMatch } from "../shared/start-ad-hoc-match";
-import { assertFreeMatchDay, readOpponentLineup } from "../shared/match-availability";
+import { read } from "../shared/onboarding-store";
+import { readOpponentLineup } from "../shared/match-availability";
 import type { Schema } from "../../data/resource";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 const sfnClient = new SFNClient({});
-
-async function ensureClaimMatchStarted(
-  profile: { id: string; teamName: string },
-  claim: FriendlyClaim,
-  week: string,
-) {
-  const now = new Date();
-  return startAdHocMatch(client, sfnClient, env.MATCH_SIMULATOR_STATE_MACHINE_ARN, {
-    id: `friendly-${profile.id}-${week}-${claim.slot}`,
-    matchPartition: "GLOBAL",
-    seasonMonth: now.toISOString().slice(0, 7),
-    competitionType: "friendly",
-    division: null,
-    cupLevel: null,
-    cupRound: null,
-    matchDateGmt: now.toISOString().slice(0, 10),
-    matchTimeGmt: `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`,
-    homeTeamId: String(profile.id),
-    homeTeamName: String(profile.teamName),
-    homeIsBot: false,
-    awayTeamId: claim.opponentTeamId,
-    awayTeamName: claim.teamName,
-    awayIsBot: claim.botControlled,
-    initiatedByHomeTeam: true,
-    initiatorTeamId: String(profile.id),
-    initiatorFriendlySlot: claim.slot,
-    initiatorFriendlyWeek: week,
-    homeScore: null,
-    awayScore: null,
-    liveStartedAtIso: now.toISOString(),
-    expiresAt: Math.floor(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1) / 1000),
-  });
-}
-
-const CONDITIONAL_PROFILE_UPDATE = /* GraphQL */ `
-  mutation ClaimFriendlyMatch(
-    $input: UpdateManagerProfileInput!
-    $condition: ModelManagerProfileConditionInput
-  ) {
-    updateManagerProfile(input: $input, condition: $condition) {
-      id
-      friendlyMatchGmtWeek
-      friendlyMatchClaimsJson
-    }
-  }
-`;
 
 interface FriendlyClaim {
   slot: number;
@@ -174,46 +129,6 @@ async function getClaimPreview(
   };
 }
 
-function profileUpdateCondition(
-  currentWeek: string | null,
-  oldClaims: string | null,
-  allowScheduledDeletion = false,
-) {
-  return {
-    and: [
-      currentWeek
-        ? { friendlyMatchGmtWeek: { eq: currentWeek } }
-        : {
-            or: [
-              { friendlyMatchGmtWeek: { attributeExists: false } },
-              { friendlyMatchGmtWeek: { eq: null } },
-            ],
-          },
-      oldClaims
-        ? { friendlyMatchClaimsJson: { eq: oldClaims } }
-        : {
-            or: [
-              { friendlyMatchClaimsJson: { attributeExists: false } },
-              { friendlyMatchClaimsJson: { eq: null } },
-            ],
-          },
-      {
-        or: [
-          { deletionStartedAt: { attributeExists: false } },
-          { deletionStartedAt: { eq: null } },
-        ],
-      },
-      ...(allowScheduledDeletion
-        ? []
-        : [
-            {
-              or: [{ deletionDate: { attributeExists: false } }, { deletionDate: { eq: null } }],
-            },
-          ]),
-    ],
-  };
-}
-
 type Handler = Schema["claimFriendlyMatch"]["functionHandler"];
 export const handler = (async (event: {
   arguments: Parameters<Handler>[0]["arguments"];
@@ -278,62 +193,53 @@ export const handler = (async (event: {
       return { kind: "completed", slot };
     }
 
-    const nextClaims = claims.map((item) =>
-      item.slot === slot ? { ...item, status: "played" } : item,
-    );
-    const result = await client.graphql({
-      query: CONDITIONAL_PROFILE_UPDATE,
-      variables: {
-        input: {
-          id: managerProfileId,
-          friendlyMatchGmtWeek: week,
-          friendlyMatchClaimsJson: JSON.stringify(nextClaims),
-        },
-        condition: profileUpdateCondition(
-          week,
-          readClaimsField(profile.friendlyMatchClaimsJson),
-          true,
-        ),
-      },
-    });
-    if ("errors" in result && result.errors?.length) {
-      const { data: latest, errors } = await client.models.ManagerProfile.get({
-        id: managerProfileId,
-      });
-      if (errors?.length || !latest) {
-        throw new Error(errors?.[0]?.message ?? "Could not complete the friendly-match slot.");
-      }
-      const latestClaims =
-        latest.friendlyMatchGmtWeek === week
-          ? readClaims(readClaimsField(latest.friendlyMatchClaimsJson))
-          : [];
-      if (latestClaims.find((item) => item.slot === slot)?.status !== "played") {
-        throw new Error(result.errors[0]?.message ?? "Could not complete the friendly-match slot.");
-      }
-    }
-    return { kind: "completed", slot };
+    // Completion belongs to the match worker. A client cannot free an active slot.
+    throw new Error("The friendly match is still being finalized. Please reload.");
   }
 
-  const savedClaim = claims.find((item) => item.slot === slot);
-  if (savedClaim) {
-    await ensureClaimMatchStarted(
-      { id: String(profile.id), teamName: String(profile.teamName) },
-      savedClaim,
-      week,
-    );
-    return getClaimPreview(managerProfileId, savedClaim, week, claims.length, true);
+  const oldClaims = readClaimsField(profile.friendlyMatchClaimsJson);
+  const expected = { friendlyMatchGmtWeek: storedWeek, friendlyMatchClaimsJson: oldClaims };
+  const existing =
+    claims.find((item) => item.slot === slot) ?? claims.find((item) => item.status === "claimed");
+  if (existing?.status === "played") {
+    return getClaimPreview(managerProfileId, existing, week, claims.length, true);
   }
-  // Only one claimed-but-not-yet-finished match may be active. A fresh device
-  // therefore resumes that slot instead of allocating a second slot after a
-  // lost response or while the first device is still rendering the fake match.
-  const pendingClaim = claims.find((item) => item.status === "claimed");
-  if (pendingClaim) {
-    await ensureClaimMatchStarted(
-      { id: String(profile.id), teamName: String(profile.teamName) },
-      pendingClaim,
-      week,
+  async function start(claim: FriendlyClaim, rankingBefore?: number) {
+    const changes =
+      rankingBefore === undefined
+        ? undefined
+        : {
+            friendlyMatchGmtWeek: week,
+            friendlyMatchClaimsJson: JSON.stringify([...claims, claim]),
+          };
+    return startAdHocMatch(
+      client,
+      sfnClient,
+      env.MATCH_SIMULATOR_STATE_MACHINE_ARN,
+      {
+        id: `friendly-${managerProfileId}-${week}-${claim.slot}`,
+        competitionType: "friendly",
+        matchDateGmt: todayGmt,
+        homeTeamId: managerProfileId,
+        homeTeamName: String(profile?.teamName),
+        awayTeamId: claim.opponentTeamId,
+        awayTeamName: claim.teamName,
+        awayIsBot: claim.botControlled,
+        initiatorFriendlySlot: claim.slot,
+        initiatorFriendlyWeek: week,
+      },
+      {
+        owner: String(profile?.owner ?? ""),
+        expected,
+        changes,
+        rankings:
+          rankingBefore === undefined ? undefined : { home: rankingBefore, away: claim.ranking },
+      },
     );
-    return getClaimPreview(managerProfileId, pendingClaim, week, claims.length, true);
+  }
+  if (existing) {
+    await start(existing);
+    return getClaimPreview(managerProfileId, existing, week, claims.length, true);
   }
   if (claims.length >= 5) {
     return { kind: "limit", matchesRemaining: 0 };
@@ -388,13 +294,8 @@ export const handler = (async (event: {
   ) {
     throw new Error("That team is no longer available. Refresh and try again.");
   }
-  await assertFreeMatchDay(client, managerProfileId, opponentTeamId, todayGmt);
-
   const seedValues = new Uint32Array(1);
   crypto.getRandomValues(seedValues);
-  // This seed is enough for every client to render the same fake result. The
-  // game engine must replace it with an authoritative Match keyed by profile,
-  // GMT week, and slot, then persist the real score and event log on that Match.
   const newClaim: FriendlyClaim = {
     slot,
     opponentTeamId,
@@ -406,50 +307,19 @@ export const handler = (async (event: {
     status: "claimed",
   };
 
-  const oldClaims = readClaimsField(profile.friendlyMatchClaimsJson);
-  const nextClaims = [...claims, newClaim];
-  const result = await client.graphql({
-    query: CONDITIONAL_PROFILE_UPDATE,
-    variables: {
-      input: {
-        id: managerProfileId,
-        friendlyMatchGmtWeek: week,
-        friendlyMatchClaimsJson: JSON.stringify(nextClaims),
-      },
-      condition: profileUpdateCondition(storedWeek, oldClaims),
-    },
-  });
-  if (!("errors" in result) || !result.errors?.length) {
-    await ensureClaimMatchStarted(
-      { id: String(profile.id), teamName: String(profile.teamName) },
-      newClaim,
-      week,
-    );
-    return getClaimPreview(managerProfileId, newClaim, week, nextClaims.length, false);
+  const replayed = await start(newClaim, requesterRanking.ranking);
+  if (!replayed) {
+    return getClaimPreview(managerProfileId, newClaim, week, claims.length + 1, false);
   }
-
-  // A concurrent request may have won this same slot. Return its claim even
-  // when its selected opponent differs; the caller reviews the winner's data.
-  const { data: latest, errors: latestErrors } = await client.models.ManagerProfile.get({
-    id: managerProfileId,
-  });
-  if (latestErrors?.length || !latest) {
-    throw new Error(latestErrors?.[0]?.message ?? "Could not recover the friendly-match slot.");
+  // An identical competing request chose its own seed. Return the committed one.
+  const current = await read("ManagerProfile", managerProfileId);
+  const latest =
+    current?.friendlyMatchGmtWeek?.S === week ? readClaims(current.friendlyMatchClaimsJson?.S) : [];
+  const winner = latest.find(
+    (item) => item.slot === slot && item.opponentTeamId === opponentTeamId,
+  );
+  if (!winner) {
+    throw new Error("The weekly friendly-match list changed. Please reload.");
   }
-  const latestClaims =
-    latest.friendlyMatchGmtWeek === week
-      ? readClaims(readClaimsField(latest.friendlyMatchClaimsJson))
-      : [];
-  const winner =
-    latestClaims.find((item) => item.slot === slot) ??
-    latestClaims.find((item) => item.status === "claimed");
-  if (winner) {
-    await ensureClaimMatchStarted(
-      { id: String(latest.id), teamName: String(latest.teamName) },
-      winner,
-      week,
-    );
-    return getClaimPreview(managerProfileId, winner, week, latestClaims.length, true);
-  }
-  throw new Error(result.errors[0]?.message ?? "Could not claim the friendly-match slot.");
+  return getClaimPreview(managerProfileId, winner, week, latest.length, true);
 }) satisfies Handler;

@@ -1,3 +1,4 @@
+import { clubScope } from "@/lib/manager-data";
 import { assertServiceResult } from "@/lib/manager-data";
 import { BackToTop } from "@/components/BackToTop";
 import { PriorityLabel, RatingValue } from "@/components/ui/rating";
@@ -97,6 +98,7 @@ function getPositionGroupForNumber(posNumber: StartingPositionNumber): PositionG
 }
 
 export const Route = createFileRoute("/_authenticated/onboarding-squad")({
+  gcTime: 0,
   loader: {
     staleReloadMode: "blocking",
     handler: async ({ context: { profile: rawProfile } }) => {
@@ -137,6 +139,7 @@ export const Route = createFileRoute("/_authenticated/onboarding-squad")({
       return {
         profile: {
           id: String(rawProfile.id),
+          createdAt: rawProfile.createdAt,
           teamName: String(rawProfile.teamName),
           savedDraft,
         },
@@ -144,7 +147,10 @@ export const Route = createFileRoute("/_authenticated/onboarding-squad")({
       };
     },
   },
-  component: OnboardingSquadWizard,
+  component: function ClubEditor() {
+    const { profile } = Route.useLoaderData();
+    return <OnboardingSquadWizard key={clubScope(profile)} />;
+  },
 });
 
 export { buildTemplateStats };
@@ -350,7 +356,7 @@ function OnboardingSquadWizard() {
 
   const nextStatus: PlayerStatus = activePlayers.length < MAX_ACTIVE_PLAYERS ? "active" : "youth";
 
-  const draftKey = "rugby:squad:" + profile.id;
+  const draftKey = clubScope(profile) + "squad";
   const [draft] = useState(() =>
     restorePlayerDraft(draftKey, players, nextStatus, profile.savedDraft),
   );

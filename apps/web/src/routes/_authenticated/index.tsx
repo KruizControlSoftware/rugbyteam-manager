@@ -1,7 +1,13 @@
 import { fetchAuthSession } from "aws-amplify/auth";
 import { localDateTime, matchInstant, seasonWeek } from "@/lib/local-time";
 import { projectPendingKickoff } from "@/lib/fixture-kickoff";
-import { listManagerRows, readManagerCache, writeManagerCache } from "@/lib/manager-data";
+import {
+  clubScope,
+  invalidateChallengeRanking,
+  listManagerRows,
+  readManagerCache,
+  writeManagerCache,
+} from "@/lib/manager-data";
 import { byCreationOrder } from "@/lib/roster";
 import {
   lazy,
@@ -16,6 +22,7 @@ import {
 import { z } from "zod";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
 import { DashboardRefresh, useDashboardRevision } from "@/components/DashboardRefresh";
+import { dashboardDrafts } from "@/lib/dashboard-draft";
 import { ViewTitle } from "@/components/ui/view-title";
 import Header from "@/components/Header";
 import { AppMenu, AppMenuItem } from "@/components/ui/app-menu";
@@ -308,7 +315,11 @@ export async function loadDashboardData(
   ];
 
   const scheduleEntries: Array<TrainingScheduleEntry> = rawSchedules.flatMap((item) => {
+    if (item.cleanupStartedAt) {
+      return [];
+    }
     const parsed = TrainingScheduleEntrySchema.safeParse({
+      updatedAt: item.updatedAt,
       id: String(item.id),
       managerProfileId: String(rawProfile.id),
       trainingOptionId: String(item.trainingOptionId),
@@ -334,6 +345,13 @@ export async function loadDashboardData(
   return {
     profile: {
       id: String(rawProfile.id),
+      createdAt: rawProfile.createdAt,
+      deletionRevision: Number(rawProfile.deletionRevision ?? 0),
+      deletionStartedAt: rawProfile.deletionStartedAt ?? null,
+      lineupRevision: Number(rawProfile.lineupRevision ?? 0),
+      editDrafts: dashboardDrafts(rawProfile),
+      kickoffRevision: Number(rawProfile.kickoffRevision ?? 0),
+      trainingRevision: String(rawProfile.trainingRevision ?? "initial"),
       alias: String(rawProfile.alias),
       teamName: String(rawProfile.teamName),
       canManageTraining: Array.isArray(groups) && groups.includes("Admin"),
@@ -394,39 +412,41 @@ export const Route = createFileRoute("/_authenticated/")({
       ])
       .optional(),
   }),
-  loader: ({ context }) => loadDashboardData(context.profile),
+  gcTime: 0,
+  loader: {
+    staleReloadMode: "blocking",
+    handler: ({ context }) => loadDashboardData(context.profile),
+  },
   component: DashboardLayout,
 });
 
 function DashboardLayout() {
   const baseline = Route.useLoaderData();
   const id = baseline.profile.id;
+  const createdAt = baseline.profile.createdAt;
   const read = useCallback(async () => {
     const client = await loadAmplifyDataClient();
     const result = await client.models.ManagerProfile.get({ id });
-    if (result.errors?.length || result.data?.id !== id || !result.data.isSquadInitialized) {
+    if (
+      result.errors?.length ||
+      result.data?.id !== id ||
+      result.data.createdAt !== createdAt ||
+      !result.data.isSquadInitialized
+    ) {
       throw new Error("Please reload to verify the current manager.", { cause: result });
     }
     return loadDashboardData(result.data);
-  }, [id]);
+  }, [id, createdAt]);
   return (
-    <DashboardRefresh key={id} baseline={baseline} read={read}>
-      {(data) => (
-        <>
-          <ManagerDashboard data={data} />
-          <MarkedForDeletionOverlay
-            key={data.profile.deletionDate ?? "active"}
-            profileId={id}
-            savedDate={data.profile.deletionDate}
-          />
-        </>
-      )}
+    <DashboardRefresh key={clubScope(baseline.profile)} baseline={baseline} read={read}>
+      {(data) => <ManagerDashboard key={data.profile.createdAt} data={data} />}
     </DashboardRefresh>
   );
 }
 
 function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashboardData>> }) {
   const revision = useDashboardRevision();
+  const scope = clubScope(data.profile);
   const {
     profile,
     players,
@@ -445,7 +465,20 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
   const navigate = useNavigate();
   const router = useRouter();
   const refreshKickoff = useCallback(() => router.invalidate(), [router]);
-  const [matchEventVersion, setMatchEventVersion] = useState(0);
+  // A just-acknowledged action can precede the refreshed loader. Never pair a
+  // stale date with a newer revision or hide a newer request for the same day.
+  const [acknowledgedDeletion, setAcknowledgedDeletion] = useState<{
+    deletionDate: string | null;
+    deletionRevision: number;
+  }>();
+  const deletion =
+    acknowledgedDeletion && acknowledgedDeletion.deletionRevision > profile.deletionRevision
+      ? acknowledgedDeletion
+      : profile;
+  const [{ version: matchEventVersion, completedId }, setMatchEvent] = useState<{
+    version: number;
+    completedId?: string;
+  }>({ version: 0 });
   const lastCompleted = useRef<string | null>(null);
   const refreshAfterMatch = useCallback(
     (match: { id: string }) => {
@@ -453,10 +486,11 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
         return;
       }
       lastCompleted.current = match.id;
-      setMatchEventVersion((version) => version + 1);
+      invalidateChallengeRanking(scope, match.id);
+      setMatchEvent(({ version }) => ({ version: version + 1, completedId: match.id }));
       void router.invalidate();
     },
-    [router],
+    [router, scope],
   );
   const [manualMatch, setManualMatch] = useState<SeasonMatchItem | null>(null);
   const [storedMatches, setStoredMatches] = useState<ReadonlyArray<SeasonMatchItem>>(seasonMatches);
@@ -542,7 +576,7 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
       const reviewMonth = current.toISOString().slice(0, 7);
       const monthStartAtTwoGmt = Date.UTC(current.getUTCFullYear(), current.getUTCMonth(), 1, 2);
       const isDue = current.getTime() >= monthStartAtTwoGmt;
-      const dismissedKey = `rugbyteam:season-review:${profile.id}:${reviewMonth}:closed`;
+      const dismissedKey = `${scope}season-review:${reviewMonth}:closed`;
       let isDismissed = dismissedSeasonReviewMonth.current === reviewMonth;
       try {
         isDismissed ||= window.localStorage.getItem(dismissedKey) === "true";
@@ -574,10 +608,10 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
       window.removeEventListener("pageshow", refreshWhenVisible);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [profile.id, reviewFixturesMonth]);
+  }, [scope, reviewFixturesMonth]);
   const gmtDate = now.toISOString().slice(0, 10);
   const isSundayGmt = now.getUTCDay() === 0;
-  const currentChallengePlayedStorageKey = `rugbyteam:challenge-match:${profile.id}:${gmtDate}`;
+  const currentChallengePlayedStorageKey = `${scope}challenge-match:${gmtDate}`;
   const hasPlayedChallengeToday = useChallengePlayedToday(currentChallengePlayedStorageKey);
   const [loadedMatchMenuAvailability, setLoadedMatchMenuAvailability] = useState<{
     gmtDate: string;
@@ -650,7 +684,7 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
       subscription = client.models.MatchLiveEvent.onCreate().subscribe({
         next: (event) => {
           if (event.eventType === "started") {
-            setMatchEventVersion((version) => version + 1);
+            setMatchEvent(({ version }) => ({ version: version + 1 }));
             void router.invalidate();
           }
           if (event.eventType === "completed" && typeof event.matchId === "string") {
@@ -670,20 +704,17 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
     if (typeof window === "undefined") {
       return [];
     }
-    return (
-      readManagerCache(`rugbyteam:today-match:${profile.id}:${gmtDate}`, todayMatchStateSchema) ??
-      []
-    );
+    return readManagerCache(`${scope}today-match:${gmtDate}`, todayMatchStateSchema) ?? [];
   });
   useEffect(() => {
-    const key = `rugbyteam:today-match:${profile.id}:${gmtDate}`;
+    const key = `${scope}today-match:${gmtDate}`;
     try {
       for (let index = localStorage.length - 1; index >= 0; index -= 1) {
         const cachedKey = localStorage.key(index);
         const isOldDailyMatchCache =
-          cachedKey?.startsWith("rugbyteam:today-match:") && cachedKey !== key;
+          cachedKey?.startsWith(scope + "today-match:") && cachedKey !== key;
         const isOldSeasonViewCache =
-          cachedKey?.startsWith("rugbyteam:season-view:") && !cachedKey.endsWith(`:${gmtDate}`);
+          cachedKey?.startsWith(scope + "season-view:") && !cachedKey.endsWith(`:${gmtDate}`);
         if (cachedKey !== null && (isOldDailyMatchCache || isOldSeasonViewCache)) {
           localStorage.removeItem(cachedKey);
         }
@@ -717,7 +748,7 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
     return () => {
       current = false;
     };
-  }, [gmtDate, profile.id, revision]);
+  }, [gmtDate, profile.id, revision, scope]);
   const effectiveDailyState = useMemo(
     () =>
       projectDailyDisplay({
@@ -751,6 +782,22 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
 
   return (
     <div className="min-h-screen bg-slate-950/45 text-slate-100">
+      {deletion.deletionDate && (
+        <MarkedForDeletionOverlay
+          key={deletion.deletionRevision}
+          profileId={profile.id}
+          createdAt={profile.createdAt}
+          deletionDate={deletion.deletionDate}
+          deletionRevision={deletion.deletionRevision}
+          started={Boolean(profile.deletionStartedAt)}
+          onCancelled={() =>
+            setAcknowledgedDeletion({
+              deletionDate: null,
+              deletionRevision: deletion.deletionRevision + 1,
+            })
+          }
+        />
+      )}
       <Header avatarUrl={profile.avatarUrl}>
         <LiveMatchWindow
           myTeamId={profile.id}
@@ -771,7 +818,7 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
               dismissedSeasonReviewMonth.current = seasonReviewMonth;
               try {
                 window.localStorage.setItem(
-                  `rugbyteam:season-review:${profile.id}:${seasonReviewMonth}:closed`,
+                  `${scope}season-review:${seasonReviewMonth}:closed`,
                   "true",
                 );
               } catch {
@@ -784,7 +831,7 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
               dismissedSeasonReviewMonth.current = seasonReviewMonth;
               try {
                 window.localStorage.setItem(
-                  `rugbyteam:season-review:${profile.id}:${seasonReviewMonth}:closed`,
+                  `${scope}season-review:${seasonReviewMonth}:closed`,
                   "true",
                 );
               } catch {
@@ -911,22 +958,25 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
             <TabsContent value="lineup">
               <Suspense fallback={<SectionLoading label="Matchday Lineup" />}>
                 <MatchdayLineupPitch
+                  lineupDraft={profile.editDrafts.lineupEditDraft}
+                  lineupRevision={profile.lineupRevision}
                   managerProfileId={profile.id}
                   players={effectiveDailyState.players}
-                  onSaved={() => void router.invalidate()}
+                  onSaved={() => router.invalidate()}
                 />
               </Suspense>
             </TabsContent>
             <TabsContent value="training" className="grid gap-6">
               <Suspense fallback={<SectionLoading label="Training" />}>
                 <WeeklyTrainingScheduler
+                  trainingRevision={profile.trainingRevision}
                   managerProfileId={profile.id}
                   currentWeek={currentWeek}
                   displayWeek={seasonWeek(now)}
                   players={players}
                   trainingOptions={plannerOptions}
                   scheduleEntries={scheduleEntries}
-                  onRefresh={() => void router.invalidate()}
+                  onRefresh={() => router.invalidate()}
                 />
                 <TeamChemistryCard
                   skills={effectiveDailyState.teamSkills}
@@ -961,6 +1011,7 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
                 key="schedule"
                 matchEventVersion={matchEventVersion}
                 displayMode="schedule"
+                kickoffRevision={profile.kickoffRevision}
                 myTeamId={profile.id}
                 currentDivision={currentDivision}
                 seasonMonth={now.toISOString().slice(0, 7)}
@@ -976,6 +1027,7 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
           ) : (
             <Suspense fallback={<SectionLoading label="Leaderboard" />}>
               <LeaderboardView
+                completedId={completedId}
                 matchEventVersion={matchEventVersion}
                 tab={leaderboardTab}
                 setTab={setLeaderboardTab}
@@ -993,11 +1045,14 @@ function ManagerDashboard({ data }: { data: Awaited<ReturnType<typeof loadDashbo
         <Suspense fallback={null}>
           <UserProfileView
             profile={profile}
+            deletionRevision={deletion.deletionRevision}
+            deletionPending={Boolean(deletion.deletionDate)}
             onClose={() => {
               void navigate({ to: "/", search: { view: "home" } });
               void router.invalidate();
             }}
-            onDeletionScheduled={() => {
+            onDeletionScheduled={(deletionDate, deletionRevision) => {
+              setAcknowledgedDeletion({ deletionDate, deletionRevision });
               void navigate({ to: "/", search: { view: "home" } });
               void router.invalidate();
             }}

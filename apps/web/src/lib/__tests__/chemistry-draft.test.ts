@@ -1,3 +1,4 @@
+import { clubScope } from "../manager-data";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { calculateTeamSkillsPointsSpent } from "@rugbyteam-manager/schemas";
 import {
@@ -20,12 +21,13 @@ const allocation = {
   setPieceRoutines: 41,
   phasePlayStructure: 41,
 };
-const key = "rugby:chemistry:club";
+const club = { id: "club", createdAt: "2026-01-01T10:00:00.000Z" };
+const key = clubScope(club) + "chemistry";
 let stored: string;
 const local = new Map<string, string>();
 
 function open(pool = 1000) {
-  return createChemistryDraft("club", stored, pool);
+  return createChemistryDraft(club, stored, pool);
 }
 
 beforeEach(() => {
@@ -185,7 +187,9 @@ test("a retry after going offline can discover another device's newer draft", as
 
 test("migrates only this manager's affordable legacy allocation", async () => {
   local.set(key, JSON.stringify(allocation));
-  expect(createChemistryDraft("other", null, 1000).skills).toEqual(INITIAL_TEAM_SKILLS);
+  expect(createChemistryDraft({ ...club, id: "other" }, null, 1000).skills).toEqual(
+    INITIAL_TEAM_SKILLS,
+  );
   expect(open(639).restoreLocal).toBe(false);
   const draft = open();
   expect(draft.restoreLocal).toBe(true);
@@ -198,7 +202,7 @@ test("migrates only this manager's affordable legacy allocation", async () => {
 test.each(["broken", '{"count":35}', '{"kind":"chemistry","skills":{}}'])(
   "protects an unexpected stored draft %s",
   async (raw) => {
-    const draft = createChemistryDraft("club", raw, 1000);
+    const draft = createChemistryDraft(club, raw, 1000);
     expect(draft.invalid).toBe(true);
     draft.stage(INITIAL_TEAM_SKILLS);
     await draft.flush();
@@ -252,4 +256,11 @@ test("submission flushes pending edits once and never clears the server draft fr
   expect(JSON.parse(stored).revision).toBe(revision);
   expect(local.has(key)).toBe(false);
   expect(save).toHaveBeenCalledTimes(2);
+});
+
+test("a fresh team never resumes a previous club's pending skills", () => {
+  local.set(key, JSON.stringify(allocation));
+  expect(open().skills).toEqual(allocation);
+  const replacement = { ...club, createdAt: "2026-02-01T10:00:00.000Z" };
+  expect(createChemistryDraft(replacement, null, 1000).skills).toEqual(INITIAL_TEAM_SKILLS);
 });

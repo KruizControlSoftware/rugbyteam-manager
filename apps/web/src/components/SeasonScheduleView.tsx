@@ -1,6 +1,6 @@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 import { TableContainer } from "./ui/table";
-import { readSeasonView, seasonFixtures, seasonViewCacheSchema } from "@/lib/season-view";
+import { readSeasonView, seasonFixtures, standingsRefreshDelay } from "@/lib/season-view";
 import { useRecovery } from "@/components/RecoveryProvider";
 import { DashboardResults } from "./DashboardResults";
 import { MatchCalendar } from "./MatchCalendar";
@@ -8,8 +8,8 @@ import { BotAvatar, TeamName } from "./BotAvatar";
 import { localDateTime, kickoffOptions, kickoffChangeDate, matchInstant } from "@/lib/local-time";
 import { useDayStart } from "@/lib/use-day-start";
 import { projectPendingKickoff } from "@/lib/fixture-kickoff";
-import { useDashboardRevision, useDashboardWrite } from "./DashboardRefresh";
-import { assertServiceResult, readManagerCache, writeManagerCache } from "@/lib/manager-data";
+import { useDashboardClub, useDashboardRevision, useDashboardWrite } from "./DashboardRefresh";
+import { clubScope, assertServiceResult } from "@/lib/manager-data";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
@@ -43,6 +43,7 @@ export interface SeasonScheduleViewProps {
   currentDivision: number;
   seasonMonth: string;
   preferredMatchTimeGmt?: string;
+  kickoffRevision?: number;
   pendingPreferredMatchTimeGmt?: string | null;
   preferredMatchTimeEffectiveDateGmt?: string | null;
   showKickoffTimeControl?: boolean;
@@ -51,119 +52,7 @@ export interface SeasonScheduleViewProps {
   onRefresh?: () => void | Promise<void>;
   onMatchesLoaded?: (matches: ReadonlyArray<SeasonMatchItem>) => void;
   matchEventVersion?: number;
-}
-
-function calculateStandings(
-  standings: ReadonlyArray<LeagueStandingRow>,
-  viewMatches: ReadonlyArray<SeasonMatchItem>,
-  currentDivision: number,
-) {
-  if (standings.length > 0) {
-    return [...standings].sort((a, b) => a.rank - b.rank);
-  }
-  const divisionLeagueMatches = viewMatches.filter(
-    (m) => m.competitionType === "league" && (m.division ?? 1) === currentDivision,
-  );
-
-  const rowsById = new Map<string, LeagueStandingRow>();
-
-  for (const m of divisionLeagueMatches) {
-    if (!rowsById.has(m.homeTeamId)) {
-      rowsById.set(m.homeTeamId, {
-        teamId: m.homeTeamId,
-        teamName: m.homeTeamName,
-        isBot: m.homeIsBot,
-        division: currentDivision,
-        rank: 0,
-        played: 0,
-        won: 0,
-        drawn: 0,
-        lost: 0,
-        pointsFor: 0,
-        pointsAgainst: 0,
-        bonusPoints: 0,
-        tablePoints: 0,
-      });
-    }
-    if (!rowsById.has(m.awayTeamId)) {
-      rowsById.set(m.awayTeamId, {
-        teamId: m.awayTeamId,
-        teamName: m.awayTeamName,
-        isBot: m.awayIsBot,
-        division: currentDivision,
-        rank: 0,
-        played: 0,
-        won: 0,
-        drawn: 0,
-        lost: 0,
-        pointsFor: 0,
-        pointsAgainst: 0,
-        bonusPoints: 0,
-        tablePoints: 0,
-      });
-    }
-
-    if (
-      m.status !== "completed" ||
-      typeof m.homeScore !== "number" ||
-      typeof m.awayScore !== "number"
-    ) {
-      continue;
-    }
-
-    const home = rowsById.get(m.homeTeamId);
-    const away = rowsById.get(m.awayTeamId);
-    if (!home || !away) {
-      continue;
-    }
-
-    home.played += 1;
-    away.played += 1;
-    home.pointsFor += m.homeScore;
-    home.pointsAgainst += m.awayScore;
-    away.pointsFor += m.awayScore;
-    away.pointsAgainst += m.homeScore;
-
-    if (m.homeScore > m.awayScore) {
-      home.won += 1;
-      home.tablePoints += 4;
-      away.lost += 1;
-      if (m.homeScore - m.awayScore <= 7) {
-        away.bonusPoints += 1;
-        away.tablePoints += 1;
-      }
-    } else if (m.awayScore > m.homeScore) {
-      away.won += 1;
-      away.tablePoints += 4;
-      home.lost += 1;
-      if (m.awayScore - m.homeScore <= 7) {
-        home.bonusPoints += 1;
-        home.tablePoints += 1;
-      }
-    } else {
-      home.drawn += 1;
-      away.drawn += 1;
-      home.tablePoints += 2;
-      away.tablePoints += 2;
-    }
-  }
-
-  const sorted = Array.from(rowsById.values()).sort((a, b) => {
-    if (b.tablePoints !== a.tablePoints) {
-      return b.tablePoints - a.tablePoints;
-    }
-    const diffA = a.pointsFor - a.pointsAgainst;
-    const diffB = b.pointsFor - b.pointsAgainst;
-    if (diffB !== diffA) {
-      return diffB - diffA;
-    }
-    return b.pointsFor - a.pointsFor;
-  });
-
-  return sorted.map((row, idx) => ({
-    ...row,
-    rank: idx + 1,
-  }));
+  completedId?: string;
 }
 
 export function SeasonScheduleView({
@@ -173,6 +62,7 @@ export function SeasonScheduleView({
   currentDivision,
   seasonMonth,
   preferredMatchTimeGmt = DEFAULT_MATCH_TIME_GMT,
+  kickoffRevision = 0,
   pendingPreferredMatchTimeGmt,
   preferredMatchTimeEffectiveDateGmt,
   showKickoffTimeControl = true,
@@ -181,6 +71,7 @@ export function SeasonScheduleView({
   onRefresh,
   onMatchesLoaded,
   matchEventVersion = 0,
+  completedId,
 }: SeasonScheduleViewProps) {
   const [selectedArchiveId, setSelectedArchiveId] = useState<string>(archives[0]?.id ?? "");
   const [viewMatches, setViewMatches] = useState<ReadonlyArray<SeasonMatchItem>>(matches);
@@ -191,6 +82,7 @@ export function SeasonScheduleView({
   const [viewError, setViewError] = useState<string | null>(null);
   const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
   const loadRequestId = useRef(0);
+  const standingsTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const queryKey = `${displayMode}:${myTeamId}:${seasonMonth}:${currentDivision}:${preferredMatchTimeGmt}`;
   const viewLoaded = loadedQueryKey === queryKey;
   const [kickoffError, setKickoffError] = useState<string | null>(null);
@@ -200,6 +92,7 @@ export function SeasonScheduleView({
     pendingPreferredMatchTimeGmt || preferredMatchTimeGmt || DEFAULT_MATCH_TIME_GMT;
   const selectedTimeGmt = savingTime ?? persistedPreferredTime;
   const revision = useDashboardRevision();
+  const scope = clubScope(useDashboardClub());
   useDashboardWrite(isSavingTime);
 
   const todayGmt = useDayStart("GMT", displayMode === "schedule" && showKickoffTimeControl);
@@ -216,6 +109,7 @@ export function SeasonScheduleView({
     const requestId = ++loadRequestId.current;
     void loadSeasonView(requestId, true);
     return () => {
+      clearTimeout(standingsTimer.current);
       if (loadRequestId.current === requestId) {
         loadRequestId.current += 1;
       }
@@ -223,49 +117,52 @@ export function SeasonScheduleView({
     // Reload when the active preference rolls over to replace projected times. The loader is deliberately
     // not a dependency because it closes over this exact query identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queryKey, revision, matchEventVersion]);
+  }, [queryKey, scope, revision, matchEventVersion, completedId]);
 
-  async function loadSeasonView(requestId?: number, force = false) {
+  async function loadSeasonView(requestId?: number, force = false, attempt = 0) {
     const activeRequestId = requestId ?? loadRequestId.current;
     if (!force && (viewLoaded || viewLoading)) {
       return;
     }
-    const gmtDate = new Date().toISOString().slice(0, 10);
-    const cacheKey = `rugbyteam:season-view:v3:${myTeamId}:${seasonMonth}:${currentDivision}:${gmtDate}`;
-    const cachePrefix = "rugbyteam:season-view:";
-    try {
-      for (let index = localStorage.length - 1; index >= 0; index -= 1) {
-        const cachedKey = localStorage.key(index);
-        if (cachedKey?.startsWith(cachePrefix) && !cachedKey.endsWith(`:${gmtDate}`)) {
-          localStorage.removeItem(cachedKey);
-        }
-      }
-    } catch {
-      // Storage is an optional cache; the server query remains authoritative.
+    if (activeRequestId !== loadRequestId.current) {
+      return;
     }
+    clearTimeout(standingsTimer.current);
     setViewLoading(true);
     setViewError(null);
     try {
-      const cached =
-        displayMode === "leaderboard" && revision === 0 && matchEventVersion === 0
-          ? readManagerCache(cacheKey, seasonViewCacheSchema)
-          : undefined;
-      const record = cached ?? (await readSeasonView(myTeamId, seasonMonth, currentDivision));
+      const record = await readSeasonView(myTeamId, seasonMonth, currentDivision);
       if (activeRequestId !== loadRequestId.current) {
         return;
-      }
-      if (!cached && displayMode === "leaderboard") {
-        writeManagerCache(cacheKey, record);
       }
       const loadedMatches = seasonFixtures(record);
       setViewMatches(loadedMatches);
       onMatchesLoaded?.(loadedMatches);
-      setViewStandings(
-        (record.standings ?? []).flatMap((row) => {
-          const parsed = LeagueStandingRowSchema.safeParse(row);
-          return parsed.success ? [parsed.data] : [];
-        }),
-      );
+      const standings = record.standings.flatMap((row) => {
+        const parsed = LeagueStandingRowSchema.safeParse(row);
+        return parsed.success ? [parsed.data] : [];
+      });
+      const delay =
+        displayMode === "leaderboard"
+          ? standingsRefreshDelay(
+              loadedMatches,
+              standings,
+              myTeamId,
+              currentDivision,
+              completedId,
+              attempt,
+            )
+          : undefined;
+      if (delay !== undefined) {
+        standingsTimer.current = setTimeout(() => {
+          void loadSeasonView(activeRequestId, true, attempt + 1);
+        }, delay);
+      }
+      // A division is written atomically, but its secondary index may briefly
+      // return two versions. Keep the last coherent table in that case.
+      if (new Set(standings.map((row) => row.rank)).size === standings.length) {
+        setViewStandings(standings);
+      }
       setViewArchives(
         (record.archives ?? []).flatMap((item) => {
           const standingsRaw = item.standings;
@@ -312,11 +209,17 @@ export function SeasonScheduleView({
     setKickoffError(null);
     try {
       const client = await loadAmplifyDataClient();
-      const { errors } = await client.mutations.updatePreferredMatchTime({
+      const { data, errors } = await client.mutations.updatePreferredMatchTime({
         managerProfileId: myTeamId,
         preferredMatchTimeGmt: nextTime,
+        expectedRevision: kickoffRevision,
+        expectedEffectiveDateGmt: changeDate,
       });
-      assertServiceResult(errors, "Could not save the kickoff preference.");
+      assertServiceResult(
+        errors,
+        "Could not confirm the kick-off time. Please reload.",
+        data === nextTime,
+      );
     } catch (error) {
       setSavingTime(null);
       if (recover(error, () => handleKickoffTimeChange(nextTime))) {
@@ -389,7 +292,7 @@ export function SeasonScheduleView({
   }
   const liveStandings =
     displayMode === "leaderboard" && viewLoaded
-      ? calculateStandings(viewStandings, viewMatches, currentDivision)
+      ? [...viewStandings].sort((a, b) => a.rank - b.rank)
       : [];
   const feedback = viewError ? (
     <p
@@ -467,8 +370,7 @@ export function SeasonScheduleView({
                 </h3>
                 {liveStandings.length === 0 ? (
                   <p className="rounded-lg border border-slate-800 bg-card-deep p-4 text-xs text-slate-400">
-                    There are no standings yet. Standings update overnight after each league match
-                    day.
+                    There are no standings yet. Standings update after each Championship match.
                   </p>
                 ) : (
                   <>
@@ -631,12 +533,12 @@ export function SeasonScheduleView({
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-800/80 bg-card-deep">
-                            {selectedArchive.standings.map((row, idx) => {
+                            {selectedArchive.standings.map((row) => {
                               const pointsDiff = row.pointsFor - row.pointsAgainst;
 
                               return (
                                 <tr key={row.teamId} className="text-slate-200">
-                                  <td className="px-3 py-2 font-mono text-slate-400">{idx + 1}</td>
+                                  <td className="px-3 py-2 font-mono text-slate-400">{row.rank}</td>
                                   <td className="px-3 py-2">
                                     <TeamName name={row.teamName} bot={row.isBot} />
                                     {row.isBot && <BotAvatar />}
@@ -658,7 +560,7 @@ export function SeasonScheduleView({
                         </table>
                       </TableContainer>
                       <div className="space-y-2 lg:hidden">
-                        {selectedArchive.standings.map((row, index) => {
+                        {selectedArchive.standings.map((row) => {
                           const pointsDiff = row.pointsFor - row.pointsAgainst;
                           return (
                             <article
@@ -666,10 +568,8 @@ export function SeasonScheduleView({
                               className="rounded-lg border border-slate-800 bg-card-deep p-3 text-xs text-slate-200"
                             >
                               <div className="flex items-center justify-between gap-3">
-                                <span className="min-w-0">
-                                  <span className="mr-2 font-mono text-slate-400">
-                                    #{index + 1}
-                                  </span>
+                                <span className="min-w-0 wrap-anywhere">
+                                  <span className="mr-2 font-mono text-slate-400">#{row.rank}</span>
                                   <span className="font-semibold">
                                     <TeamName name={row.teamName} bot={row.isBot} />
                                   </span>

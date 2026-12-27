@@ -7,6 +7,7 @@ const queries = vi.hoisted(() => ({
   standings: vi.fn(),
   archive: vi.fn(),
 }));
+const listDivisionBots = vi.hoisted(() => vi.fn());
 vi.mock("aws-amplify", () => ({ Amplify: { configure: vi.fn() } }));
 vi.mock("@aws-amplify/backend/function/runtime", () => ({
   getAmplifyDataClientConfig: async () => ({}),
@@ -30,6 +31,7 @@ vi.mock("aws-amplify/data", () => ({
         listMatchesByHomeTeamAndDate: queries.home,
         listMatchesByAwayTeamAndDate: queries.away,
       },
+      BotTeam: { listBotsBySeasonAndDivision: listDivisionBots },
       LeagueStanding: { listStandingsBySeasonAndDivision: queries.standings },
       SeasonArchive: { listArchivesByDivisionAndSeason: queries.archive },
     },
@@ -100,4 +102,25 @@ test("a promoted team sees the previous division in the archive and no division 
     standings: [{ division: 1 }],
     archives: [{ division: 3 }],
   });
+});
+
+test("a replacement club keeps its own place without inheriting a retired robot's games", async () => {
+  for (const query of [queries.home, queries.away, queries.archive]) {
+    query.mockResolvedValue({ data: [] });
+  }
+  const active = "2026-12-L1-bot-9";
+  listDivisionBots.mockResolvedValue({ data: [{ id: active }] });
+  queries.standings.mockResolvedValue({
+    data: [
+      { teamId: "initial-2026-12-old-bot-1", rank: 1, isBot: true, played: 12 },
+      { teamId: active, rank: 2, isBot: true, played: 16, won: 8 },
+      ...Array.from({ length: 9 }, (_, i) => ({ teamId: "team" + i, rank: 3 + i, isBot: i === 0 })),
+      { teamId: "club", rank: 12, isBot: false, played: 1, won: 0 },
+    ],
+  });
+  const result = await handler(event);
+  expect(result.standings).toHaveLength(11);
+  expect(result.standings[0]).toMatchObject({ teamId: active, rank: 1, played: 16, won: 8 });
+  expect(result.standings[10]).toMatchObject({ teamId: "club", rank: 11, played: 1, won: 0 });
+  expect(listDivisionBots).toHaveBeenCalledWith(expect.objectContaining({ selectionSet: ["id"] }));
 });

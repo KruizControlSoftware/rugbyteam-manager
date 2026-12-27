@@ -12,6 +12,57 @@ With deployment approval and the intended AWS project selected on the default pr
 window. Amplify rewrites the generated function environment types during synthesis.
 Use `vp check` alone for local validation when the generated types are available.
 
+#### Upgrading a populated sandbox to reservation-only alias checks
+
+New empty sandboxes need no migration. Before upgrading a populated sandbox,
+keep the previous transactional alias writers in place until the checks below
+pass. If an older writer can still save a profile without reserving the alias,
+pause those writes first. Obtain approval for the specific target and backfill.
+
+1. Verify the selected project, Region, stack and both table bindings. Page
+   through consistent reads of profile `id`, `owner`, `alias` and reservation
+   `id`, `managerProfileId`. Report counts only.
+2. Require each profile ID to equal its owner's subject (before any `::`
+   suffix). Check for valid aliases and unique subjects and normalized aliases
+   using `aliasKey`. Stop on any mismatch, duplicate or orphaned reservation.
+3. For each missing reservation, transact a condition check on the unchanged
+   profile owner and original alias with a put of the normalized alias key and
+   profile ID conditioned on `attribute_not_exists(id)`. Stop and recheck on a
+   conflict. Never replace another manager's claim or rewrite profiles.
+4. Repeat the checks. Deploy only once every profile has exactly its own
+   reservation. Repeat this verification if restoring either table from backup.
+
+Registration looks up the signed-in manager by key. Both registration and
+renaming claim the new alias in the same transaction as the profile write.
+Permanent profile removal records the current and pending avatar paths after
+claiming the profile. Cleanup checks both paths on other profiles before
+deleting a file. If a legacy path lacks the owner's subject, stop and verify
+its ownership independently. Keep the deletion journal for a safe retry.
+Never infer ownership from a filename or remove a shared file manually.
+
+The global ranking reads the ranking index to count and sort entries. Numeric
+pages need names for at most 25 clubs, including the featured three. Name
+sorting and search request the full list and filter it in the browser. The
+daily cache is optional and a dashboard refresh can request fresh data.
+
+#### Amplify root authorization diagnostics
+
+The transformer bundled with `@aws-amplify/graphql-api-construct@1.22.5`
+warns about an empty parent object before checking the authorization rule.
+The version-specific pnpm patch in `patches/` skips that diagnostic only for
+Lambda queries and mutations with a single authenticated Cognito user pool
+rule. These rely on the caller's identity. Keep ownership, participation and
+administrator checks in the handlers. The patch changes no access rules.
+
+On an Amplify upgrade, check whether the upstream transformer still warns on
+these operations. If fixed, remove the patch and its `patchedDependencies`
+entry, refresh the lockfile with `vp install` and review
+`amplify/data/root-authorization.test.mjs` against the new transformer.
+Compare the generated AppSync schema, authorization templates and IAM policies
+before deploying.
+
+### Local development commands
+
 - Check everything is ready:
 
 ```bash
@@ -35,6 +86,158 @@ vp run -r build
 ```bash
 vp run dev
 ```
+
+## Checking failed match and season jobs
+
+The sandbox uses the two existing queues with 14-day retention. Check them after
+the midnight UTC jobs, after match tests and before a season ends. This is a
+manual check. There are no new alarms or messages sent to a person.
+
+1. In the AWS Management Console, select Frankfurt (`eu-central-1`). Open
+   CloudFormation, find the `rugbytest` sandbox and follow the nested
+   `MidnightSeasonJobsStack` link. Under **Resources**, follow each SQS queue's
+   physical link. This avoids guessing generated names.
+2. In **Monitoring**, check the time range and the
+   [SQS metrics](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-available-cloudwatch-metrics.html)
+   `ApproximateNumberOfMessagesVisible`, `ApproximateNumberOfMessagesNotVisible`
+   and `ApproximateAgeOfOldestMessage`. Missing samples do not establish success.
+   Checking the metrics requires no message polling, deletion or redrive.
+3. `MidnightJobFailureQueue` receives failed midnight scheduler deliveries and
+   notifications of failed, timed-out or aborted match and midnight workflows.
+   `FailedEventDeliveryQueue` receives failures delivering those workflow
+   notifications. Check the EventBridge rule's failed invocations and the
+   Scheduler's target errors if an expected run is absent.
+4. Cross-check **Step Functions → Executions** for the relevant UTC window
+   even when the queues are empty. [Workflow status events are best effort](https://docs.aws.amazon.com/step-functions/latest/dg/eventbridge-integration.html).
+   Locate the match workflow in the data stack and the midnight workflow in
+   the midnight stack. Check the failed state, its retries and any later success.
+   Keep execution inputs, game records and raw errors private.
+5. Record the UTC time, task and outcome. Investigate unresolved failures before
+   the next draw or cleanup. Verify the saved result and season before any
+   authorized recovery. Never replay a match or a season job from a queue notice
+   alone. A closed month's draw and standings writes are rejected.
+
+### Championship tie-breaks
+
+Live and final tables compare table points, points difference, points scored
+and wins, in that order, highest first. A remaining tie uses a fixed draw for
+the season. Each club's draw value comes from the season month and permanent
+club ID. The lowest value wins. Reordering fixtures, renaming a club or
+retrying rollover leaves the draw unchanged. Rollover uses the month being
+closed and keeps any already archived places. If the ordering rules change,
+update the version in `divisionVersion` so the next normal standings run
+rechecks tables even when the scores have stayed the same.
+
+### When standings or the next Cup round lag behind full time
+
+After committing a Championship score, the match worker queues an update for
+that division. The worker verifies the source result and writes the standings
+and their input version in one transaction. The open Standings tab uses the
+participant's full-time event to fetch the table again. It checks briefly for
+delayed results and refreshes on return to the tab. A different club's match
+does not send a participant event to the viewer.
+
+The last Cup result due that day can advance complete brackets. The final has
+no subsequent draw. The usual overnight standings job and Monday Cup draw
+remain recovery paths. Unchanged standings and already drawn rounds avoid
+repeat writes. If a match has a confirmed score, check the relevant competition
+worker and scheduled recovery before considering manual intervention. An
+asynchronous notification failure alone need not fail the match workflow.
+
+After the final Championship result in each division, the standings worker
+also prepares totals in a private, expiring entry in the existing monthly
+journal. Rollover checks the full previous season and reuses the totals only
+when the fixture versions match. Otherwise it reads the division independently.
+Final ranks, archiving, deletion, promotions, player changes and new fixtures
+still depend on the month boundary and current membership.
+
+### When a month is waiting for results
+
+The monthly job checks the previous season before final standings, due
+profile deletion, squad changes and new fixtures. It requests recovery from the existing
+dispatcher for overdue or live games. A saved result with an open session uses a
+separate full-time repair. The next attempt checks the results again before
+proceeding. The existing monthly retries wait 45, 90, 180 and 360 seconds.
+
+If retries run out, check the executions and queues above promptly. Scheduled
+fixture and bot expiry can start on the eighth day of the new month at 00:00 UTC.
+Missing or invalid scores, a drop in fixture counts while waiting, differences
+between championship indexes and late results after archiving require investigation.
+Preserve the journal and source records. Check the original fixture, session,
+both clubs' saved history and any existing archive before authorizing a retry.
+Never infer a score from an unfinished game or clear a checkpoint to force progress.
+
+### When a club leaves
+
+The monthly job saves the final division tables before removing clubs. For
+each completed fixture it verifies or writes the participating managers'
+history before pruning that fixture. A missing or conflicting result stops
+the job. Retries reuse the saved standings, including the original ranks
+used to calculate morale. A club replacing a bot mid-season does not inherit
+the bot's results. Opponents keep the points they earned against that bot.
+
+Complete due profile deletions before the new Championship and Cup draws.
+Historical tables show a deleted manager's club as **Former club** with the
+same place and statistics. Bot names remain in the table under archive-only
+keys. Recent matches retain the names and scores recorded at match time
+through their normal expiry. Neither a retired bot roster nor a manager
+profile is needed to display another club's saved results.
+
+## Permanent account deletion and registering again
+
+The game uses one scheduled path for deleting an account, its profile and
+the linked Cognito login. The manager can undo the request until cleanup
+claims it. The due date is the first UTC month boundary after the 32-day
+waiting period. Keep the existing result snapshots and standing positions.
+
+The cleanup worker verifies the profile key and owner against the deletion
+journal. It removes the club data and any verified avatars before calling
+[Cognito AdminDeleteUser](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminDeleteUser.html)
+with the original subject in this project's user pool. A missing login on
+retry is safe. Other failures leave the journal in place. Never retry by
+email, alias or a replacement profile's ID. Deleting a login directly in
+Cognito bypasses the game's workflow and can strand club data.
+
+The last transaction replaces the leased journal with a 48-hour block
+in the setup draft table. It retains only the original subject key, a
+retirement flag and an expiry. Registration and draft writes check both
+rows so old sessions cannot recreate the club. The interval exceeds
+[Cognito's maximum access token lifetime](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-the-access-token.html).
+The expiry is independent of when DynamoDB physically removes the marker.
+A new login receives its own subject and can start over immediately.
+
+Use `clubScope` for browser state after registration. The subject and
+original profile creation timestamp separate drafts, match caches and
+review flags. Setup before registration uses the authenticated subject.
+A verified retirement clears that subject's copies in the current browser.
+A disconnected device can retain old bytes, but a new club never loads them.
+Older unscoped offline edits are ineligible for automatic recovery. Server
+drafts for current clubs remain available.
+
+## Draft and recent match retention
+
+Unregistered club setup expires 30 days after the last saved edit. Opening
+the form does not extend the deadline. The server treats an expired draft as
+absent and rejects edits and registration based on its old revision. A fresh
+draft can replace an expired row immediately. Successful registration consumes
+the draft in the same transaction. The browser drops expired pending edits
+when setup reopens and clears obsolete setup data once it confirms the club.
+Squad, Team Skills, profile and lineup drafts stay with the manager.
+
+Recent matches covers the current UTC month and the preceding two calendar
+months. A December result remains visible through the last day of February.
+Both writers calculate `historyExpiresAt` from the original match date. Keep
+the legacy `MatchHistory.expiresAt` field inactive because some older records
+used the start of the very next month. Final season standings and the recovery
+window for original fixtures are separate.
+
+The read paths enforce these limits while [DynamoDB TTL](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html)
+removes expired rows asynchronously. For an existing installation, verify the
+two TTL fields after deployment. Only assign missing deadlines after confirming
+the target project and tables. Allow 30 full days for undated setup drafts.
+For each historical result verify the recorded date and season still agree,
+then condition the update on the same date, season, existing key and missing
+deadline. Neither migration requires a recurring scan or a manual delete.
 
 ## Local handoff updates
 

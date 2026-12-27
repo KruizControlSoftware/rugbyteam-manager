@@ -47,6 +47,25 @@ const amplifyIndexField = (field: string): never => field as never;
 // without granting access to ordinary signed-in clients.
 const BACKEND_ONLY_AUTH_GROUP = "__backend_functions_only__";
 
+// Build separate field instances for each journal while keeping their access rules identical.
+function journalOwnerFields() {
+  return {
+    owner: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+    managerProfileId: a
+      .id()
+      .required()
+      .authorization((allow) => [allow.owner().to(["read"])]),
+  };
+}
+
+function journalProgressFields() {
+  return {
+    status: a.string().required(),
+    plan: a.json().required(),
+    expiresAt: a.integer(),
+  };
+}
+
 const schema = a
   .schema({
     ManagerProfile: a
@@ -78,6 +97,16 @@ const schema = a
         budget: a.integer().default(500_000),
         isPlayersLocked: a.boolean().default(false),
         onboardingPlayerDraft: a.string(),
+        // Private working copies only. Never read these as published settings or match state.
+        aliasEditDraft: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        teamNameEditDraft: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        nationalityEditDraft: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        preferredLanguageEditDraft: a
+          .string()
+          .authorization((allow) => [allow.owner().to(["read"])]),
+        jerseyColorEditDraft: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        shortsColorEditDraft: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        lineupEditDraft: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         // The player transaction owns this count. Readers can detect a lagging player index.
         rosterCount: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
         isSquadInitialized: a.boolean().default(false),
@@ -91,11 +120,14 @@ const schema = a
         players: a.hasMany("Player", "managerProfileId"),
         currentWeek: a.integer().default(1),
         currentTrainingDay: a.integer().default(1),
+        lineupRevision: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
+        trainingRevision: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         lastProcessedGmtDate: a.string(), // e.g. '2026-12-13' (0:00 GMT daily check)
         lastDecayCheckedGmtDate: a.string(),
         division: a.integer().default(1), // 1 = Highest Tier
         lastMonthlyRolloverMonth: a.string(), // e.g. '2026-12'
         preferredMatchTimeGmt: a.string().default("19:00"), // 'HH:mm' in 24h GMT
+        kickoffRevision: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
         pendingPreferredMatchTimeGmt: a
           .string()
           .authorization((allow) => [allow.owner().to(["read"])]),
@@ -108,6 +140,8 @@ const schema = a
         avatarUpdateLeaseUntilEpochSeconds: a
           .integer()
           .authorization((allow) => [allow.owner().to(["read"])]),
+        // Missing on existing profiles until their next Schedule or Undo.
+        deletionRevision: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
         deletionDate: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         deletionStartedAt: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         // This is a daily idempotency claim only. The fake match score and event log
@@ -321,6 +355,8 @@ const schema = a
       .arguments({
         managerProfileId: a.id().required(),
         assignments: a.json().required(),
+        expectedRevision: a.integer().required(),
+        expectedDraft: a.string(),
       })
       .returns(a.boolean())
       .authorization((allow) => [allow.authenticated()])
@@ -395,15 +431,9 @@ const schema = a
           .string()
           .default("GLOBAL")
           .authorization((allow) => [allow.owner().to(["read"])]),
-        owner: a.string().authorization((allow) => [allow.owner().to(["read"])]),
-        managerProfileId: a
-          .id()
-          .required()
-          .authorization((allow) => [allow.owner().to(["read"])]),
+        ...journalOwnerFields(),
         gmtDate: a.string().required(),
-        status: a.string().required(),
-        plan: a.json().required(),
-        expiresAt: a.integer(),
+        ...journalProgressFields(),
       })
       .secondaryIndexes((index) => [
         index(amplifyIndexField("status"))
@@ -421,15 +451,9 @@ const schema = a
           .string()
           .default("GLOBAL")
           .authorization((allow) => [allow.owner().to(["read"])]),
-        owner: a.string().authorization((allow) => [allow.owner().to(["read"])]),
-        managerProfileId: a
-          .id()
-          .required()
-          .authorization((allow) => [allow.owner().to(["read"])]),
+        ...journalOwnerFields(),
         weekStartGmt: a.string().required(),
-        status: a.string().required(),
-        plan: a.json().required(),
-        expiresAt: a.integer(),
+        ...journalProgressFields(),
       })
       .secondaryIndexes((index) => [
         index(amplifyIndexField("status"))
@@ -648,6 +672,7 @@ const schema = a
         opponentScore: a.integer().required(),
         opponentIsBot: a.boolean().required(),
         expiresAt: a.integer(),
+        historyExpiresAt: a.integer(),
       })
       .secondaryIndexes((index) => [
         index(amplifyIndexField("managerProfileId"))
@@ -671,6 +696,8 @@ const schema = a
       .arguments({
         managerProfileId: a.id().required(),
         preferredMatchTimeGmt: a.string().required(),
+        expectedRevision: a.integer().required(),
+        expectedEffectiveDateGmt: a.date().required(),
       })
       .returns(a.string())
       .authorization((allow) => [allow.authenticated()])
@@ -713,13 +740,14 @@ const schema = a
 
     getOrderedGlobalRanking: a
       .query()
+      .arguments({ page: a.integer(), byDelta: a.boolean(), descending: a.boolean() })
       .returns(a.json())
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(getOrderedGlobalRanking)),
 
     getManagerMatchHistory: a
       .query()
-      .arguments({ managerProfileId: a.id().required() })
+      .arguments({ managerProfileId: a.id().required(), beforeDate: a.date() })
       .returns(a.json())
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(getManagerMatchHistory)),
@@ -784,29 +812,60 @@ const schema = a
 
     scheduleProfileDeletion: a
       .mutation()
-      .arguments({ managerProfileId: a.id().required(), confirmationAlias: a.string().required() })
+      .arguments({
+        managerProfileId: a.id().required(),
+        confirmationAlias: a.string().required(),
+        expectedRevision: a.integer().required(),
+        expectedCreatedAt: a.string().required(),
+      })
       .returns(a.string())
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(scheduleProfileDeletion)),
 
     cancelProfileDeletion: a
       .mutation()
-      .arguments({ managerProfileId: a.id().required() })
+      .arguments({
+        managerProfileId: a.id().required(),
+        expectedDate: a.string().required(),
+        expectedRevision: a.integer().required(),
+        expectedCreatedAt: a.string().required(),
+      })
       .returns(a.boolean())
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(cancelProfileDeletion)),
+
+    saveDashboardDraft: a
+      .mutation()
+      .arguments({
+        managerProfileId: a.id().required(),
+        expectedCreatedAt: a.string().required(),
+        field: a.string().required(),
+        expectedDraft: a.string(),
+        nextDraft: a.string().required(),
+      })
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(updateUserProfile)),
 
     updateUserProfile: a
       .mutation()
       .arguments({
         managerProfileId: a.id().required(),
         alias: a.string(),
+        expectedAlias: a.string(),
         teamName: a.string(),
+        expectedTeamName: a.string(),
         nationality: a.string(),
+        expectedNationality: a.string(),
         preferredLanguage: a.string(),
+        expectedPreferredLanguage: a.string(),
         jerseyColor: a.string(),
+        expectedJerseyColor: a.string(),
         shortsColor: a.string(),
+        expectedShortsColor: a.string(),
         avatarKey: a.string(),
+        expectedAvatarKey: a.string(),
+        expectedDrafts: a.string(),
       })
       .returns(a.boolean())
       .authorization((allow) => [allow.authenticated()])
@@ -814,7 +873,12 @@ const schema = a
 
     removeOwnedTrainingSchedule: a
       .mutation()
-      .arguments({ managerProfileId: a.id().required(), trainingScheduleId: a.id().required() })
+      .arguments({
+        managerProfileId: a.id().required(),
+        trainingScheduleId: a.id().required(),
+        expectedRevision: a.string().required(),
+        expectedUpdatedAt: a.datetime().required(),
+      })
       .returns(a.boolean())
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(deleteTrainingSchedule)),
@@ -841,6 +905,7 @@ const schema = a
     createTrainingScheduleForManager: a
       .mutation()
       .arguments({
+        expectedRevision: a.string().required(),
         managerProfileId: a.id().required(),
         trainingOptionId: a.id().required(),
         exerciseName: a.string().required(),
@@ -858,6 +923,8 @@ const schema = a
     updateTrainingParticipants: a
       .mutation()
       .arguments({
+        expectedRevision: a.string().required(),
+        expectedUpdatedAt: a.datetime().required(),
         managerProfileId: a.id().required(),
         trainingScheduleId: a.id().required(),
         participantIds: a.json().required(),
@@ -884,7 +951,6 @@ const schema = a
     allow.resource(weeklyTrainingCycle),
     allow.resource(monthlySeasonRollover),
     allow.resource(initializeFirstSeason),
-    allow.resource(updatePreferredMatchTime),
     allow.resource(recordManagerHeartbeat),
     allow.resource(simulateSingleMatch),
     allow.resource(dailyMatchDispatcher),

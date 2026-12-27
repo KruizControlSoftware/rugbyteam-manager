@@ -1,4 +1,5 @@
 import { getGmtWeekStartDate } from "@rugbyteam-manager/schemas";
+import { hasChallengeOpponent } from "../shared/challenge-rankings";
 import { listGlobalRankings } from "../shared/list-global-rankings";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
@@ -117,7 +118,8 @@ export const handler = (async (event: {
     hasOtherHumans: otherRankings.length > 0,
     hasHigherRankedHumans:
       typeof currentRanking === "number" &&
-      otherRankings.some((entry) => entry.ranking > currentRanking),
+      now.getUTCDay() === 0 &&
+      (await hasChallengeOpponent(client, currentRanking, otherRankings)),
     hasChallengeClaimToday:
       profile.dailyChallengeGmtDate === todayGmt && profile.dailyChallengeStatus === "claimed",
     hasChallengePlayedToday:

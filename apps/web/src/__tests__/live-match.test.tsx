@@ -1,3 +1,4 @@
+import { latestTactics } from "@rugbyteam-manager/schemas/match-tactics";
 import { expect, test } from "vite-plus/test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
@@ -6,6 +7,8 @@ import {
   matchClock,
   mergeMatchSnapshot,
   readMatchSnapshot,
+  readTacticReceipt,
+  displayedTactics,
 } from "../lib/live-match";
 import { MatchFlowNotification } from "../components/MatchFlowNotification";
 
@@ -137,4 +140,51 @@ test("reconnect fills a gap in commentary and the final record wins over a laggi
     awayScore: 10,
     finished: true,
   });
+});
+
+test("reopening restores explicit On and Off, ignores unknown settings and keeps defaults for untouched switches", () => {
+  const { tactics } = readMatchSnapshot(
+    JSON.stringify({
+      ...session,
+      managerStrategy: [
+        { switchId: "wideTempo", enabled: true },
+        { switchId: "territoryKick", enabled: false },
+        { switchId: "unknown", enabled: true },
+        { switchId: "benchImpact", enabled: "true" },
+      ],
+    }),
+  );
+  expect(displayedTactics(tactics, {})).toEqual({
+    blitzDefense: false,
+    territoryKick: false,
+    wideTempo: true,
+    pickAndGo: true,
+    jackalContest: false,
+    benchImpact: false,
+  });
+  const legacy = readMatchSnapshot(session);
+  expect(legacy.tactics).toEqual([]);
+  expect(displayedTactics(legacy.tactics, {}).territoryKick).toBe(true);
+});
+
+function setting(ms: number, enabled: boolean) {
+  return {
+    switchId: "wideTempo" as const,
+    enabled,
+    version: String(ms).padStart(13, "0") + "-" + "a".repeat(32),
+  };
+}
+
+test("a pending switch overrides a stale read, then the receipt survives delayed snapshots and yields to a newer edit", () => {
+  const earlier = setting(10, true);
+  const request = { accepted: true, commandId: "save", tactic: setting(20, false) };
+  const saved = readTacticReceipt(JSON.stringify(request), "save", "wideTempo");
+  const pending = { wideTempo: false };
+  expect(displayedTactics([earlier], pending).wideTempo).toBe(false);
+  const confirmed = latestTactics([earlier], [saved]);
+  const stale = latestTactics(confirmed, [earlier]);
+  expect(displayedTactics(stale, {}).wideTempo).toBe(false);
+  expect(displayedTactics(latestTactics(stale, [setting(30, true)]), {}).wideTempo).toBe(true);
+  expect(() => readTacticReceipt(request, "other", "wideTempo")).toThrow();
+  expect(() => readTacticReceipt(request, "save", "pickAndGo")).toThrow();
 });

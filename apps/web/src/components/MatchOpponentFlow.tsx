@@ -145,7 +145,7 @@ export function MatchOpponentFlow({
 }: MatchOpponentFlowProps) {
   const [teams, setTeams] = useState<Array<TeamOption>>([]);
   const [search, setSearch] = useState("");
-  const [sortMode, setSortMode] = useState<SortMode>("name");
+  const [sortMode, setSortMode] = useState<SortMode>(mode === "challenge" ? "ranking" : "name");
   const [page, setPage] = useState(0);
   const [loadingTeams, setLoadingTeams] = useState(true);
   const [loadingRanking, setLoadingRanking] = useState<number | null>(null);
@@ -309,9 +309,10 @@ export function MatchOpponentFlow({
       .sort((left, right) =>
         sortMode === "name"
           ? left.teamName.localeCompare(right.teamName)
-          : left.ranking - right.ranking || left.teamName.localeCompare(right.teamName),
+          : (mode === "challenge" ? right.ranking - left.ranking : left.ranking - right.ranking) ||
+            left.teamName.localeCompare(right.teamName),
       );
-  }, [search, sortMode, teams]);
+  }, [mode, search, sortMode, teams]);
   const pageCount = Math.max(1, Math.ceil(visibleTeams.length / PAGE_SIZE));
   if (page >= pageCount) {
     setPage(pageCount - 1);
@@ -526,7 +527,7 @@ export function MatchOpponentFlow({
               </DialogTitle>
               <DialogDescription className="text-slate-400">
                 {mode === "challenge"
-                  ? "Choose one of the first five higher-ranked human teams."
+                  ? "Choose one of the five closest available teams ranked above you."
                   : "Choose a human-managed team to view its profile and lineup."}
               </DialogDescription>
             </DialogHeader>

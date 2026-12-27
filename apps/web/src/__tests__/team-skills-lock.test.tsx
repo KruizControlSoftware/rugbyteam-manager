@@ -14,7 +14,7 @@ afterEach(() => {
 
 function renderSkills(savedDraft: string | null) {
   vi.spyOn(Route, "useLoaderData").mockReturnValue({
-    profile: { id: "fixture", teamName: "Test", savedDraft },
+    profile: { id: "fixture", createdAt: "2026-01-01T10:00:00.000Z", teamName: "Test", savedDraft },
     pooledPoints: 15,
   });
   const Skills = Route.options.component!;

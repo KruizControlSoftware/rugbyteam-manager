@@ -4,11 +4,10 @@ export type PaginatedData<T> = {
   errors?: ReadonlyArray<{ message?: string | null }> | null;
 };
 
-export async function listAllPages<T>(
+export async function* listPages<T>(
   fetchPage: (nextToken?: string) => Promise<PaginatedData<T>>,
   failureMessage: string,
-): Promise<Array<T>> {
-  const rows: Array<T> = [];
+) {
   let nextToken: string | undefined;
   const seenTokens = new Set<string>();
   do {
@@ -16,7 +15,7 @@ export async function listAllPages<T>(
     if (page.errors?.length) {
       throw new Error(page.errors[0]?.message ?? failureMessage);
     }
-    rows.push(...page.data);
+    yield page.data;
     nextToken = page.nextToken ?? undefined;
     if (nextToken) {
       if (seenTokens.has(nextToken)) {
@@ -25,5 +24,15 @@ export async function listAllPages<T>(
       seenTokens.add(nextToken);
     }
   } while (nextToken);
+}
+
+export async function listAllPages<T>(
+  fetchPage: (nextToken?: string) => Promise<PaginatedData<T>>,
+  failureMessage: string,
+): Promise<Array<T>> {
+  const rows: Array<T> = [];
+  for await (const page of listPages(fetchPage, failureMessage)) {
+    rows.push(...page);
+  }
   return rows;
 }

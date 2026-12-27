@@ -3,7 +3,7 @@ import { z } from "zod";
 import { watchDashboardResume } from "../dashboard-resume";
 import { listManagerRows, readDailyCache } from "../manager-data";
 import { classifyFailure } from "../recovery";
-import { draftStatus } from "../use-dashboard-draft";
+import { dashboardEditor } from "../dashboard-draft";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -127,10 +127,21 @@ test("page departure and unmount cancel delayed checks and remove listeners", as
 });
 
 test("clean edits adopt remote changes, local edits survive unrelated changes and conflicts block", () => {
-  expect(draftStatus("new", "base", "base")).toBe("adopt");
-  expect(draftStatus("new", "base", "new")).toBe("adopt");
-  expect(draftStatus("base", "base", "mine")).toBe("unchanged");
-  expect(draftStatus("other", "base", "mine")).toBe("conflict");
+  vi.stubGlobal("localStorage", undefined);
+  const editor = dashboardEditor(
+    { id: "manager", createdAt: "2026-01-01T10:00:00.000Z" },
+    "teamName",
+    "base",
+    "base",
+    null,
+  );
+  editor.receive("new", "new", null);
+  expect(editor.current()).toBe("new");
+  editor.stage("mine");
+  editor.receive("new", "new", null);
+  expect(editor.current()).toBe("mine");
+  expect(() => editor.receive("other", "other", null)).toThrow(/reload/i);
+  expect(editor.current()).toBe("mine");
 });
 
 test("returning bypasses the same day's cached ranking and prunes old keys", () => {

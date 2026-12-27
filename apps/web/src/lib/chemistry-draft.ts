@@ -1,3 +1,5 @@
+import type { ClubIdentity } from "./manager-data";
+import { clubScope } from "./manager-data";
 import {
   calculateTeamSkillsPointsSpent,
   INITIAL_TEAM_SKILL_VALUE,
@@ -77,8 +79,8 @@ function snapshot(skills: TeamChemistryInput, submitted = false) {
   return { kind: "chemistry", revision, skills, submitted };
 }
 
-export function createChemistryDraft(id: string, raw: string | null, pool: number) {
-  const key = "rugby:chemistry:" + id;
+export function createChemistryDraft(club: ClubIdentity, raw: string | null, pool: number) {
+  const key = clubScope(club) + "chemistry";
   const base = raw === "null" ? null : raw;
   const remote = base === null ? null : parseServerDraft(base);
   const pending = localSkills(key, base);
@@ -97,7 +99,7 @@ export function createChemistryDraft(id: string, raw: string | null, pool: numbe
     }
   }
   let latestRevision: string | undefined;
-  const writer = createDraftWriter(id, base, async (profileId, previous, value) => {
+  const writer = createDraftWriter(club.id, base, async (profileId, previous, value) => {
     if (value === null) {
       throw new Error("Missing chemistry draft.");
     }
@@ -140,7 +142,7 @@ export function createChemistryDraft(id: string, raw: string | null, pool: numbe
       }
       const frozen = snapshot(allocation, true);
       const token = JSON.stringify(frozen);
-      await updateChemistryProfile(id, writer.acknowledged(), token, true);
+      await updateChemistryProfile(club.id, writer.acknowledged(), token, true);
       submitted = token;
       return frozen.revision;
     },

@@ -2,86 +2,223 @@ import { Amplify } from "aws-amplify";
 import { z } from "zod";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
+import { MAX_ACTIVE_PLAYERS, STARTING_POSITIONS } from "@rugbyteam-manager/schemas";
+import { publishedDraft } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import { env } from "$amplify/env/save-manager-lineup";
+import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import type { Schema } from "../../data/resource";
+import { listAllPages } from "../shared/list-all-pages";
+import {
+  commit,
+  guardDeletion,
+  key,
+  notDeleting,
+  read,
+  table,
+  valueOf,
+} from "../shared/onboarding-store";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 
-const AssignmentsSchema = z.array(
-  z.object({ playerId: z.string().min(1), lineupSlot: z.number().int().min(1).max(25) }),
-);
+const slot = z.number().int().min(1).max(MAX_ACTIVE_PLAYERS);
+const assignmentsSchema = z
+  .array(
+    z.object({
+      playerId: z.string().min(1),
+      lineupSlot: slot,
+      previousSlot: slot.nullable(),
+    }),
+  )
+  .min(STARTING_POSITIONS.length)
+  .max(MAX_ACTIVE_PLAYERS);
+const conflict = "The lineup was updated elsewhere. Please reload.";
 
-export const handler: Schema["saveManagerLineup"]["functionHandler"] = async (event) => {
-  const identity = event.identity;
-  if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
-    throw new Error("Unauthorized");
-  }
-  const managerProfileId = String(event.arguments.managerProfileId);
-  const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
-    id: managerProfileId,
-  });
-  if (profileErrors?.length) {
-    throw new Error(profileErrors[0]?.message ?? "Could not verify the manager profile.");
-  }
-  if (
-    !profile ||
-    !(profile.owner === identity.sub || String(profile.owner ?? "").startsWith(`${identity.sub}::`))
-  ) {
-    throw new Error("Not authorized to save this lineup.");
-  }
-  if (profile.deletionDate) {
-    throw new Error("A profile scheduled for deletion is managed as a bot.");
-  }
-
-  let raw: unknown = event.arguments.assignments;
+function parseAssignments(raw: unknown) {
   if (typeof raw === "string") {
     try {
-      raw = JSON.parse(raw) as unknown;
+      raw = JSON.parse(raw);
     } catch {
       throw new Error("Lineup assignments are invalid JSON.");
     }
   }
-  const parsed = AssignmentsSchema.safeParse(raw);
+  const parsed = assignmentsSchema.safeParse(raw);
   if (!parsed.success) {
-    throw new Error("Lineup assignments are invalid.");
+    throw new Error("Please assign the complete A-side before saving.");
   }
-  const playerIds = new Set(parsed.data.map((assignment) => assignment.playerId));
-  const slots = new Set(parsed.data.map((assignment) => assignment.lineupSlot));
-  if (playerIds.size !== parsed.data.length || slots.size !== parsed.data.length) {
-    throw new Error("A player or lineup slot was assigned more than once.");
+  const players = new Set(parsed.data.map((a) => a.playerId));
+  const slots = new Set(parsed.data.map((a) => a.lineupSlot));
+  if (
+    players.size !== parsed.data.length ||
+    slots.size !== players.size ||
+    Math.max(...slots) !== players.size
+  ) {
+    throw new Error("Assign each A-side player and each lineup position exactly once.");
+  }
+  return parsed.data;
+}
+
+export async function handler(event: {
+  identity?: unknown;
+  arguments: Parameters<Schema["saveManagerLineup"]["functionHandler"]>[0]["arguments"];
+}) {
+  const identity = event.identity;
+  if (
+    !identity ||
+    typeof identity !== "object" ||
+    !("sub" in identity) ||
+    typeof identity.sub !== "string" ||
+    !identity.sub
+  ) {
+    throw new Error("Unauthorized");
+  }
+  const id = z.string().min(1).parse(event.arguments.managerProfileId);
+  const expected = event.arguments.expectedRevision;
+  if (typeof expected !== "number" || !Number.isSafeInteger(expected) || expected < 0) {
+    throw new Error(conflict);
+  }
+  const revision = expected;
+  const expectedDraft =
+    z.string().max(16_384).nullish().parse(event.arguments.expectedDraft) ?? null;
+  const marker = expectedDraft === null ? null : publishedDraft("lineup", expectedDraft);
+  const assignments = parseAssignments(event.arguments.assignments);
+  const profile = await read("ManagerProfile", id);
+  const owner = profile?.owner?.S;
+  if (!owner || !(owner === identity.sub || owner.startsWith(identity.sub + "::"))) {
+    throw new Error("Not authorized to save this lineup.");
+  }
+  if (
+    !profile.isSquadInitialized?.BOOL ||
+    profile.deletionDate?.S ||
+    profile.deletionStartedAt?.S
+  ) {
+    throw new Error("This squad is unavailable. Please reload.");
+  }
+  const players = await listAllPages(
+    (nextToken) =>
+      client.models.Player.listPlayersByManagerProfileId(
+        { managerProfileId: id, nextToken },
+        { selectionSet: ["id", "owner", "managerProfileId", "status"] },
+      ),
+    "Could not load the complete squad. Please reload.",
+  );
+  const active = players.filter((p) => p.status === "active");
+  const ids = new Set(active.map((p) => p.id));
+  // Retirements can leave a smaller bench. All remaining players must be assigned.
+  if (
+    players.some((p) => p.owner !== owner || p.managerProfileId !== id) ||
+    active.length !== assignments.length ||
+    assignments.some((a) => !ids.has(a.playerId))
+  ) {
+    throw new Error("The squad has changed. Please reload.");
   }
 
-  const { data: players, errors: playerErrors } =
-    await client.models.Player.listPlayersByManagerProfileId({ managerProfileId });
-  if (playerErrors?.length) {
-    throw new Error(playerErrors[0]?.message ?? "Could not load squad players.");
+  // Verify a lost response with a read-only condition on EVERY requested slot.
+  // Never resend an old write with a freshly fetched revision.
+  async function submit(verifyOnly: boolean) {
+    const now = new Date().toISOString();
+    const version = verifyOnly ? revision + 1 : revision;
+    const profileCheck = {
+      TableName: table("ManagerProfile"),
+      Key: key(id),
+      ConditionExpression:
+        "#owner = :owner AND isSquadInitialized = :yes AND " +
+        notDeleting +
+        " AND (attribute_not_exists(deletionStartedAt) OR attribute_type(deletionStartedAt, :nullType)) AND " +
+        (version === 0
+          ? "(attribute_not_exists(lineupRevision) OR lineupRevision = :version OR attribute_type(lineupRevision, :nullType))"
+          : "lineupRevision = :version"),
+      ExpressionAttributeNames: { "#owner": "owner" },
+      ExpressionAttributeValues: {
+        ":owner": valueOf(owner),
+        ":yes": valueOf(true),
+        ":nullType": valueOf("NULL"),
+        ":version": valueOf(version),
+      },
+    };
+    const items: Array<TransactWriteItem> = [
+      guardDeletion(id),
+      verifyOnly
+        ? { ConditionCheck: profileCheck }
+        : {
+            Update: {
+              ...profileCheck,
+              // Save and consume one exact draft atomically. Verification after a
+              // lost reply must never remove a newer draft started on another device.
+              ConditionExpression:
+                profileCheck.ConditionExpression +
+                (expectedDraft === null
+                  ? " AND (attribute_not_exists(lineupEditDraft) OR attribute_type(lineupEditDraft, :nullType))"
+                  : " AND lineupEditDraft = :draft"),
+              UpdateExpression:
+                "SET lineupRevision = :next, updatedAt = :now" +
+                (marker ? ", lineupEditDraft = :marker" : ""),
+              ExpressionAttributeValues: {
+                ...profileCheck.ExpressionAttributeValues,
+                ...(marker && { ":draft": valueOf(expectedDraft), ":marker": valueOf(marker) }),
+                ":next": valueOf(revision + 1),
+                ":now": valueOf(now),
+              },
+            },
+          },
+    ];
+    for (const { playerId, lineupSlot, previousSlot } of assignments) {
+      const expected = verifyOnly ? lineupSlot : previousSlot;
+      const check = {
+        TableName: table("Player"),
+        Key: key(playerId),
+        ConditionExpression:
+          "managerProfileId = :club AND #owner = :owner AND #status = :active AND " +
+          (expected === null
+            ? "(attribute_not_exists(lineupSlot) OR attribute_type(lineupSlot, :expected))"
+            : "lineupSlot = :expected"),
+        ExpressionAttributeNames: { "#owner": "owner", "#status": "status" },
+        ExpressionAttributeValues: {
+          ":club": valueOf(id),
+          ":owner": valueOf(owner),
+          ":active": valueOf("active"),
+          ":expected": valueOf(expected ?? "NULL"),
+        },
+      };
+      items.push(
+        verifyOnly
+          ? { ConditionCheck: check }
+          : {
+              Update: {
+                ...check,
+                UpdateExpression: "SET lineupSlot = :slot, updatedAt = :now",
+                ExpressionAttributeValues: {
+                  ...check.ExpressionAttributeValues,
+                  ":slot": valueOf(lineupSlot),
+                  ":now": valueOf(now),
+                },
+              },
+            },
+      );
+    }
+    await commit(items);
   }
-  const ownPlayers = players.filter(
-    (player) => String(player.owner ?? "") === String(profile.owner ?? ""),
-  );
-  const ownIds = new Set(ownPlayers.map((player) => String(player.id)));
-  if (parsed.data.some((assignment) => !ownIds.has(assignment.playerId))) {
-    throw new Error("Lineup includes a player outside this manager's squad.");
+
+  const current = Number(profile.lineupRevision?.N ?? 0);
+  if (current !== revision && current !== revision + 1) {
+    throw new Error(conflict);
   }
-  const slotsByPlayer = new Map(
-    parsed.data.map((assignment) => [assignment.playerId, assignment.lineupSlot]),
-  );
-  for (let index = 0; index < ownPlayers.length; index += 10) {
-    const batch = ownPlayers.slice(index, index + 10);
-    const results = await Promise.all(
-      batch.map((player) =>
-        client.models.Player.update({
-          id: String(player.id),
-          lineupSlot: slotsByPlayer.get(String(player.id)) ?? null,
-        }),
-      ),
-    );
-    const failed = results.find((result) => result.errors?.length);
-    if (failed?.errors?.length) {
-      throw new Error(failed.errors[0]?.message ?? "Could not persist every lineup position.");
+  if (current === revision) {
+    try {
+      await submit(false);
+      return true;
+    } catch (error) {
+      const latest = await read("ManagerProfile", id);
+      if (Number(latest?.lineupRevision?.N ?? 0) !== revision + 1) {
+        throw new Error("Could not verify the saved lineup. Please reload.", { cause: error });
+      }
     }
   }
-  return true;
-};
+  try {
+    await submit(true);
+    return true;
+  } catch (error) {
+    throw new Error(conflict, { cause: error });
+  }
+}

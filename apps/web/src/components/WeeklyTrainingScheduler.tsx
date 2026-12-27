@@ -1,7 +1,7 @@
 import { assertServiceResult } from "@/lib/manager-data";
 import { useDashboardWrite } from "./DashboardRefresh";
 import { useRecovery } from "@/components/RecoveryProvider";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   DAYS_PER_TRAINING_WEEK,
   MAX_TRAINING_LANES_PER_DAY,
@@ -10,6 +10,7 @@ import {
   canFitInCell,
   findEntryOccupyingCell,
   getGmtDayInfo,
+  sharesTrainingDay,
 } from "@rugbyteam-manager/schemas";
 import type {
   AttributePreviewBar,
@@ -28,11 +29,12 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 interface WeeklyTrainingSchedulerProps {
   managerProfileId: string;
   currentWeek: number;
+  trainingRevision: string;
   displayWeek: number;
   players: ReadonlyArray<VirtualPlayer>;
   trainingOptions: ReadonlyArray<TrainingOption>;
   scheduleEntries: ReadonlyArray<TrainingScheduleEntry>;
-  onRefresh: () => void;
+  onRefresh: () => Promise<void> | void;
 }
 
 const DAY_META: ReadonlyArray<{
@@ -125,6 +127,7 @@ function buildPlayerPreviewBars(
 export function WeeklyTrainingScheduler({
   managerProfileId,
   currentWeek,
+  trainingRevision,
   displayWeek,
   players,
   trainingOptions,
@@ -138,9 +141,10 @@ export function WeeklyTrainingScheduler({
     lane: number;
   } | null>(null);
   const [addingPlayerToEntryId, setAddingPlayerToEntryId] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const writing = useRef(false);
   const recover = useRecovery();
-  useDashboardWrite(busyId !== null);
+  useDashboardWrite(busy);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const optionMap = new Map(trainingOptions.map((o) => [o.id, o]));
@@ -157,20 +161,43 @@ export function WeeklyTrainingScheduler({
         ),
       )
     : [];
-  async function handleSelectDrillForCell(option: TrainingOption) {
-    if (!selectedCell) {
-      return;
-    }
-    if (selectedCell.day === todayDayOfWeek) {
-      return;
-    }
 
-    setBusyId(option.id);
+  // Retries keep the original version and payload, including through a lost
+  // acknowledgement. Once confirmed, only the read may need retrying.
+  async function save(
+    write: (client: Awaited<ReturnType<typeof loadAmplifyDataClient>>) => Promise<void>,
+  ) {
+    if (writing.current) {
+      return;
+    }
+    writing.current = true;
+    setBusy(true);
     setErrorMsg(null);
+    let saved = false;
     try {
-      const client = await loadAmplifyDataClient();
+      await write(await loadAmplifyDataClient());
+      saved = true;
+      await onRefresh();
+    } catch (error) {
+      if (!recover(error, saved ? onRefresh : () => save(write))) {
+        setErrorMsg(
+          error instanceof Error ? error.message : "Could not save your training changes.",
+        );
+      }
+    } finally {
+      writing.current = false;
+      setBusy(false);
+    }
+  }
+
+  function handleSelectDrillForCell(option: TrainingOption) {
+    if (!selectedCell || selectedCell.day === todayDayOfWeek) {
+      return;
+    }
+    return save(async (client) => {
       const { errors, data } = await client.mutations.createTrainingScheduleForManager({
         managerProfileId,
+        expectedRevision: trainingRevision,
         trainingOptionId: option.id,
         exerciseName: option.name,
         weekNumber: currentWeek,
@@ -180,117 +207,50 @@ export function WeeklyTrainingScheduler({
         trainingLanes: option.trainingLanes,
         participantIds: JSON.stringify([]),
       });
-
       assertServiceResult(errors, "Could not place drill.", data === true);
-
       setSelectedCell(null);
-      onRefresh();
-    } catch (error) {
-      if (recover(error)) {
-        return;
-      }
-      setErrorMsg(error instanceof Error ? error.message : "Failed to assign exercise.");
-    } finally {
-      setBusyId(null);
-    }
+    });
   }
 
-  async function handleRemoveDrill(entry: TrainingScheduleEntry) {
+  function changeEntry(entry: TrainingScheduleEntry, nextIds?: Array<string>) {
     if (entry.startDay === todayDayOfWeek) {
       return;
     }
-
-    setBusyId(entry.id);
-    setErrorMsg(null);
-    try {
-      const client = await loadAmplifyDataClient();
-      const { data, errors } = await client.mutations.removeOwnedTrainingSchedule({
-        managerProfileId,
-        trainingScheduleId: entry.id,
-      });
+    const expectedUpdatedAt = entry.updatedAt;
+    if (!expectedUpdatedAt) {
+      recover(new Error("Please reload the training schedule."));
+      return;
+    }
+    const target = {
+      managerProfileId,
+      trainingScheduleId: entry.id,
+      expectedRevision: trainingRevision,
+      expectedUpdatedAt,
+    };
+    return save(async (client) => {
+      if (nextIds) {
+        const { data, errors } = await client.mutations.updateTrainingParticipants({
+          ...target,
+          participantIds: JSON.stringify(nextIds),
+        });
+        assertServiceResult(errors, "Could not change players.", data === true);
+        return;
+      }
+      const { data, errors } = await client.mutations.removeOwnedTrainingSchedule(target);
       assertServiceResult(errors, "Could not delete drill.", data === true);
-
       setSelectedCell({ day: entry.startDay, lane: entry.laneIndex });
       setAddingPlayerToEntryId(null);
-      onRefresh();
-    } catch (error) {
-      if (recover(error)) {
-        return;
-      }
-      setErrorMsg(error instanceof Error ? error.message : "Failed to remove exercise.");
-    } finally {
-      setBusyId(null);
-    }
-  }
-
-  async function handleAddPlayerToEntry(entry: TrainingScheduleEntry, playerId: string) {
-    if (entry.startDay === todayDayOfWeek) {
-      return;
-    }
-    if (entry.participantIds.includes(playerId)) {
-      return;
-    }
-
-    setBusyId(entry.id);
-    setErrorMsg(null);
-    try {
-      const client = await loadAmplifyDataClient();
-      const nextIds = [...entry.participantIds, playerId];
-      const { errors, data } = await client.mutations.updateTrainingParticipants({
-        managerProfileId,
-        trainingScheduleId: entry.id,
-        participantIds: JSON.stringify(nextIds),
-      });
-      assertServiceResult(errors, "Could not add player.", data === true);
-      onRefresh();
-    } catch (error) {
-      if (recover(error)) {
-        return;
-      }
-      setErrorMsg(error instanceof Error ? error.message : "Failed to add player.");
-    } finally {
-      setBusyId(null);
-    }
-  }
-
-  async function handleRemovePlayerFromEntry(entry: TrainingScheduleEntry, playerId: string) {
-    if (entry.startDay === todayDayOfWeek) {
-      return;
-    }
-
-    setBusyId(entry.id);
-    setErrorMsg(null);
-    try {
-      const client = await loadAmplifyDataClient();
-      const nextIds = entry.participantIds.filter((id) => id !== playerId);
-      const { errors, data } = await client.mutations.updateTrainingParticipants({
-        managerProfileId,
-        trainingScheduleId: entry.id,
-        participantIds: JSON.stringify(nextIds),
-      });
-      assertServiceResult(errors, "Could not remove player.", data === true);
-      onRefresh();
-    } catch (error) {
-      if (recover(error)) {
-        return;
-      }
-      setErrorMsg(error instanceof Error ? error.message : "Failed to remove player.");
-    } finally {
-      setBusyId(null);
-    }
+    });
   }
 
   function getAvailablePlayersForEntry(
     entry: TrainingScheduleEntry,
     option: TrainingOption,
   ): Array<VirtualPlayer> {
-    const endDay = entry.startDay + entry.durationDays - 1;
     const busyPlayerIds = new Set<string>();
 
     for (const other of scheduleEntries) {
-      const otherEnd = other.startDay + other.durationDays - 1;
-      const overlapsDay = entry.startDay <= otherEnd && endDay >= other.startDay;
-      if (overlapsDay) {
+      if (sharesTrainingDay(entry, other)) {
         for (const pid of other.participantIds) {
           busyPlayerIds.add(pid);
         }
@@ -337,7 +297,13 @@ export function WeeklyTrainingScheduler({
                   Hover over any option for full stats.
                 </p>
               </div>
-              <Button type="button" size="sm" variant="ghost" onClick={() => setSelectedCell(null)}>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => setSelectedCell(null)}
+              >
                 Close
               </Button>
             </div>
@@ -354,7 +320,7 @@ export function WeeklyTrainingScheduler({
                     <TooltipTrigger asChild>
                       <button
                         type="button"
-                        disabled={busyId === opt.id}
+                        disabled={busy}
                         onClick={() => {
                           void handleSelectDrillForCell(opt);
                         }}
@@ -458,7 +424,7 @@ export function WeeklyTrainingScheduler({
                         <button
                           key={lane}
                           type="button"
-                          disabled={isTodayLocked}
+                          disabled={busy || isTodayLocked}
                           onClick={() => {
                             setAddingPlayerToEntryId(null);
                             setSelectedCell({ day, lane });
@@ -584,9 +550,10 @@ export function WeeklyTrainingScheduler({
                           {!isTodayLocked && (
                             <button
                               type="button"
+                              disabled={busy}
                               title="Remove exercise"
                               onClick={() => {
-                                void handleRemoveDrill(occupant);
+                                void changeEntry(occupant);
                               }}
                               className="rounded p-0.5 text-slate-400 hover:bg-rose-950 hover:text-rose-400"
                             >
@@ -600,6 +567,7 @@ export function WeeklyTrainingScheduler({
                           <div className="mt-2">
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={() =>
                                 setAddingPlayerToEntryId(
                                   addingPlayerToEntryId === occupant.id ? null : occupant.id,
@@ -621,9 +589,13 @@ export function WeeklyTrainingScheduler({
                                   availablePlayers.map((p) => (
                                     <button
                                       key={p.id}
+                                      disabled={busy}
                                       type="button"
                                       onClick={() => {
-                                        void handleAddPlayerToEntry(occupant, p.id);
+                                        void changeEntry(occupant, [
+                                          ...occupant.participantIds,
+                                          p.id,
+                                        ]);
                                       }}
                                       className="block w-full truncate rounded px-1.5 py-0.5 text-left text-[10px] text-slate-200 hover:bg-sky-900/60"
                                     >
@@ -740,9 +712,13 @@ export function WeeklyTrainingScheduler({
                                   {!isTodayLocked && (
                                     <button
                                       type="button"
+                                      disabled={busy}
                                       title="Remove player"
                                       onClick={() => {
-                                        void handleRemovePlayerFromEntry(occupant, pid);
+                                        void changeEntry(
+                                          occupant,
+                                          occupant.participantIds.filter((id) => id !== pid),
+                                        );
                                       }}
                                       className="shrink-0 px-1 text-[11px] font-bold text-rose-400 hover:text-rose-300"
                                     >

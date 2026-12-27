@@ -1,3 +1,4 @@
+import { matchDayPlayerIds } from "./match-lineup.js";
 import { PLAYER_ATTRIBUTE_RULES, PlayerSynergyMapSchema } from "./player.js";
 import type { VirtualPlayer } from "./player.js";
 import {
@@ -319,7 +320,7 @@ function reverseTodaysTraining(
   week: number,
   day: number,
   date: string,
-  hasMatchToday: boolean,
+  matchPlayers: ReadonlySet<string>,
 ): Set<string> {
   const optionMap = new Map(options.map((option) => [option.id, option]));
   const trainedToday = new Set<string>();
@@ -396,7 +397,7 @@ function reverseTodaysTraining(
   }
 
   for (const [id, player] of players) {
-    if (hasMatchToday && player.lineupSlot !== null) {
+    if (matchPlayers.has(player.id)) {
       continue;
     }
     if (trainedToday.has(id)) {
@@ -407,13 +408,40 @@ function reverseTodaysTraining(
   return trainedToday;
 }
 
+function projectedDecay(
+  player: VirtualPlayer,
+  meta: PlayerProjectionMetadata | undefined,
+  now: Date,
+) {
+  return evaluatePlayerNeglectDecay(
+    {
+      constitution: player.constitution,
+      strength: player.strength,
+      speed: player.speed,
+      agility: player.agility,
+      stamina: player.stamina,
+      handling: player.handling,
+      tackling: player.tackling,
+      rucking: player.rucking,
+      kicking: player.kicking,
+      vision: player.vision,
+      composure: player.composure,
+      discipline: player.discipline,
+    },
+    parseStringMap(meta?.lastTrainedAttributes),
+    player.playerSynergies,
+    parseStringMap(meta?.lastTrainedSynergies),
+    now,
+  );
+}
+
 /** Calculates display-only values from dashboard data. This function never persists changes. */
 export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectionResult {
   const now = input.now ?? new Date();
   const { gmtDateStr, dayOfWeek } = getGmtDayInfo(now);
   const beforeCutoff = now.getUTCHours() < 16;
   const matchPlayed = input.todayMatches.some((match) => match.status === "completed");
-  const hasMatchToday = input.todayMatches.length > 0;
+  const matchPlayers = matchDayPlayerIds(input.players, input.todayMatches.length > 0);
   const persistedToday = input.lastProcessedGmtDate === gmtDateStr;
   const players = new Map(
     input.players.map((player) => [
@@ -448,30 +476,10 @@ export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectio
       input.currentWeek,
       dayOfWeek,
       gmtDateStr,
-      hasMatchToday,
+      matchPlayers,
     );
     for (const [id, player] of players) {
-      const meta = metadata.get(id);
-      const decay = evaluatePlayerNeglectDecay(
-        {
-          constitution: player.constitution,
-          strength: player.strength,
-          speed: player.speed,
-          agility: player.agility,
-          stamina: player.stamina,
-          handling: player.handling,
-          tackling: player.tackling,
-          rucking: player.rucking,
-          kicking: player.kicking,
-          vision: player.vision,
-          composure: player.composure,
-          discipline: player.discipline,
-        },
-        parseStringMap(meta?.lastTrainedAttributes),
-        player.playerSynergies,
-        parseStringMap(meta?.lastTrainedSynergies),
-        now,
-      );
+      const decay = projectedDecay(player, metadata.get(id), now);
       for (const key of DECAYABLE_PLAYER_ATTRIBUTES) {
         if (decay.updatedAttributes[key] < player[key]) {
           player[key] = clamp(player[key] + DAILY_NEGLECT_PENALTY, 0, 100);
@@ -504,32 +512,12 @@ export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectio
       timestamp,
     );
     for (const player of players.values()) {
-      if (!trainedToday.has(player.id) && !(hasMatchToday && player.lineupSlot !== null)) {
+      if (!trainedToday.has(player.id) && !matchPlayers.has(player.id)) {
         player.energy = clamp(player.energy + 6, 0, 100);
       }
     }
     for (const [id, player] of players) {
-      const meta = metadata.get(id);
-      const decay = evaluatePlayerNeglectDecay(
-        {
-          constitution: player.constitution,
-          strength: player.strength,
-          speed: player.speed,
-          agility: player.agility,
-          stamina: player.stamina,
-          handling: player.handling,
-          tackling: player.tackling,
-          rucking: player.rucking,
-          kicking: player.kicking,
-          vision: player.vision,
-          composure: player.composure,
-          discipline: player.discipline,
-        },
-        parseStringMap(meta?.lastTrainedAttributes),
-        player.playerSynergies,
-        parseStringMap(meta?.lastTrainedSynergies),
-        now,
-      );
+      const decay = projectedDecay(player, metadata.get(id), now);
       Object.assign(player, decay.updatedAttributes);
       const validatedSynergies = PlayerSynergyMapSchema.safeParse(decay.updatedSynergies);
       if (validatedSynergies.success) {
@@ -544,7 +532,7 @@ export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectio
     // Before 16:00 only the previous-night recovery/rest is shown; today's training and decay wait.
     for (const player of players.values()) {
       player.energy = clamp(player.energy + 12, 0, 100);
-      if (!(hasMatchToday && player.lineupSlot !== null)) {
+      if (!matchPlayers.has(player.id)) {
         player.energy = clamp(player.energy + 6, 0, 100);
       }
     }

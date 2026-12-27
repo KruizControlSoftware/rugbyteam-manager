@@ -3,7 +3,7 @@ import { Menu } from "lucide-react";
 import { AppMenu, AppMenuItem } from "./ui/app-menu";
 import { useEffect } from "react";
 import type { ReactNode } from "react";
-import { Link, useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
+import { Link, useRouter, useRouterState } from "@tanstack/react-router";
 import { signOut } from "aws-amplify/auth";
 const navigation = [
   { label: "Home", view: "home" },
@@ -22,7 +22,6 @@ export default function Header({
   children?: ReactNode;
 }) {
   const recover = useRecovery();
-  const navigate = useNavigate();
   const currentHref = useRouterState({ select: (state) => state.location.href });
   const router = useRouter();
   useEffect(() => {
@@ -42,7 +41,8 @@ export default function Header({
       }
       return;
     }
-    await navigate({ to: "/auth" });
+    // Drop authenticated router snapshots and in-memory editors before another sign-in.
+    window.location.replace("/auth");
   }
 
   return (

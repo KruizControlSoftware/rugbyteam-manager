@@ -1,9 +1,15 @@
 import { classifyFailure } from "./recovery";
 import type { z } from "zod";
 
-export function readDraft<T>(key: string, schema: z.ZodType<T>) {
+type DraftStorage = "localStorage" | "sessionStorage";
+
+export function readDraft<T>(
+  key: string,
+  schema: z.ZodType<T>,
+  storage: DraftStorage = "localStorage",
+) {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = globalThis[storage].getItem(key);
     if (!raw) {
       return;
     }
@@ -13,12 +19,12 @@ export function readDraft<T>(key: string, schema: z.ZodType<T>) {
   }
 }
 
-export function saveDraft(key: string, value: unknown) {
+export function saveDraft(key: string, value: unknown, storage: DraftStorage = "localStorage") {
   try {
     if (value === null) {
-      localStorage.removeItem(key);
+      globalThis[storage].removeItem(key);
     } else {
-      localStorage.setItem(key, JSON.stringify(value));
+      globalThis[storage].setItem(key, JSON.stringify(value));
     }
   } catch {
     // When browser storage is disabled the server still tracks completed steps.

@@ -15,6 +15,7 @@ interface LeaderboardViewProps {
   archives: ReadonlyArray<ArchivedSeasonItem>;
   onMatchesLoaded?: (matches: ReadonlyArray<SeasonMatchItem>) => void;
   matchEventVersion?: number;
+  completedId?: string;
 }
 
 export function LeaderboardView({ tab, setTab, ...props }: LeaderboardViewProps) {
@@ -36,13 +37,17 @@ export function LeaderboardView({ tab, setTab, ...props }: LeaderboardViewProps)
           value="ranking"
           className="rounded-xl border border-slate-800 bg-card p-4 text-slate-100 sm:p-6"
         >
-          <GlobalRankingView />
+          <GlobalRankingView completedId={props.completedId} />
         </TabsContent>
         <TabsContent
           value="recent-matches"
           className="rounded-xl border border-slate-800 bg-card p-4 text-slate-100 sm:p-6"
         >
-          <RecentMatchesView managerProfileId={props.myTeamId} />
+          <RecentMatchesView
+            key={props.myTeamId}
+            managerProfileId={props.myTeamId}
+            matchEventVersion={props.matchEventVersion}
+          />
         </TabsContent>
       </Tabs>
     </section>

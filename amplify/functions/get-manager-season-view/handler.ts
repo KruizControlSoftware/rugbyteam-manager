@@ -1,3 +1,4 @@
+import { TEAMS_PER_LEAGUE } from "@rugbyteam-manager/schemas";
 import { listAllPages } from "../shared/list-all-pages";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
@@ -86,7 +87,34 @@ export const handler = (async (event: {
       (match.homeTeamId === profile.id || match.awayTeamId === profile.id),
   );
 
-  const standings = standingRows.map((row) => ({
+  // A retired robot still belongs to the scored games. Its past opponents
+  // keep their points, but it no longer competes for a place in the table.
+  let current = standingRows;
+  if (standingRows.length > TEAMS_PER_LEAGUE) {
+    const bots = await listAllPages(
+      (nextToken) =>
+        client.models.BotTeam.listBotsBySeasonAndDivision({
+          seasonMonth,
+          division: { eq: division },
+          nextToken,
+          selectionSet: ["id"],
+        }),
+      "Could not verify current Championship entrants.",
+    );
+    const active = new Set(bots.map((b) => b.id));
+    current = standingRows
+      .filter((row) => {
+        const id = String(row.teamId);
+        // A manager awaiting deletion may also be playing under robot control.
+        return (
+          !(id.startsWith("initial-" + seasonMonth + "-") || id.startsWith(seasonMonth + "-L")) ||
+          active.has(id)
+        );
+      })
+      .sort((a, b) => Number(a.rank) - Number(b.rank))
+      .map((row, i) => ({ ...row, rank: i + 1 }));
+  }
+  const standings = current.map((row) => ({
     teamId: row.teamId,
     teamName: row.teamName,
     isBot: row.isBot,

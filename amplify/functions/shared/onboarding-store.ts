@@ -12,17 +12,28 @@ export type Row = Record<string, AttributeValue>;
 export function table(model: string) {
   const name = process.env["ONBOARDING_" + model];
   if (!name) {
-    throw new Error("Onboarding storage is not configured.");
+    throw new Error("Transactional storage is not configured.");
   }
   return name;
 }
 export function key(id: string) {
   return { id: { S: id } };
 }
-export async function read(model: string, id: string) {
+function projection(fields: Array<string>) {
+  return {
+    ProjectionExpression: fields.map((_, i) => "#f" + i).join(", "),
+    ExpressionAttributeNames: Object.fromEntries(fields.map((f, i) => ["#f" + i, f])),
+  };
+}
+export async function read(model: string, id: string, fields?: Array<string>) {
   return (
     await db.send(
-      new GetItemCommand({ TableName: table(model), Key: key(id), ConsistentRead: true }),
+      new GetItemCommand({
+        TableName: table(model),
+        Key: key(id),
+        ConsistentRead: true,
+        ...(fields && projection(fields)),
+      }),
     )
   ).Item;
 }
@@ -38,8 +49,7 @@ export async function* scan(
         TableName: table(model),
         ConsistentRead: true,
         ExclusiveStartKey: cursor,
-        ProjectionExpression: fields.map((_, i) => "#f" + i).join(", "),
-        ExpressionAttributeNames: Object.fromEntries(fields.map((f, i) => ["#f" + i, f])),
+        ...projection(fields),
         FilterExpression: filter?.expression,
         ExpressionAttributeValues: filter?.values,
       }),
@@ -59,7 +69,7 @@ export function guardDeletion(id: string): TransactWriteItem {
 }
 export async function commit(items: Array<TransactWriteItem>) {
   if (items.length > 100) {
-    throw new Error("Too many records to safely finish setup in one transaction.");
+    throw new Error("Too many records for a single transaction.");
   }
   await db.send(new TransactWriteItemsCommand({ TransactItems: items }));
 }

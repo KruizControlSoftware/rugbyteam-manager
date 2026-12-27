@@ -1,5 +1,7 @@
+import { effectiveMatchLineup } from "@rugbyteam-manager/schemas";
 import type { generateClient } from "aws-amplify/data";
 import type { Schema } from "../../data/resource";
+import { lineupPlayer } from "./lineup-player";
 import { listAllPages } from "./list-all-pages";
 import {
   blocksAdHocMatch,
@@ -54,9 +56,11 @@ export async function assertFreeMatchDay(
   if (ownFixture || opponentFixture) {
     throw new Error("One of the teams is unavailable because of a championship or cup match.");
   }
-  if (new Date().toISOString().slice(0, 10) !== date) {
+  const checkedAt = new Date();
+  if (checkedAt.toISOString().slice(0, 10) !== date) {
     throw new Error("The match day has changed. Please refresh the opponent list.");
   }
+  return checkedAt;
 }
 
 // Keep a saved claim recoverable if its opponent or lineup is no longer available.
@@ -72,28 +76,35 @@ export async function readOpponentLineup(
       return [];
     }
   }
-  const players = await client.models.Player.listPlayersByManagerProfileId({
-    managerProfileId: opponentTeamId,
-    limit: 100,
-  });
-  if (players.errors?.length) {
+  try {
+    const players = await listAllPages(
+      (nextToken) =>
+        client.models.Player.listPlayersByManagerProfileId(
+          { managerProfileId: opponentTeamId, limit: 100, nextToken },
+          {
+            selectionSet: [
+              "id",
+              "status",
+              "createdAt",
+              "templatePosition",
+              "templateApplied",
+              "lineupSlot",
+              "name",
+              "positionGroup",
+            ],
+          },
+        ),
+      "Could not load the selected team's lineup.",
+    );
+    return effectiveMatchLineup(players.map(lineupPlayer)).map(({ player, lineupSlot }) => ({
+      name: String(player.row.name),
+      position: String(player.row.positionGroup),
+      lineupSlot,
+    }));
+  } catch (error) {
     if (purpose === "claim") {
       return [];
     }
-    throw new Error(players.errors[0]?.message ?? "Could not load the selected team's lineup.");
+    throw error;
   }
-  return players.data
-    .filter(
-      (player) =>
-        player.status === "active" &&
-        typeof player.lineupSlot === "number" &&
-        player.lineupSlot >= 1 &&
-        player.lineupSlot <= 25,
-    )
-    .map((player) => ({
-      name: String(player.name),
-      position: String(player.positionGroup),
-      lineupSlot: Number(player.lineupSlot),
-    }))
-    .sort((left, right) => left.lineupSlot - right.lineupSlot);
 }

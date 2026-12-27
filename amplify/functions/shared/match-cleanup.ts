@@ -5,7 +5,11 @@ type Client = ReturnType<typeof generateClient<Schema>>;
 
 // The caller checks for live matches first and deletes the simulation and match
 // only after all session data is gone. Each page can be retried independently.
-export async function deleteMatchSessionData(client: Client, matchId: string) {
+export async function deleteMatchSessionData(
+  client: Client,
+  matchId: string,
+  fixtureExists = true,
+) {
   const { data: session, errors: sessionErrors } = await client.models.MatchSession.get({
     id: matchId,
   });
@@ -13,6 +17,11 @@ export async function deleteMatchSessionData(client: Client, matchId: string) {
     throw new Error(sessionErrors[0]?.message ?? `Could not read match session ${matchId}.`);
   }
   if (session) {
+    // The session may only have become visible after the season index check.
+    // Preserve it for terminal notification recovery while its fixture exists.
+    if (fixtureExists && session.status !== "completed") {
+      throw new Error("Wait for full-time publication before cleaning up a match.");
+    }
     const deletedSession = await client.models.MatchSession.delete({ id: matchId });
     if (deletedSession.errors?.length) {
       throw new Error(

@@ -10,6 +10,7 @@ import {
 } from "@rugbyteam-manager/schemas";
 import { matchIndexDivision } from "../shared/match-index";
 import { generateInitialPlayers } from "../create-player/generate";
+import { attributes } from "../shared/match-admission";
 import { prepareSquad } from "./admission";
 
 const store = vi.hoisted(() => ({
@@ -333,7 +334,8 @@ test("a reserved division resumes even when interrupted before saving the first 
 });
 
 test("a bot handover, rank, roster and activation are submitted as a single transaction", async () => {
-  const { matches, models } = setup();
+  const { matches, models, bots } = setup();
+  bots.length = 1;
   matches.length = 0;
   models.ManagerProfile.list = async () => ({
     data: [
@@ -408,3 +410,436 @@ test("an interrupted division keeps ten distinct club names and the original dra
     }
   }
 });
+
+function vacancy(seasonMonth = "2026-12") {
+  const { models, matches, bots, stored } = setup();
+  vi.setSystemTime(new Date(seasonMonth + "-23T12:00:00Z"));
+  const example = matches[0];
+  const active = {
+    id: "first",
+    owner: "first",
+    teamName: "First",
+    preferredMatchTimeGmt: "18:00",
+    isSquadInitialized: true,
+    division: 1,
+  };
+  models.ManagerProfile.list = async () => ({ data: [active] });
+  bots.length = matches.length = 0;
+  function bot(id: string, division = 1) {
+    bots.push({ id, division, name: "Robot " + id, seasonMonth });
+  }
+  function fixture(id: string, homeTeamId: string, competitionType: "league" | "cup") {
+    return {
+      ...example,
+      id,
+      homeTeamId,
+      homeIsBot: true,
+      awayTeamId: active.id,
+      awayIsBot: false,
+      seasonMonth,
+      matchDateGmt: seasonMonth + "-24",
+      competitionType,
+      division: competitionType === "league" ? 1 : 0,
+      cupLevel: competitionType === "cup" ? 1 : undefined,
+    };
+  }
+  store.scan.mockImplementation((_model, _fields, filter) =>
+    matches
+      .filter((match) => [match.homeTeamId, match.awayTeamId].includes(filter.values[":bot"].S))
+      .map((match) => ({
+        id: { S: match.id },
+        homeTeamId: { S: match.homeTeamId },
+        awayTeamId: { S: match.awayTeamId },
+        homeIsBot: { BOOL: match.homeIsBot },
+        awayIsBot: { BOOL: match.awayIsBot },
+        seasonMonth: { S: match.seasonMonth },
+        competitionType: { S: match.competitionType },
+        division: { N: String(match.division) },
+        matchDateGmt: { S: match.matchDateGmt },
+        updatedAt: { S: "original" },
+        status: { S: match.status },
+      })),
+  );
+  return { active, bot, fixture, models, matches, stored };
+}
+
+function replacedBot() {
+  const writes = store.commit.mock.calls[0][0];
+  return writes.flatMap(({ Delete }) =>
+    Delete?.TableName === "BotTeam" ? [Delete.Key?.id.S] : [],
+  );
+}
+
+// The standings draw puts C ahead of D in December and D ahead in January.
+// The fake index returns candidates in reverse insertion order.
+test.each([
+  ["2026-12", "c", "d", "c"],
+  ["2026-12", "d", "c", "c"],
+  ["2027-01", "c", "d", "d"],
+  ["2027-01", "d", "c", "d"],
+])(
+  "a scoreless tie in %s replaces the same bot regardless of index order (%s, %s)",
+  async (month, first, second, expected) => {
+    const { bot, fixture, matches } = vacancy(month);
+    bot(first);
+    bot(second);
+    matches.push(
+      fixture("next-" + first, first, "league"),
+      fixture("next-" + second, second, "league"),
+    );
+    await handler(event);
+    expect(replacedBot()).toEqual([expected]);
+    const writes = store.commit.mock.calls[0][0];
+    expect(
+      writes.flatMap(({ Update }) => (Update?.TableName === "Match" ? [Update.Key?.id.S] : [])),
+    ).toEqual(["next-" + expected]);
+  },
+);
+
+test("registration counts wins before the seasonal draw, including away results", async () => {
+  const { bot, fixture, matches } = vacancy();
+  bot("a");
+  bot("b");
+  // Four table points, zero difference and fifteen points scored each.
+  // B wins the seasonal draw but has two draws against A's win and loss.
+  function completed(id: string, team: string, homeScore: number, awayScore: number, away = false) {
+    return {
+      ...fixture(id, away ? "first" : team, "league"),
+      awayTeamId: away ? team : "first",
+      homeIsBot: !away,
+      awayIsBot: away,
+      status: "completed" as const,
+      homeScore,
+      awayScore,
+    };
+  }
+  matches.push(
+    completed("lost", "a", 0, 15),
+    completed("draw1", "b", 5, 5),
+    completed("won", "a", 0, 15, true),
+    completed("draw2", "b", 10, 10, true),
+    fixture("scheduled", "b", "league"),
+  );
+  await handler(event);
+  expect(replacedBot()).toEqual(["a"]);
+  expect(store.commit.mock.calls[0][0].some(({ Update }) => Update?.TableName === "Match")).toBe(
+    false,
+  );
+});
+
+test.each([true, false])(
+  "a repeated result across registration pages must agree and count once (identical %s)",
+  async (identical) => {
+    const { bot, fixture, matches } = vacancy();
+    bot("a");
+    bot("b");
+    const win = {
+      ...fixture("won", "a", "league"),
+      status: "completed" as const,
+      homeScore: 10,
+      awayScore: 5,
+    };
+    // Both clubs have one 10–5 win, so B wins December's draw.
+    matches.push(
+      win,
+      { ...win, homeScore: identical ? 10 : 15 },
+      { ...win, id: "second", homeTeamId: "b" },
+    );
+    if (!identical) {
+      await expect(handler(event)).rejects.toThrow("changed");
+      expect(store.commit).not.toHaveBeenCalled();
+      return;
+    }
+    await handler(event);
+    expect(replacedBot()).toEqual(["b"]);
+  },
+);
+
+test("an incomplete result cannot decide which bot is removed", async () => {
+  const { bot, fixture, matches } = vacancy();
+  bot("b");
+  bot("a");
+  matches.push({
+    ...fixture("unsettled", "a", "league"),
+    status: "completed",
+    homeScore: null,
+    awayScore: 5,
+  });
+  await expect(handler(event)).rejects.toThrow("incomplete");
+  expect(store.commit).not.toHaveBeenCalled();
+});
+
+const cupOnly = "2026-12-cup-1-bot-16";
+test.each([cupOnly, "legacy-entrant"])(
+  "a Cup-only team %s cannot outrank a Championship bot with a loss",
+  async (extra) => {
+    const { bot, fixture, matches, models } = vacancy();
+    bot("old-1");
+    bot(extra);
+    matches.push(
+      fixture("extra-cup", extra, "cup"),
+      { ...fixture("played", "old-1", "league"), status: "completed", homeScore: 0, awayScore: 15 },
+      fixture("next-league", "old-1", "league"),
+      fixture("next-cup", "old-1", "cup"),
+    );
+    await expect(handler(event)).resolves.toBe(true);
+    const items = store.commit.mock.calls[0][0];
+    expect(items.flatMap(({ Delete }) => (Delete ? [Delete.Key?.id.S] : []))).toEqual(["old-1"]);
+    expect(
+      items.flatMap(({ Update }) => (Update?.TableName === "Match" ? [Update.Key?.id.S] : [])),
+    ).toEqual(["next-league", "next-cup"]);
+    expect(models.BotTeam.create).not.toHaveBeenCalled();
+    expect(store.scan).toHaveBeenCalledTimes(1);
+  },
+);
+test("the last division with only Cup fillers cannot block a real vacancy higher up", async () => {
+  const { bot, fixture, matches, models, active } = vacancy();
+  models.ManagerProfile.list = async () => ({
+    data: [active, { ...active, id: "second", division: 2 }],
+  });
+  bot("2026-12-L1-bot-1");
+  bot(cupOnly, 2);
+  matches.push(fixture("next", "2026-12-L1-bot-1", "league"));
+  await handler(event);
+  const items = store.commit.mock.calls[0][0];
+  expect(items.find((i) => i.Delete)?.Delete?.Key?.id.S).toBe("2026-12-L1-bot-1");
+  expect(items.at(-1)?.Update?.ExpressionAttributeValues?.[":level"].N).toBe("1");
+});
+test("only Cup fillers remain, so reserve a new division and resume it without taking the Cup slot", async () => {
+  const { bot, fixture, matches, models, stored } = vacancy();
+  bot(cupOnly);
+  matches.push(fixture("extra-cup", cupOnly, "cup"));
+  models.Match.create.mockRejectedValueOnce(new Error("network"));
+  await expect(handler(event)).rejects.toThrow("network");
+  expect(stored.setupLevel.N).toBe("2");
+  await expect(handler(event)).resolves.toBe(true);
+  expect(models.BotTeam.create).toHaveBeenCalledTimes(10);
+  expect(store.scan).not.toHaveBeenCalled();
+  expect(store.commit.mock.calls.flatMap(([items]) => items.filter((item) => item.Delete))).toEqual(
+    [],
+  );
+  expect(matches[0].homeTeamId).toBe(cupOnly);
+});
+
+test.each(["cup", "other division"] as const)(
+  "a stale Championship index cannot transfer a bot found only in the %s",
+  async (source) => {
+    const { bot, fixture, matches, stored, models } = vacancy();
+    bot("legacy");
+    matches.push(fixture("stale", "legacy", "league"));
+    store.scan.mockReturnValue([
+      {
+        id: { S: "actual" },
+        homeTeamId: { S: "first" },
+        awayTeamId: { S: "legacy" },
+        awayIsBot: { BOOL: true },
+        competitionType: { S: source === "cup" ? "cup" : "league" },
+        division: { N: source === "cup" ? "0" : "2" },
+        status: { S: "completed" },
+      },
+    ]);
+    await expect(handler(event)).rejects.toThrow("Please retry setup");
+    expect(store.commit).not.toHaveBeenCalled();
+    expect(models.Match.create).not.toHaveBeenCalled();
+    expect(stored.isSquadInitialized.BOOL).toBe(false);
+  },
+);
+test("completed Championship games still prove a bot's place without moving past results", async () => {
+  const { bot, fixture, matches } = vacancy();
+  bot("old-2");
+  matches.push(
+    {
+      ...fixture("final-league", "first", "league"),
+      awayTeamId: "old-2",
+      homeIsBot: false,
+      awayIsBot: true,
+      status: "completed",
+      homeScore: 15,
+      awayScore: 5,
+    },
+    fixture("cup", "old-2", "cup"),
+  );
+  await handler(event);
+  const items = store.commit.mock.calls[0][0];
+  expect(items.find((i) => i.Delete)?.Delete?.Key?.id.S).toBe("old-2");
+  expect(
+    items.flatMap(({ Update }) => (Update?.TableName === "Match" ? [Update.Key?.id.S] : [])),
+  ).toEqual(["cup"]);
+});
+
+test("a Cup filler without a fixture cannot create a division or block recovery of an interrupted draw", async () => {
+  const { bots, stored, models } = setup();
+  bots.push({ id: cupOnly, name: "Cup extra", division: 1, seasonMonth: "2026-12" });
+  await expect(handler(event)).resolves.toBe(true);
+  expect(stored.isSquadInitialized.BOOL).toBe(true);
+  expect(models.BotTeam.create).not.toHaveBeenCalled();
+  expect(store.commit.mock.calls).toHaveLength(1);
+  expect(store.commit.mock.calls[0][0].some((item) => item.Delete)).toBe(false);
+});
+
+test.each([undefined, { sub: "other" }])(
+  "a manager cannot claim a vacancy for another profile",
+  async (identity) => {
+    vacancy();
+    await expect(handler({ ...event, identity })).rejects.toThrow("Not authorized");
+    expect(store.scan).not.toHaveBeenCalled();
+    expect(store.commit).not.toHaveBeenCalled();
+  },
+);
+
+function qualifyingBot(round = 3, home = true) {
+  const { bot, fixture, matches, stored } = vacancy();
+  bot("qualifier");
+  const league = fixture("league", "qualifier", "league");
+  const cup = {
+    ...fixture("decider", "qualifier", "cup"),
+    cupLevel: 7,
+    cupRound: round,
+    status: "completed",
+    updatedAt: "original",
+    homeScore: home ? 10 : 0,
+    awayScore: home ? 5 : 10,
+    homeTeamId: home ? "qualifier" : "first",
+    awayTeamId: home ? "first" : "qualifier",
+    homeIsBot: home,
+    awayIsBot: !home,
+  };
+  matches.push(league);
+  const rows = [
+    attributes({ ...league, homeScore: undefined, awayScore: undefined, updatedAt: "original" }),
+    attributes(cup),
+  ];
+  store.scan.mockReturnValue(rows);
+  return { rows, cup, stored };
+}
+
+test.each([
+  [1, true, 4],
+  [2, false, 2],
+  [3, true, 1],
+] as const)(
+  "a qualifying bot transfers its undrawn Cup place atomically after round %i",
+  async (round, home, slots) => {
+    const { rows, cup } = qualifyingBot(round, home);
+    const original = structuredClone(rows);
+    await handler(event);
+    const items = store.commit.mock.calls[0][0];
+    const handover = items.find((i) => i.Put?.TableName === "MonthlyRolloverRun")?.Put;
+    expect(handover?.Item).toMatchObject({
+      id: { S: "cup-handover:2026-12:decider" },
+      sourceBotId: { S: "qualifier" },
+      successorId: { S: "club" },
+      sourceVersion: { S: "original" },
+      cupRound: { N: String(round) },
+      cupLevel: { N: "7" },
+      expiresAt: { N: String(Date.UTC(2027, 0, 8) / 1000) },
+    });
+    expect(handover?.ConditionExpression).toBe("attribute_not_exists(id)");
+    const checks = items.flatMap((i) =>
+      i.ConditionCheck?.TableName === "Match" ? [i.ConditionCheck] : [],
+    );
+    expect(checks.find((c) => c.Key?.id.S === cup.id)?.ConditionExpression).toContain(
+      "updatedAt = :version",
+    );
+    expect(
+      checks
+        .filter((c) => c.ConditionExpression === "attribute_not_exists(id)")
+        .map((c) => c.Key?.id.S),
+    ).toEqual(
+      Array.from({ length: slots }, (_, i) => "2026-12-cup-7-round-" + (round + 1) + "-" + i),
+    );
+    expect(items.some((i) => i.Update?.Key?.id.S === cup.id)).toBe(false);
+    expect(items.some((i) => i.Delete?.Key?.id.S === "qualifier")).toBe(true);
+    expect(items.at(-1)?.Update?.TableName).toBe("ManagerProfile");
+    expect(rows).toEqual(original);
+  },
+);
+test.each(["lost", "final", "already drawn"])("no outstanding Cup place after %s", async (mode) => {
+  const { rows, cup } = qualifyingBot(mode === "final" ? 4 : 3);
+  if (mode === "lost") {
+    rows[1].awayScore = { N: "15" };
+  }
+  if (mode === "already drawn") {
+    rows.unshift(attributes({ ...cup, id: "final", cupRound: 4, status: "scheduled" }));
+  }
+  rows.push(attributes({ ...cup, id: "earlier", cupRound: 2 }));
+  await handler(event);
+  const items = store.commit.mock.calls[0][0];
+  expect(items.some((i) => i.Put?.TableName === "MonthlyRolloverRun")).toBe(false);
+  expect(items.some((i) => i.Update?.Key?.id.S === "final")).toBe(mode === "already drawn");
+});
+test.each(["missing score", "tied", "ambiguous", "live"])(
+  "refuse an unsafe Cup handover (%s)",
+  async (mode) => {
+    const { rows, cup, stored } = qualifyingBot();
+    if (mode === "tied") {
+      rows[1].awayScore = rows[1].homeScore;
+    }
+    if (mode === "missing score") {
+      delete rows[1].awayScore;
+    }
+    if (mode === "ambiguous") {
+      rows.push(attributes({ ...cup, id: "duplicate" }));
+    }
+    if (mode === "live") {
+      rows[1].status = { S: "live" };
+    }
+    await expect(handler(event)).rejects.toThrow();
+    expect(store.commit).not.toHaveBeenCalled();
+    expect(stored.isSquadInitialized.BOOL).toBe(false);
+  },
+);
+
+test("when the draw commits first, re-read and transfer the scheduled game exactly once", async () => {
+  const { rows, cup, stored } = qualifyingBot();
+  const id = "2026-12-cup-7-round-4-0";
+  store.commit.mockImplementationOnce(async (items) => {
+    expect(
+      items.some(
+        (i) =>
+          i.ConditionCheck?.Key?.id.S === id &&
+          i.ConditionCheck.ConditionExpression === "attribute_not_exists(id)",
+      ),
+    ).toBe(true);
+    rows.push(
+      attributes({
+        ...cup,
+        id,
+        cupRound: 4,
+        status: "scheduled",
+        homeScore: undefined,
+        awayScore: undefined,
+      }),
+    );
+    throw Object.assign(new Error("Draw took place"), { name: "TransactionCanceledException" });
+  });
+  await expect(handler(event)).resolves.toBe(true);
+  expect(store.commit).toHaveBeenCalledTimes(2);
+  const retry = store.commit.mock.calls[1][0];
+  expect(retry.filter((i) => i.Update?.Key?.id.S === id)).toHaveLength(1);
+  expect(retry.some((i) => i.Put?.TableName === "MonthlyRolloverRun")).toBe(false);
+  expect(retry.some((i) => i.Update?.Key?.id.S === cup.id)).toBe(false);
+  expect(stored.isSquadInitialized.BOOL).toBe(true);
+});
+
+test.each(["final", "scheduled next round"])(
+  "a level Cup result blocks transfer even with a %s",
+  async (mode) => {
+    const { rows, cup } = qualifyingBot(mode === "final" ? 4 : 3);
+    rows[1].homeScore = rows[1].awayScore;
+    if (mode === "scheduled next round") {
+      rows.push(
+        attributes({
+          ...cup,
+          id: "final",
+          cupRound: 4,
+          status: "scheduled",
+          homeScore: undefined,
+          awayScore: undefined,
+        }),
+      );
+    }
+    await expect(handler(event)).rejects.toThrow("deciding score");
+    expect(store.commit).not.toHaveBeenCalled();
+  },
+);
