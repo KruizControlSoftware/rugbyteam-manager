@@ -359,9 +359,19 @@ for (const fn of [
   tableAccess(fn, "Player", ["GetItem"], lineupRead(lineupPlayerFields));
 }
 // Claim and save handlers already have GetItem on ManagerProfile.
-for (const fn of [backend.simulateSingleMatch, backend.getFriendlyMatchOptions]) {
-  tableAccess(fn, "ManagerProfile", ["GetItem"], lineupRead(lineupClubFields));
-}
+tableAccess(
+  backend.simulateSingleMatch,
+  "ManagerProfile",
+  ["GetItem"],
+  lineupRead(lineupClubFields),
+);
+// A ranked club may still be awaiting the squad-state index backfill.
+tableAccess(
+  backend.getFriendlyMatchOptions,
+  "ManagerProfile",
+  ["GetItem"],
+  lineupRead([...lineupClubFields, "teamName"]),
+);
 
 tableAccess(backend.dailyNeglectDecay, "Player", ["UpdateItem"]);
 tableAccess(backend.dailyNeglectDecay, "DailySettlement", ["GetItem", "PutItem", "UpdateItem"]);

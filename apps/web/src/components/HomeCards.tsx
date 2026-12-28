@@ -15,6 +15,7 @@ import type { SeasonMatchItem } from "./SeasonScheduleView";
 import { competitions, cupPhase, CompetitionIcon } from "./MatchIcons";
 import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
 import { localClock, matchInstant } from "@/lib/local-time";
+import { WEEKLY_FRIENDLIES } from "@/lib/friendly-slots";
 import { healthDetails } from "@/lib/club-health";
 import type { HealthLog, Signal } from "@/lib/club-health";
 
@@ -250,7 +251,7 @@ function upcomingEvents({
         : m.initiatedByHomeTeam !== undefined && m.initiatedByHomeTeam === (m.homeTeamId === club)),
   );
   const remaining = availability?.friendlyMatchesRemaining ?? 0;
-  const possible = Math.min(5, remaining + initiated.length);
+  const possible = Math.min(WEEKLY_FRIENDLIES, remaining + initiated.length);
   const canPlay =
     !cupReserved && availability?.hasOtherHumans && !today.some((m) => m.status === "live");
   return {
@@ -358,7 +359,7 @@ function UpcomingEvents({
           {showFriendlies && (
             <EventRow label="Friendlies" signals={menuSignals}>
               <Button
-                aria-description="Choose an opponent for a friendly match. The numbers show how many friendlies you have left today out of your daily allowance."
+                aria-description={`Choose an opponent for a Friendly. You have ${remaining} left out of the ${possible} you had at the start of today (GMT). Your five weekly slots reset every Monday at 00:00 GMT. Only matches you start count.`}
                 size="sm"
                 className={matchButton}
                 onClick={() => openMatch("friendly")}

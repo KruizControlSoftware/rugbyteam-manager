@@ -57,6 +57,11 @@ export async function startMatchWorkflow(
   }
 }
 
+export interface AdHocMatchStart {
+  alreadyClaimed: boolean;
+  liveStartedAtIso?: string;
+}
+
 // A workflow start cannot share DynamoDB's transaction. Keep the durable live
 // match on interruption. Reopening or the dispatcher can start that same game.
 export async function startAdHocMatch(
@@ -65,7 +70,7 @@ export async function startAdHocMatch(
   stateMachineArn: string,
   input: AdHocMatchInput,
   claim: OutgoingClaim,
-) {
+): Promise<AdHocMatchStart> {
   if (!stateMachineArn || input.homeTeamId === input.awayTeamId || !claim.owner) {
     throw new Error("Cannot start this match.");
   }
@@ -88,7 +93,8 @@ export async function startAdHocMatch(
     } else if (match.status?.S !== "completed") {
       throw new Error("Please reload to check the match status.");
     }
-    return true;
+    // A retry can land in a different minute, day or season.
+    return { alreadyClaimed: true, liveStartedAtIso: match.liveStartedAtIso?.S };
   }
   const current = await read("Match", input.id);
   if (current) {
@@ -145,5 +151,5 @@ export async function startAdHocMatch(
     throw error;
   }
   await startMatchWorkflow(sfnClient, stateMachineArn, input.id, now);
-  return false;
+  return { alreadyClaimed: false, liveStartedAtIso: now.toISOString() };
 }

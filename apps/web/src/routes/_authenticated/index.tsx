@@ -1,6 +1,7 @@
 import { fetchAuthSession } from "aws-amplify/auth";
 import { localDateTime, matchInstant, seasonWeek } from "@/lib/local-time";
-import { projectPendingKickoff } from "@/lib/fixture-kickoff";
+import { fixtureFromClaim, projectPendingKickoff } from "@/lib/fixture-kickoff";
+import { WEEKLY_FRIENDLIES } from "@/lib/friendly-slots";
 import {
   clubScope,
   invalidateChallengeRanking,
@@ -133,14 +134,14 @@ const ReviewFixturesModal = lazy(() =>
 );
 import { LiveMatchWindow } from "#/components/LiveMatchWindow";
 import type { ArchivedSeasonItem, SeasonMatchItem } from "@/components/SeasonScheduleView";
-import type { OpponentPreview } from "@/components/MatchOpponentFlow";
 
 const matchMenuAvailabilitySchema = z.object({
   hasOtherHumans: z.boolean(),
   hasHigherRankedHumans: z.boolean(),
   hasChallengeClaimToday: z.boolean(),
   hasChallengePlayedToday: z.boolean(),
-  friendlyMatchesRemaining: z.number().int().min(0).max(5),
+  friendlyMatchesRemaining: z.int().min(0).max(WEEKLY_FRIENDLIES),
+  friendlySlotsInvalid: z.boolean().optional(),
 });
 const CHALLENGE_PLAYED_EVENT = "rugbyteam:challenge-match-played";
 const challengePlayedInMemory = new Set<string>();
@@ -838,6 +839,17 @@ function ManagerDashboard({
     gmtDate: string;
     value: z.infer<typeof matchMenuAvailabilitySchema>;
   } | null>(null);
+  const updateFriendlyRemaining = useCallback(
+    (friendlyMatchesRemaining: number) => {
+      setLoadedMatchMenuAvailability((current) =>
+        current?.gmtDate === gmtDate &&
+        current.value.friendlyMatchesRemaining !== friendlyMatchesRemaining
+          ? { gmtDate, value: { ...current.value, friendlyMatchesRemaining } }
+          : current,
+      );
+    },
+    [gmtDate],
+  );
   const cupReserved = seasonViewMatches.some((match) => {
     if (
       match.competitionType !== "cup" ||
@@ -877,6 +889,9 @@ function ManagerDashboard({
           typeof data === "string" ? JSON.parse(data) : data,
         );
         report("menu", !parsed.success);
+        if (parsed.success) {
+          report("friendlySlots", Boolean(parsed.data.friendlySlotsInvalid));
+        }
         setLoadedMatchMenuAvailability(parsed.success ? { gmtDate, value: parsed.data } : null);
       } catch {
         if (active && current()) {
@@ -1228,62 +1243,12 @@ function ManagerDashboard({
           <MatchOpponentFlow
             key={view}
             onRefresh={requestRefresh}
+            onFriendlyRemaining={updateFriendlyRemaining}
             managerProfileId={profile.id}
             mode={view}
             onCancel={() => void navigate({ to: "/", search: { view: "home" } })}
-            onChallenge={(team: OpponentPreview) => {
-              const kickoff = new Date();
-              const utcHour = String(kickoff.getUTCHours()).padStart(2, "0");
-              const challengeDate = team.challengeDateGmt ?? kickoff.toISOString().slice(0, 10);
-              const friendlyWeek = new Date(
-                Date.UTC(kickoff.getUTCFullYear(), kickoff.getUTCMonth(), kickoff.getUTCDate()),
-              );
-              friendlyWeek.setUTCDate(
-                friendlyWeek.getUTCDate() - ((friendlyWeek.getUTCDay() + 6) % 7),
-              );
-              // Claim slot and seed identify the same placeholder match across devices.
-              // Game-engine migration: create/recover the authoritative Match using
-              // profile + GMT week + slot as its idempotency key and persist its result there.
-              setManualMatch({
-                id:
-                  team.matchId ??
-                  (view === "challenge"
-                    ? `challenge-${profile.id}-${challengeDate}`
-                    : `friendly-${profile.id}-${friendlyWeek.toISOString().slice(0, 10)}-${team.friendlyMatchSlot}`),
-                seasonMonth: challengeDate.slice(0, 7),
-                competitionType: view,
-                matchDateGmt: challengeDate,
-                matchTimeGmt: `${utcHour}:00`,
-                homeTeamId: profile.id,
-                homeTeamName: profile.teamName,
-                homeIsBot: false,
-                awayTeamId: team.opponentTeamId ?? `${view}-opponent-${team.ranking}`,
-                awayTeamName: team.teamName,
-                awayIsBot: Boolean(team.botControlled),
-                initiatedByHomeTeam: true,
-                initiatorTeamId: profile.id,
-                initiatorFriendlySlot: view === "friendly" ? team.friendlyMatchSlot : undefined,
-                initiatorFriendlyWeek:
-                  view === "friendly" ? friendlyWeek.toISOString().slice(0, 10) : undefined,
-                homeScore: null,
-                awayScore: null,
-                liveStartedAtIso: kickoff.toISOString(),
-                status: "live",
-              });
-              if (view === "friendly" && typeof team.friendlyMatchesRemaining === "number") {
-                const friendlyMatchesRemaining = team.friendlyMatchesRemaining;
-                setLoadedMatchMenuAvailability((current) =>
-                  current?.gmtDate === gmtDate
-                    ? {
-                        gmtDate: current.gmtDate,
-                        value: {
-                          ...current.value,
-                          friendlyMatchesRemaining,
-                        },
-                      }
-                    : current,
-                );
-              }
+            onChallenge={(claim) => {
+              setManualMatch(fixtureFromClaim(view, profile, claim));
               void navigate({ to: "/", search: { view: "home" } });
             }}
           />

@@ -1,4 +1,4 @@
-import { getGmtWeekStartDate } from "@rugbyteam-manager/schemas";
+import { friendlyAllowance } from "../shared/friendly-allowance";
 import { hasChallengeOpponent } from "../shared/challenge-rankings";
 import { listPages } from "../shared/list-all-pages";
 import { Amplify } from "aws-amplify";
@@ -19,6 +19,7 @@ interface MatchMenuAvailability {
   hasChallengeClaimToday: boolean;
   hasChallengePlayedToday: boolean;
   friendlyMatchesRemaining: number;
+  friendlySlotsInvalid?: boolean;
 }
 
 type Handler = Schema["getMatchMenuAvailability"]["functionHandler"];
@@ -56,7 +57,9 @@ export const handler = (async (event: {
 
   const now = new Date();
   const todayGmt = now.toISOString().slice(0, 10);
+  const allowance = friendlyAllowance(profile, now);
   const hidden: MatchMenuAvailability = {
+    ...allowance,
     hasOtherHumans: false,
     hasHigherRankedHumans: false,
     hasChallengeClaimToday: false,
@@ -123,36 +126,6 @@ export const handler = (async (event: {
       break;
     }
   }
-  let friendlyMatchCount = 0;
-  if (profile.friendlyMatchGmtWeek === getGmtWeekStartDate(now)) {
-    try {
-      const rawClaims = profile.friendlyMatchClaimsJson ?? "[]";
-      const claims: unknown = typeof rawClaims === "string" ? JSON.parse(rawClaims) : null;
-      const validClaims =
-        Array.isArray(claims) &&
-        claims.length <= 5 &&
-        claims.every(
-          (claim: unknown) =>
-            typeof claim === "object" &&
-            claim !== null &&
-            "slot" in claim &&
-            typeof claim.slot === "number" &&
-            "opponentTeamId" in claim &&
-            typeof claim.opponentTeamId === "string" &&
-            "status" in claim &&
-            (claim.status === "claimed" || claim.status === "played"),
-        );
-      if (validClaims) {
-        friendlyMatchCount = claims.length;
-      } else {
-        friendlyMatchCount = 5;
-      }
-    } catch {
-      // Hide the option if stored counter data is malformed; the claim mutation
-      // also rejects malformed data rather than allowing a sixth match.
-      friendlyMatchCount = 5;
-    }
-  }
   const result: MatchMenuAvailability = {
     hasOtherHumans,
     hasHigherRankedHumans,
@@ -160,7 +133,7 @@ export const handler = (async (event: {
       profile.dailyChallengeGmtDate === todayGmt && profile.dailyChallengeStatus === "claimed",
     hasChallengePlayedToday:
       profile.dailyChallengeGmtDate === todayGmt && profile.dailyChallengeStatus === "played",
-    friendlyMatchesRemaining: Math.max(0, 5 - friendlyMatchCount),
+    ...allowance,
   };
 
   return result;

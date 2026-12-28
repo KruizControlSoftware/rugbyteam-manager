@@ -118,7 +118,7 @@ test.each([
   "Unauthorized",
   "Refresh token has expired",
   "This player is currently already playing another match.",
-  "You have played all five friendly matches available this week.",
+  "Your weekly Friendly match records are inconsistent. Please contact support.",
   "Avatar upload failed.",
 ])("keeps ordinary errors in the view for %s", (message) => {
   expect(classifyFailure(new Error(message))).toBe("failed");

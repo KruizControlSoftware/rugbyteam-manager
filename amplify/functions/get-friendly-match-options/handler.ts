@@ -1,8 +1,10 @@
-import { readOpponentLineup } from "../shared/match-availability";
+import { opponentOption, verifyOpponent } from "../shared/opponent-reference";
+import { friendlyAllowance, INVALID_FRIENDLY_SLOTS } from "../shared/friendly-allowance";
+import { hasBlockingFixture, readOpponentLineup } from "../shared/match-availability";
 import { opponentResults } from "../shared/read-match-results";
 import { listAllPages } from "../shared/list-all-pages";
 import { challengeOpponents, selectedChallengeOpponent } from "../shared/challenge-rankings";
-import { listGlobalRankings } from "../shared/list-global-rankings";
+import { createFriendlyDirectory, directoryRequest } from "./directory";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -14,10 +16,7 @@ const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env)
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 
-interface RankedOpponent {
-  teamName: string;
-  ranking: number;
-}
+const friendlyDirectory = createFriendlyDirectory(client);
 
 async function teamDetails(teamId: string, now: Date) {
   const [lineup, previousResults] = await Promise.all([
@@ -28,9 +27,19 @@ async function teamDetails(teamId: string, now: Date) {
 }
 
 async function assertOwnProfile(managerProfileId: string, ownerSub: string) {
-  const { data: profile, errors } = await client.models.ManagerProfile.get({
-    id: managerProfileId,
-  });
+  const { data: profile, errors } = await client.models.ManagerProfile.get(
+    { id: managerProfileId },
+    {
+      selectionSet: [
+        "owner",
+        "isSquadInitialized",
+        "deletionDate",
+        "deletionStartedAt",
+        "friendlyMatchGmtWeek",
+        "friendlyMatchClaimsJson",
+      ],
+    },
+  );
   if (errors?.length) {
     throw new Error(errors[0]?.message ?? "Could not load your team profile.");
   }
@@ -112,12 +121,35 @@ export const handler = (async (event: {
       previousResults: await opponentResults(client, claim.awayTeamId, now, claim),
     };
   }
+  const ranking = event.arguments.ranking;
+  const request =
+    mode === "friendly" && (ranking === null || ranking === undefined)
+      ? directoryRequest(event.arguments)
+      : null;
+  const allowance = mode === "friendly" ? friendlyAllowance(profile, now) : null;
+  if (allowance?.friendlyMatchesRemaining === 0) {
+    if (request) {
+      return { kind: "teams", teams: [], page: 0, pageCount: 1, ...allowance };
+    }
+    if (allowance.friendlySlotsInvalid) {
+      throw new Error(INVALID_FRIENDLY_SLOTS);
+    }
+    // Another session may have spent the final slot since the directory read.
+    // Use the same result as claimFriendlyMatch without fetching a lineup.
+    return { kind: "limit", matchesRemaining: 0 };
+  }
   const busy = await listUnavailableParticipants(client, now);
   if (busy.has(managerProfileId)) {
     throw new Error("Your team already has a match today.");
   }
 
-  const ranking = event.arguments.ranking;
+  if (request && allowance) {
+    if (await hasBlockingFixture(client, managerProfileId, now)) {
+      throw new Error("Your team already has a match today.");
+    }
+    const result = await friendlyDirectory(managerProfileId, busy, request);
+    return { ...result, ...allowance };
+  }
   if (typeof ranking === "number" && (!Number.isInteger(ranking) || ranking < 1)) {
     throw new Error("A valid opponent ranking is required.");
   }
@@ -138,7 +170,7 @@ export const handler = (async (event: {
     if (typeof ranking !== "number") {
       return {
         kind: "teams",
-        teams: teams.map(({ teamName, ranking: position }) => ({ teamName, ranking: position })),
+        teams: teams.map((team) => opponentOption(managerProfileId, team)),
       };
     }
     const expectedName = event.arguments.expectedTeamName;
@@ -149,6 +181,12 @@ export const handler = (async (event: {
     );
     return {
       kind: "preview",
+      ranking,
+      opponentRef: verifyOpponent(
+        managerProfileId,
+        opponent.teamId,
+        event.arguments.expectedOpponentRef,
+      ),
       teamName: opponent.teamName,
       division: opponent.division,
       botControlled: opponent.botControlled,
@@ -174,6 +212,11 @@ export const handler = (async (event: {
       throw new Error("That team is not available for this match.");
     }
 
+    const opponentRef = verifyOpponent(
+      managerProfileId,
+      selectedTeamId,
+      event.arguments.expectedOpponentRef,
+    );
     const { data: opponent, errors: opponentErrors } = await client.models.ManagerProfile.get({
       id: selectedTeamId,
     });
@@ -195,6 +238,8 @@ export const handler = (async (event: {
 
     return {
       kind: "preview",
+      ranking,
+      opponentRef,
       teamName: String(opponent.teamName),
       division: Number(opponent.division ?? 1),
       botControlled: Boolean(opponent.deletionDate),
@@ -202,41 +247,5 @@ export const handler = (async (event: {
     };
   }
 
-  const rankings = await listGlobalRankings(client, "Could not load ranked teams.");
-
-  const teams: Array<RankedOpponent> = [];
-  const otherIds = new Set<string>();
-  for (const item of rankings) {
-    if (item.teamId !== managerProfileId) {
-      if (!busy.has(item.teamId)) {
-        otherIds.add(item.teamId);
-      }
-    }
-  }
-  const otherIdList = [...otherIds];
-  for (let offset = 0; offset < otherIdList.length; offset += 25) {
-    const chunk = otherIdList.slice(offset, offset + 25);
-    const profiles = await Promise.all(
-      chunk.map(async (id) => {
-        const { data, errors } = await client.models.ManagerProfile.get({ id });
-        if (errors?.length) {
-          throw new Error(errors[0]?.message ?? "Could not load opponent team names.");
-        }
-        return data && data.isSquadInitialized && !data.deletionStartedAt
-          ? { id, teamName: String(data.teamName) }
-          : null;
-      }),
-    );
-    const teamNameById = new Map(
-      profiles.flatMap((profile) => (profile ? [[profile.id, profile.teamName] as const] : [])),
-    );
-    for (const item of rankings) {
-      const teamName = teamNameById.get(item.teamId);
-      if (teamName) {
-        teams.push({ teamName, ranking: item.ranking });
-      }
-    }
-  }
-
-  return { kind: "teams", teams: teams.sort((left, right) => left.ranking - right.ranking) };
+  throw new Error("A valid opponent ranking is required.");
 }) satisfies Handler;

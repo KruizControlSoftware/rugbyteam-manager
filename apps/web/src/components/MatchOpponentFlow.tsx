@@ -1,9 +1,16 @@
 import { CriticalNotice, FloatingNotice } from "@/components/ui/notice";
 import { assertServiceResult } from "@/lib/manager-data";
-import { useDashboardRevision, useDashboardSave, useDashboardWrite } from "./DashboardRefresh";
+import type { ClaimedOpponent } from "@/lib/fixture-kickoff";
+import { friendlyOutcome, nextFriendlySlot, WEEKLY_FRIENDLIES } from "@/lib/friendly-slots";
+import {
+  useDashboardRead,
+  useDashboardRevision,
+  useDashboardSave,
+  useDashboardWrite,
+} from "./DashboardRefresh";
 import { useRecovery } from "@/components/RecoveryProvider";
 import { BotAvatar, TeamName } from "./BotAvatar";
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { Button } from "@/components/ui/button";
@@ -20,18 +27,30 @@ import { OpponentRatingsSchema } from "@rugbyteam-manager/schemas";
 import { OpponentName, PlayerTooltip } from "./SquadPlayerAttributes";
 import { OpponentResults, ClaimedOpponentResults, opponentResultsSchema } from "./OpponentResults";
 
+const teamOptionSchema = z.object({
+  teamName: z.string(),
+  ranking: z.int().positive(),
+  opponentRef: z.string().min(1),
+});
 const teamsPayloadSchema = z.object({
   kind: z.literal("teams"),
-  teams: z.array(z.object({ teamName: z.string(), ranking: z.number().int() })),
+  teams: z.array(teamOptionSchema),
 });
-const previewPayloadSchema = z.object({
+const friendlyPageSchema = teamsPayloadSchema
+  .extend({
+    teams: teamsPayloadSchema.shape.teams.max(25),
+    page: z.int().nonnegative(),
+    pageCount: z.int().positive(),
+    friendlyMatchesRemaining: z.int().min(0).max(WEEKLY_FRIENDLIES),
+    friendlySlotsInvalid: z.boolean().optional(),
+  })
+  .refine((value) => value.page < value.pageCount);
+const previewPayloadSchema = teamOptionSchema.extend({
   kind: z.literal("preview"),
   previousResults: opponentResultsSchema.optional(),
   matchId: z.string().optional(),
   opponentTeamId: z.string().optional(),
-  teamName: z.string(),
   division: z.number().int(),
-  ranking: z.number().int().optional(),
   botControlled: z.boolean().optional(),
   lineup: z.array(
     z.object({
@@ -42,24 +61,28 @@ const previewPayloadSchema = z.object({
     }),
   ),
 });
+const friendlyLimitSchema = z.object({ kind: z.literal("limit"), matchesRemaining: z.literal(0) });
+const friendlyPreviewSchema = z.discriminatedUnion("kind", [
+  previewPayloadSchema,
+  friendlyLimitSchema,
+]);
 const claimPayloadSchema = previewPayloadSchema.extend({
   kind: z.literal("claim"),
-  slot: z.number().int().min(1).max(5).optional(),
-  ranking: z.number().int().optional(),
+  liveStartedAtIso: z.string().optional(),
+  slot: z.int().min(1).max(WEEKLY_FRIENDLIES).optional(),
   challengeDateGmt: z.string().optional(),
   seed: z.number().int().optional(),
   alreadyClaimed: z.boolean(),
   status: z.enum(["claimed", "played"]).optional(),
-  matchesRemaining: z.number().int().min(0).max(5).optional(),
+  matchesRemaining: z.int().min(0).max(WEEKLY_FRIENDLIES).optional(),
 });
 const recoveredChallengeSchema = claimPayloadSchema
-  .required({ ranking: true, seed: true, status: true })
+  .required({ seed: true, status: true })
   .extend({ challengeDateGmt: z.string().min(1) });
 const recoverySchema = z.union([z.object({ kind: z.literal("none") }), recoveredChallengeSchema]);
 const challengeSchema = recoveredChallengeSchema.required({ matchId: true, opponentTeamId: true });
 const friendlySchema = z.union([
   claimPayloadSchema.required({
-    ranking: true,
     slot: true,
     seed: true,
     matchId: true,
@@ -67,27 +90,23 @@ const friendlySchema = z.union([
     matchesRemaining: true,
     status: true,
   }),
-  z.object({ kind: z.literal("limit"), matchesRemaining: z.literal(0) }),
-  z.object({ kind: z.literal("stale"), expectedSlot: z.number().int().min(1).max(6) }),
+  friendlyLimitSchema,
+  z.object({ kind: z.literal("stale"), expectedSlot: z.int().min(1).max(WEEKLY_FRIENDLIES) }),
 ]);
-type TeamOption = z.infer<typeof teamsPayloadSchema>["teams"][number];
+type TeamOption = z.infer<typeof teamOptionSchema>;
 type TeamPreview = z.infer<typeof previewPayloadSchema>;
 type SortMode = "name" | "ranking";
-const PAGE_SIZE = 25;
+
 const availabilitySchema = z.object({
   hasOtherHumans: z.boolean(),
   hasChallengeClaimToday: z.boolean(),
   hasChallengePlayedToday: z.boolean(),
-  friendlyMatchesRemaining: z.number().int().min(0).max(5),
+  friendlyMatchesRemaining: z.int().min(0).max(WEEKLY_FRIENDLIES),
 });
 
 export type OpponentPreview = TeamPreview & {
-  ranking: number;
   challengeDateGmt?: string;
-  challengeSeed?: number;
   challengeStatus?: "claimed" | "played";
-  friendlyMatchSlot?: number;
-  friendlyMatchesRemaining?: number;
 };
 export type OpponentMode = "friendly" | "challenge";
 
@@ -142,12 +161,12 @@ function challengePreview(claim: z.infer<typeof recoveredChallengeSchema>): Oppo
   return {
     kind: "preview",
     teamName: claim.teamName,
+    opponentRef: claim.opponentRef,
     division: claim.division,
     ranking: claim.ranking,
     botControlled: claim.botControlled,
     lineup: claim.lineup,
     challengeDateGmt: claim.challengeDateGmt,
-    challengeSeed: claim.seed,
     challengeStatus: claim.status,
     matchId: claim.matchId,
     opponentTeamId: claim.opponentTeamId,
@@ -159,24 +178,48 @@ export interface MatchOpponentFlowProps {
   mode: OpponentMode;
   onCancel: () => void;
   onRefresh: () => void;
-  onChallenge: (team: OpponentPreview) => void;
+  onFriendlyRemaining: (remaining: number) => void;
+  onChallenge: (claim: ClaimedOpponent) => void;
 }
 
-async function readPreview(managerProfileId: string, mode: OpponentMode, team: TeamOption) {
+function selection(team: TeamOption) {
+  return {
+    ranking: team.ranking,
+    expectedTeamName: team.teamName,
+    expectedOpponentRef: team.opponentRef,
+  };
+}
+
+function sameSelection(a: TeamOption, b: TeamOption) {
+  return a.opponentRef === b.opponentRef && a.ranking === b.ranking && a.teamName === b.teamName;
+}
+
+function checkSelection(expected: TeamOption, actual: TeamOption) {
+  if (!sameSelection(expected, actual)) {
+    throw new Error(
+      "The team ranking changed. Please reload the opponent list and review your selection.",
+    );
+  }
+}
+
+export async function readPreview(managerProfileId: string, mode: OpponentMode, team: TeamOption) {
   const client = await loadAmplifyDataClient();
   const { data, errors } = await client.queries.getFriendlyMatchOptions({
     managerProfileId,
     mode,
-    ranking: team.ranking,
-    expectedTeamName: team.teamName,
+    ...selection(team),
   });
   assertServiceResult(errors, "Could not load team details.", !!data);
   const parsed = parseResponse(
     data,
-    previewPayloadSchema,
-    "The selected team details were invalid.",
+    mode === "friendly" ? friendlyPreviewSchema : previewPayloadSchema,
+    "Please reload to verify the selected opponent.",
   );
-  return { ...parsed, ranking: team.ranking };
+  if (parsed.kind === "limit") {
+    return null;
+  }
+  checkSelection(team, parsed);
+  return parsed;
 }
 
 export function MatchOpponentFlow({
@@ -184,12 +227,32 @@ export function MatchOpponentFlow({
   mode,
   onCancel,
   onRefresh,
+  onFriendlyRemaining,
   onChallenge,
 }: MatchOpponentFlowProps) {
   const [teams, setTeams] = useState<Array<TeamOption>>([]);
   const [search, setSearch] = useState("");
-  const [sortMode, setSortMode] = useState<SortMode>(mode === "challenge" ? "ranking" : "name");
-  const [page, setPage] = useState(0);
+  const [query, setQuery] = useState<{ search: string; page: number; sortBy: SortMode }>({
+    search: "",
+    page: 0,
+    sortBy: mode === "challenge" ? "ranking" : "name",
+  });
+  const sortMode = query.sortBy;
+  const friendlyQuery = mode === "friendly" ? query : null;
+  const filter = search.trim().toLowerCase();
+  const searching = friendlyQuery !== null && filter !== query.search;
+  const [{ page, pageCount }, setPagination] = useState({ page: 0, pageCount: 1 });
+  const directoryVisit = useRef<{ managerProfileId: string; revision: number } | null>(null);
+  const beginRead = useDashboardRead();
+  useEffect(() => {
+    if (!searching) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setQuery((previous) => ({ ...previous, search: filter, page: 0 }));
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [filter, searching]);
   const [loadingTeams, setLoadingTeams] = useState(true);
   const [loadingRanking, setLoadingRanking] = useState<number | null>(null);
   const [preview, setPreview] = useState<OpponentPreview | null>(null);
@@ -204,7 +267,26 @@ export function MatchOpponentFlow({
   const recover = useRecovery();
   const [error, setError] = useState<string | null>(null);
   const isActiveRef = useRef(true);
-  const [friendlyNextSlot, setFriendlyNextSlot] = useState<number | null>(null);
+  const [friendlyRemaining, setFriendlyRemaining] = useState<number | null>(null);
+  const friendlyNextSlot = nextFriendlySlot(friendlyRemaining);
+  const exhausted = mode === "friendly" && friendlyRemaining === 0;
+  const closeExhaustedPreview = useCallback(() => {
+    setPreview(null);
+    setTeams([]);
+    setPagination({ page: 0, pageCount: 1 });
+    setFriendlyRemaining(0);
+    onFriendlyRemaining(0);
+  }, [onFriendlyRemaining]);
+  const showPreview = useCallback(
+    (team: TeamPreview | null) => {
+      if (team) {
+        setPreview(team);
+      } else {
+        closeExhaustedPreview();
+      }
+    },
+    [closeExhaustedPreview],
+  );
 
   useEffect(() => {
     isActiveRef.current = true;
@@ -214,19 +296,27 @@ export function MatchOpponentFlow({
   }, []);
 
   useEffect(() => {
-    if (waiting) {
+    if (waiting || searching) {
       return;
     }
     let active = true;
     const resuming = revision !== openedAt || reopened;
     let checkClaim = mode === "challenge" && !resuming;
     const cachePrefix = `rugbyteam:${mode}-opponents:${managerProfileId}:`;
-    async function loadTeams() {
+    async function loadTeams(retrying = false) {
+      const current = beginRead(() => active, retrying);
+      if (!current()) {
+        return;
+      }
+      const reuseDirectory =
+        !retrying &&
+        directoryVisit.current?.managerProfileId === managerProfileId &&
+        directoryVisit.current.revision === revision;
       setLoadingTeams(true);
       setError(null);
       try {
         const selected = currentPreview();
-        if (mode === "friendly" || resuming) {
+        if (mode === "challenge" && resuming) {
           const client = await loadAmplifyDataClient();
           const { data, errors } = await client.queries.getMatchMenuAvailability({
             managerProfileId,
@@ -237,36 +327,21 @@ export function MatchOpponentFlow({
             availabilitySchema,
             "Match availability response was invalid.",
           );
-          if (!active) {
+          if (!current()) {
             return;
           }
-          if (mode === "challenge") {
-            if (state.hasChallengePlayedToday || state.hasChallengeClaimToday) {
-              if (
-                selected?.challengeStatus &&
-                selected.challengeDateGmt === new Date().toISOString().slice(0, 10)
-              ) {
-                if (state.hasChallengePlayedToday) {
-                  setPreview({ ...selected, challengeStatus: "played" });
-                }
-                return;
+          if (state.hasChallengePlayedToday || state.hasChallengeClaimToday) {
+            if (
+              selected?.challengeStatus &&
+              selected.challengeDateGmt === new Date().toISOString().slice(0, 10)
+            ) {
+              if (state.hasChallengePlayedToday) {
+                setPreview({ ...selected, challengeStatus: "played" });
               }
-              recover(new Error("Today's challenge was updated elsewhere."));
               return;
             }
-          } else {
-            if (!state.hasOtherHumans || state.friendlyMatchesRemaining === 0) {
-              setTeams([]);
-              setFriendlyNextSlot(null);
-              setPreview(null);
-              setError(
-                !state.hasOtherHumans
-                  ? "No friendly match is available for your team right now."
-                  : "You have played all five friendly matches available this week.",
-              );
-              return;
-            }
-            setFriendlyNextSlot(6 - state.friendlyMatchesRemaining);
+            recover(new Error("Today's challenge was updated elsewhere."));
+            return;
           }
         }
         // Recovering a claim can launch a match. Only do that on explicit entry.
@@ -305,61 +380,94 @@ export function MatchOpponentFlow({
               }
             },
           });
-          if (!active || !listTeams) {
+          if (!current() || !listTeams) {
             return;
           }
         }
-        try {
-          for (let index = localStorage.length - 1; index >= 0; index -= 1) {
-            const key = localStorage.key(index);
-            const previewPrefix = `rugbyteam:${mode}-preview:${managerProfileId}:`;
-            if (key?.startsWith(cachePrefix) || key?.startsWith(previewPrefix)) {
-              localStorage.removeItem(key);
+        if (!reuseDirectory) {
+          try {
+            for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+              const key = localStorage.key(index);
+              const previewPrefix = `rugbyteam:${mode}-preview:${managerProfileId}:`;
+              if (key?.startsWith(cachePrefix) || key?.startsWith(previewPrefix)) {
+                localStorage.removeItem(key);
+              }
             }
+          } catch {
+            // Opponent availability is loaded fresh from the server on each open.
           }
-        } catch {
-          // Opponent availability is loaded fresh from the server on each open.
         }
         const client = await loadAmplifyDataClient();
+        if (!current()) {
+          return;
+        }
         const { data, errors } = await client.queries.getFriendlyMatchOptions({
           managerProfileId,
           mode,
+          ...(friendlyQuery && { ...friendlyQuery, reuseDirectory }),
         });
         assertServiceResult(errors, "Could not load teams.", !!data);
-        const parsed = parseResponse(
-          data,
-          teamsPayloadSchema,
-          "The opponent list response was invalid.",
-        );
-        if (active) {
-          setTeams(parsed.teams);
-          if (selected && currentPreview() === selected) {
-            if (
-              selected.challengeStatus ||
-              !parsed.teams.some(
-                (team) => team.teamName === selected.teamName && team.ranking === selected.ranking,
-              )
-            ) {
-              setPreview(null);
-              return;
-            }
-            const updated = await readPreview(managerProfileId, mode, selected);
-            if (active && currentPreview() === selected) {
-              setPreview(updated);
-            }
+        if (!current()) {
+          return;
+        }
+        const invalid = "Please reload to verify the opponent list.";
+        const parsed = friendlyQuery ? parseResponse(data, friendlyPageSchema, invalid) : null;
+        const options = parsed?.teams ?? parseResponse(data, teamsPayloadSchema, invalid).teams;
+        if (parsed) {
+          directoryVisit.current = { managerProfileId, revision };
+          if (parsed.friendlySlotsInvalid) {
+            setFriendlyRemaining(null);
+            setTeams([]);
+            setPreview(null);
+            setPagination({ page: 0, pageCount: 1 });
+            setError(
+              "Your weekly Friendly match records are inconsistent. Please contact support.",
+            );
+            return;
+          }
+          if (parsed.friendlyMatchesRemaining === 0) {
+            closeExhaustedPreview();
+            return;
+          }
+          setFriendlyRemaining(parsed.friendlyMatchesRemaining);
+          setPagination({ page: parsed.page, pageCount: parsed.pageCount });
+        }
+        setTeams(options);
+        if (selected && currentPreview() === selected) {
+          if (selected.challengeStatus) {
+            setPreview(null);
+            return;
+          }
+          // A Friendly may still be eligible on another page. Only the
+          // complete Challenge list can rule a club out by absence.
+          const listed = options.find(
+            (team) =>
+              team.ranking === selected.ranking || team.opponentRef === selected.opponentRef,
+          );
+          if (listed ? !sameSelection(listed, selected) : mode === "challenge") {
+            setPreview(null);
+            setError(
+              "The available opponents have changed. Select a team to review its lineup again.",
+            );
+            return;
+          }
+          const updated = await readPreview(managerProfileId, mode, selected);
+          if (current() && currentPreview() === selected) {
+            showPreview(updated);
           }
         }
       } catch (error_) {
-        if (active) {
-          if (recover(error_, loadTeams)) {
+        if (current()) {
+          if (recover(error_, () => loadTeams(true))) {
             return;
           }
           setPreview(null);
           setTeams([]);
+          setPagination({ page: 0, pageCount: 1 });
           setError(error_ instanceof Error ? error_.message : "Could not load teams.");
         }
       } finally {
-        if (active) {
+        if (current()) {
           setLoadingTeams(false);
         }
       }
@@ -368,24 +476,43 @@ export function MatchOpponentFlow({
     return () => {
       active = false;
     };
-  }, [managerProfileId, mode, recover, revision, openedAt, reopened, waiting, run, onRefresh]);
+  }, [
+    managerProfileId,
+    mode,
+    recover,
+    revision,
+    openedAt,
+    reopened,
+    waiting,
+    run,
+    onRefresh,
+    closeExhaustedPreview,
+    showPreview,
+    beginRead,
+    friendlyQuery,
+    searching,
+  ]);
 
-  const visibleTeams = useMemo(() => {
-    const query = search.trim().toLocaleLowerCase();
+  const pageTeams = useMemo(() => {
+    if (mode === "friendly") {
+      return teams;
+    }
+    // A Challenge is limited to five clubs. Filtering stays local and must
+    // never run the claim recovery mutation again.
     return teams
-      .filter((team) => team.teamName.toLocaleLowerCase().includes(query))
+      .filter((team) => team.teamName.toLowerCase().includes(filter))
       .sort((left, right) =>
         sortMode === "name"
           ? left.teamName.localeCompare(right.teamName)
-          : (mode === "challenge" ? right.ranking - left.ranking : left.ranking - right.ranking) ||
-            left.teamName.localeCompare(right.teamName),
+          : right.ranking - left.ranking || left.teamName.localeCompare(right.teamName),
       );
-  }, [mode, search, sortMode, teams]);
-  const pageCount = Math.max(1, Math.ceil(visibleTeams.length / PAGE_SIZE));
-  if (page >= pageCount) {
-    setPage(pageCount - 1);
-  }
-  const pageTeams = visibleTeams.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+  }, [mode, filter, sortMode, teams]);
+  const loadingPage = loadingTeams || searching;
+  const pagingDisabled = loadingPage || loadingRanking !== null || startingMatch;
+  const canConfirm =
+    !pagingDisabled &&
+    preview?.challengeStatus !== "played" &&
+    (mode === "challenge" || friendlyNextSlot !== null);
 
   async function selectTeam(team: TeamOption) {
     if (!isActiveRef.current) {
@@ -397,7 +524,7 @@ export function MatchOpponentFlow({
     try {
       const selected = await readPreview(managerProfileId, mode, team);
       if (isActiveRef.current) {
-        setPreview(selected);
+        showPreview(selected);
       }
     } catch (error_) {
       if (!isActiveRef.current || recover(error_, () => selectTeam(team))) {
@@ -410,7 +537,7 @@ export function MatchOpponentFlow({
   }
 
   async function confirmOpponent() {
-    if (!preview || busy()) {
+    if (!preview || !canConfirm || busy()) {
       return;
     }
     setError(null);
@@ -429,15 +556,13 @@ export function MatchOpponentFlow({
             ? await client.mutations.claimDailyChallenge({
                 managerProfileId,
                 action: "claim",
-                ranking: preview.ranking,
-                expectedTeamName: preview.teamName,
+                ...selection(preview),
               })
             : await client.mutations.claimFriendlyMatch({
                 managerProfileId,
                 action: "claim",
-                slot: friendlyNextSlot ?? 1,
-                ranking: preview.ranking,
-                expectedTeamName: preview.teamName,
+                slot: friendlyNextSlot!,
+                ...selection(preview),
               });
         assertServiceResult(errors, "Please reload to verify the match.", !!data);
         if (!current()) {
@@ -453,63 +578,40 @@ export function MatchOpponentFlow({
             challengeSchema,
             "Please reload to check the challenge.",
           );
-          const opponent = challengePreview(parsed);
-          if (parsed.ranking !== preview.ranking || parsed.teamName !== preview.teamName) {
-            setPreview(opponent);
-            setError(
-              parsed.status === "played"
-                ? `Today's challenge was already played against ${parsed.teamName}.`
-                : `A challenge was already claimed today against ${parsed.teamName}. Review it and continue to play that same challenge.`,
-            );
-            return;
-          }
+          checkSelection(preview, parsed);
           if (parsed.status === "played") {
-            setPreview(opponent);
+            setPreview(challengePreview(parsed));
             setError("Today's challenge has already been played.");
             return;
           }
-          onChallenge(opponent);
+          onChallenge(parsed);
         } else {
           const parsed = parseResponse(
             data,
             friendlySchema,
             "Please reload to check the friendly match.",
           );
-          if (parsed.kind === "limit") {
-            setFriendlyNextSlot(6);
-            setError("You have played all five friendly matches available this week.");
-            return;
-          }
           if (parsed.kind === "stale") {
-            setFriendlyNextSlot(parsed.expectedSlot);
             throw new Error(
               "Your weekly friendly-match list changed. Please select the team again.",
             );
           }
-          setFriendlyNextSlot(6 - parsed.matchesRemaining);
-          if (parsed.ranking !== preview.ranking || parsed.teamName !== preview.teamName) {
-            setPreview({ ...parsed, kind: "preview", ranking: parsed.ranking });
-            setError(
-              "The friendly-match retry returned a different opponent. Review it and try again.",
-            );
+          if (parsed.kind === "claim") {
+            checkSelection(preview, parsed);
+          }
+          const outcome = friendlyOutcome(parsed);
+          if (outcome === "exhausted") {
+            closeExhaustedPreview();
             return;
           }
-          if (parsed.status === "played") {
-            setError(
-              "This weekly friendly-match slot was already played. Select the next available slot.",
-            );
+          onFriendlyRemaining(parsed.matchesRemaining);
+          if (outcome === "watch" && parsed.kind === "claim") {
+            onChallenge(parsed);
             return;
           }
-          onChallenge({
-            ...parsed,
-            kind: "preview",
-            ranking: preview.ranking,
-            challengeSeed: parsed.seed,
-            friendlyMatchSlot: parsed.slot,
-            friendlyMatchesRemaining: parsed.matchesRemaining,
-            matchId: parsed.matchId,
-            opponentTeamId: parsed.opponentTeamId,
-          });
+          setPreview(null);
+          setFriendlyRemaining(parsed.matchesRemaining);
+          setError("This Friendly was already played. Choose an opponent for your next match.");
         }
       },
       failure(error) {
@@ -518,16 +620,31 @@ export function MatchOpponentFlow({
     });
   }
 
+  function onOpenChange(open: boolean) {
+    if (!open) {
+      isActiveRef.current = false;
+      onCancel();
+    }
+  }
+
+  if (exhausted && !error) {
+    return (
+      <Dialog open onOpenChange={onOpenChange}>
+        <DialogContent className="border-slate-700 bg-slate-950 text-slate-100">
+          <DialogHeader className="pr-6">
+            <DialogTitle>Friendly Match</DialogTitle>
+            <DialogDescription role="status" className="text-slate-300">
+              All five Friendly slots have been used or reserved. Your allowance resets on Monday at
+              00:00 GMT.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter showCloseButton />
+        </DialogContent>
+      </Dialog>
+    );
+  }
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) {
-          isActiveRef.current = false;
-          onCancel();
-        }
-      }}
-    >
+    <Dialog open onOpenChange={onOpenChange}>
       <DialogContent className="flex h-[100dvh] max-h-[100dvh] w-screen max-w-none flex-col gap-0 overflow-hidden rounded-none border-slate-700 bg-slate-950 p-0 text-slate-100 sm:h-[min(90dvh,52rem)] sm:max-h-[90dvh] sm:w-[calc(100%-2rem)] sm:max-w-[58rem] sm:rounded-xl">
         {error && !preview && !teams.length && !loadingTeams ? (
           <CriticalNotice message={error} />
@@ -557,7 +674,7 @@ export function MatchOpponentFlow({
                   matchId={preview.matchId}
                 />
               ) : (
-                <OpponentResults key={preview.ranking} results={preview.previousResults} />
+                <OpponentResults key={preview.opponentRef} results={preview.previousResults} />
               )}
               <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
                 <h3 className="font-semibold">Team lineup</h3>
@@ -601,7 +718,7 @@ export function MatchOpponentFlow({
                         ? "Start a Challenge match against this team. If you win, your clubs swap places in the global ranking."
                         : "Start a friendly match against this team. The result won’t affect your Championship standings or global ranking."
                 }
-                disabled={loadingTeams || startingMatch || preview.challengeStatus === "played"}
+                disabled={!canConfirm}
                 onClick={() => void confirmOpponent()}
               >
                 {startingMatch
@@ -623,7 +740,7 @@ export function MatchOpponentFlow({
               <DialogDescription className="text-slate-400">
                 {mode === "challenge"
                   ? "Choose one of the five closest available teams ranked above you."
-                  : "Choose a human-managed team to view its profile and lineup."}
+                  : "Choose a team to preview its lineup and previous results."}
               </DialogDescription>
             </DialogHeader>
             <div className="flex shrink-0 flex-col gap-3 px-4 pt-section pb-4 sm:flex-row sm:items-center sm:px-6 sm:pb-6">
@@ -631,10 +748,11 @@ export function MatchOpponentFlow({
                 aria-description="Enter all or part of a team’s name to filter the list of available opponents."
                 aria-label="Search team names"
                 placeholder="Search team names"
+                disabled={loadingRanking !== null || startingMatch}
+                maxLength={64}
                 value={search}
                 onChange={(event) => {
                   setSearch(event.target.value);
-                  setPage(0);
                 }}
               />
               <label className="flex shrink-0 items-center gap-2 text-sm text-slate-300">
@@ -643,13 +761,13 @@ export function MatchOpponentFlow({
                   aria-description="Sort available opponents by team name or global rank."
                   aria-label="Sort teams by"
                   className="h-10 rounded-md border border-slate-700 bg-slate-900 px-3"
+                  disabled={loadingRanking !== null || startingMatch}
                   value={sortMode}
                   onChange={(event) => {
                     const value = event.target.value;
                     if (value === "name" || value === "ranking") {
-                      setSortMode(value);
+                      setQuery((previous) => ({ ...previous, sortBy: value, page: 0 }));
                     }
-                    setPage(0);
                   }}
                 >
                   <option value="name">Team name</option>
@@ -658,12 +776,12 @@ export function MatchOpponentFlow({
               </label>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 sm:px-6">
-              {loadingTeams ? (
+              {loadingPage ? (
                 <p className="py-10 text-center text-sm text-slate-400">Loading teams…</p>
               ) : pageTeams.length ? (
                 <ul className="divide-y divide-slate-800 rounded-md border border-slate-800">
                   {pageTeams.map((team) => (
-                    <li key={team.ranking}>
+                    <li key={team.opponentRef}>
                       <button
                         aria-description="Preview this team’s lineup and previous results before deciding whether to play."
                         type="button"
@@ -685,28 +803,28 @@ export function MatchOpponentFlow({
                 </ul>
               ) : (
                 <p className="rounded-md border border-slate-800 p-8 text-center text-sm text-slate-400">
-                  No teams match this search.
+                  {filter ? "No teams match this search." : "No opponents are available right now."}
                 </p>
               )}
             </div>
             <DialogFooter className="shrink-0 items-center justify-between border-t border-slate-800 p-4 sm:p-6">
-              <span className="text-xs text-slate-400">
+              <span className="text-xs text-slate-400" aria-live="polite">
                 Page {page + 1} of {pageCount}
               </span>
               <div className="flex gap-2">
                 <Button
                   aria-description="Show the previous page of available opponents."
                   variant="outline"
-                  disabled={page === 0}
-                  onClick={() => setPage((value) => Math.max(0, value - 1))}
+                  disabled={pagingDisabled || page === 0}
+                  onClick={() => setQuery({ ...query, page: page - 1 })}
                 >
                   Previous
                 </Button>
                 <Button
                   aria-description="Show the next page of available opponents."
                   variant="outline"
-                  disabled={page + 1 >= pageCount}
-                  onClick={() => setPage((value) => Math.min(pageCount - 1, value + 1))}
+                  disabled={pagingDisabled || page + 1 >= pageCount}
+                  onClick={() => setQuery({ ...query, page: page + 1 })}
                 >
                   Next
                 </Button>

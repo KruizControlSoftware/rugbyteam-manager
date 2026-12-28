@@ -4,6 +4,7 @@ import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import type { Row } from "./onboarding-store";
 import { handler as friendly } from "../claim-friendly-match/handler";
 import { handler as challenge } from "../claim-daily-challenge/handler";
+import { opponentReference } from "./opponent-reference";
 import { admitFixture, completeMatch } from "./match-admission";
 import { startMatchWorkflow } from "./start-ad-hoc-match";
 
@@ -81,8 +82,18 @@ const ids = [fixture.homeTeamId, fixture.awayTeamId];
 const conditional = () =>
   Object.assign(new Error("conflict"), { name: "TransactionCanceledException" });
 type Mode = "challenge" | "friendly";
-function play(mode: Mode, managerProfileId = "one") {
-  const args = { managerProfileId, action: "claim", expectedTeamName: "visitors", ranking: 3 };
+function play(
+  mode: Mode,
+  managerProfileId = "one",
+  expectedOpponentRef: string | null = opponentReference(managerProfileId, "visitors"),
+) {
+  const args = {
+    managerProfileId,
+    action: "claim",
+    expectedOpponentRef,
+    expectedTeamName: "visitors",
+    ranking: 3,
+  };
   const identity = {
     sub: managerProfileId,
     username: "test",
@@ -186,6 +197,21 @@ test.each([
   },
 );
 
+test.each(["friendly", "challenge"] as const)(
+  "%s reports the precise kick-off persisted when admitting the match",
+  async (mode) => {
+    const liveStartedAtIso = date + "T15:36:47.321Z";
+    vi.setSystemTime(new Date(liveStartedAtIso));
+    const reply = await play(mode);
+    expect(mocks.commit.mock.calls[0][0][0].Put?.Item).toMatchObject({
+      matchDateGmt: { S: date },
+      matchTimeGmt: { S: "15:36" },
+      liveStartedAtIso: { S: liveStartedAtIso },
+    });
+    expect(reply).toMatchObject({ alreadyClaimed: false, liveStartedAtIso });
+  },
+);
+
 test("a lost workflow request resumes the original match across the hour without another slot", async () => {
   let game: Row | undefined;
   mocks.commit.mockImplementation(async (items) => {
@@ -216,7 +242,11 @@ test("a lost workflow request resumes the original match across the hour without
         },
   );
   vi.setSystemTime(new Date(date + "T15:00:02Z"));
-  await expect(play("friendly")).resolves.toMatchObject({ alreadyClaimed: true, seed: 42 });
+  await expect(play("friendly")).resolves.toMatchObject({
+    alreadyClaimed: true,
+    seed: 42,
+    liveStartedAtIso: start.toISOString(),
+  });
   expect(mocks.start.mock.calls[0]).toEqual(mocks.start.mock.calls[1]);
   expect(mocks.commit).toHaveBeenCalledTimes(1);
 });
@@ -240,7 +270,11 @@ test("a lost challenge write response returns the committed seed and a completed
           dailyChallengeStatus: { S: game?.status.S === "completed" ? "played" : "claimed" },
         },
   );
-  await expect(play("challenge")).resolves.toMatchObject({ alreadyClaimed: true, seed: 97 });
+  await expect(play("challenge")).resolves.toMatchObject({
+    alreadyClaimed: true,
+    seed: 97,
+    liveStartedAtIso: start.toISOString(),
+  });
   if (!game) {
     throw new Error("Missing match.");
   }
@@ -332,6 +366,98 @@ test.each([1, 2, 3])("rank %i cannot challenge rank 3", async (ranking) => {
   expect(mocks.commit).not.toHaveBeenCalled();
   expect(mocks.start).not.toHaveBeenCalled();
 });
+test.each(["friendly", "challenge"] as const)(
+  "a different club with the previewed name and rank cannot spend a %s slot",
+  async (mode) => {
+    mocks.positions.mockResolvedValue({ data: [{ teamId: "replacement", ranking: 3 }] });
+    mocks.profile.mockImplementation(async ({ id }: { id: string }) => ({
+      data: {
+        id,
+        owner: id,
+        teamName: id === "replacement" ? "visitors" : id,
+        isSquadInitialized: true,
+      },
+    }));
+    await expect(play(mode)).rejects.toThrow("ranking changed");
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(mocks.start).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["friendly", "challenge"] as const)(
+  "%s requires the selecting manager's reference before a new claim",
+  async (mode) => {
+    for (const reference of [null, "", opponentReference("two", "visitors")]) {
+      await expect(play(mode, "one", reference)).rejects.toThrow("ranking changed");
+    }
+    expect(mocks.start).not.toHaveBeenCalled();
+    expect(mocks.commit).not.toHaveBeenCalled();
+    await expect(play(mode)).resolves.toMatchObject({
+      kind: "claim",
+      opponentRef: opponentReference("one", "visitors"),
+      opponentTeamId: "visitors",
+    });
+    expect(mocks.commit).toHaveBeenCalledTimes(1);
+    expect(mocks.start).toHaveBeenCalledTimes(1);
+  },
+);
+
+test.each(["friendly", "challenge"] as const)(
+  "%s retries cannot resume a different same-named opponent already claimed in another tab",
+  async (mode) => {
+    const saved = {
+      id: "one",
+      owner: "one",
+      isSquadInitialized: true,
+      dailyChallengeGmtDate: date,
+      dailyChallengeOpponentTeamId: "replacement",
+      dailyChallengeOpponentName: "visitors",
+      dailyChallengeOpponentRanking: 3,
+      dailyChallengeOpponentDivision: 1,
+      dailyChallengeSeed: 42,
+      dailyChallengeStatus: "claimed",
+      friendlyMatchGmtWeek: "2026-12-21",
+      friendlyMatchClaimsJson: JSON.stringify([
+        {
+          slot: 1,
+          opponentTeamId: "replacement",
+          teamName: "visitors",
+          ranking: 3,
+          division: 1,
+          botControlled: false,
+          seed: 42,
+          status: "claimed",
+        },
+      ]),
+    };
+    mocks.profile.mockResolvedValue({ data: saved });
+    await expect(play(mode)).rejects.toThrow("ranking changed");
+    expect(mocks.read).not.toHaveBeenCalled();
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(mocks.start).not.toHaveBeenCalled();
+    mocks.read.mockResolvedValue({
+      homeTeamId: { S: "one" },
+      awayTeamId: { S: "replacement" },
+      initiatorTeamId: { S: "one" },
+      status: { S: "live" },
+      competitionType: { S: mode },
+      liveStartedAtIso: { S: start.toISOString() },
+    });
+    vi.setSystemTime(new Date(date + "T15:01:07Z"));
+    await expect(play(mode, "one", opponentReference("one", "replacement"))).resolves.toMatchObject(
+      {
+        alreadyClaimed: true,
+        liveStartedAtIso: start.toISOString(),
+        opponentRef: opponentReference("one", "replacement"),
+        seed: 42,
+      },
+    );
+    expect(mocks.positions).not.toHaveBeenCalled();
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(mocks.start).toHaveBeenCalledTimes(1);
+  },
+);
+
 test("reject a sixth opponent even when a client sends the claim directly", async () => {
   mocks.rank.mockResolvedValue({ data: { ranking: 9 } });
   mocks.positions.mockResolvedValue({

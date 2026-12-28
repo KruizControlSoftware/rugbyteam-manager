@@ -1,10 +1,19 @@
-import { getGmtWeekStartDate } from "@rugbyteam-manager/schemas";
+import { opponentReference, verifyOpponent } from "../shared/opponent-reference";
+import {
+  FRIENDLY_LIMIT,
+  isFriendlySlot,
+  readFriendlyClaims,
+  readFriendlyWeek,
+  validateFriendlyClaims,
+} from "../shared/friendly-allowance";
+import type { FriendlyClaim } from "../shared/friendly-allowance";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
 import { SFNClient } from "@aws-sdk/client-sfn";
 import { env } from "$amplify/env/claim-friendly-match";
 import { startAdHocMatch } from "../shared/start-ad-hoc-match";
+import type { AdHocMatchStart } from "../shared/start-ad-hoc-match";
 import { read } from "../shared/onboarding-store";
 import { readOpponentLineup } from "../shared/match-availability";
 import type { Schema } from "../../data/resource";
@@ -14,108 +23,19 @@ Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 const sfnClient = new SFNClient({});
 
-interface FriendlyClaim {
-  slot: number;
-  opponentTeamId: string;
-  teamName: string;
-  ranking: number;
-  division: number;
-  botControlled: boolean;
-  seed: number;
-  status: "claimed" | "played";
-}
-
-function isFriendlyClaim(value: unknown): value is FriendlyClaim {
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    !("slot" in value) ||
-    !("opponentTeamId" in value) ||
-    !("teamName" in value) ||
-    !("ranking" in value) ||
-    !("division" in value) ||
-    !("botControlled" in value) ||
-    !("seed" in value) ||
-    !("status" in value)
-  ) {
-    return false;
-  }
-  return (
-    typeof value.slot === "number" &&
-    Number.isInteger(value.slot) &&
-    value.slot >= 1 &&
-    value.slot <= 5 &&
-    typeof value.opponentTeamId === "string" &&
-    typeof value.teamName === "string" &&
-    typeof value.ranking === "number" &&
-    Number.isInteger(value.ranking) &&
-    typeof value.division === "number" &&
-    Number.isInteger(value.division) &&
-    typeof value.botControlled === "boolean" &&
-    typeof value.seed === "number" &&
-    Number.isInteger(value.seed) &&
-    (value.status === "claimed" || value.status === "played")
-  );
-}
-
-function readClaimsField(raw: unknown) {
-  if (raw === null || raw === undefined) {
-    return null;
-  }
-  if (typeof raw !== "string") {
-    throw new Error("The weekly friendly-match claim data is invalid and needs support.");
-  }
-  return raw;
-}
-
-function readWeekField(raw: unknown) {
-  if (raw === null || raw === undefined) {
-    return null;
-  }
-  if (typeof raw !== "string") {
-    throw new Error("The weekly friendly-match claim data is invalid and needs support.");
-  }
-  return raw;
-}
-
-function readClaims(raw: string | null | undefined): Array<FriendlyClaim> {
-  if (!raw) {
-    return [];
-  }
-  let value: unknown;
-  try {
-    value = JSON.parse(raw) as unknown;
-  } catch {
-    throw new Error("The weekly friendly-match claim data is invalid and needs support.");
-  }
-  if (!Array.isArray(value) || value.length > 5) {
-    throw new Error("The weekly friendly-match claim data is invalid and needs support.");
-  }
-  const claims: Array<FriendlyClaim> = [];
-  for (const candidate of value as Array<unknown>) {
-    if (!isFriendlyClaim(candidate)) {
-      throw new Error("The weekly friendly-match claim data is invalid and needs support.");
-    }
-    claims.push(candidate);
-  }
-  if (claims.some((claim, index) => claim.slot !== index + 1)) {
-    throw new Error("The weekly friendly-match slots are invalid and need support.");
-  }
-  return claims;
-}
-
 async function getClaimPreview(
   managerProfileId: string,
   claim: FriendlyClaim,
   week: string,
   count: number,
-  alreadyClaimed: boolean,
+  startInfo: AdHocMatchStart,
 ) {
   const lineup = await readOpponentLineup(client, claim.opponentTeamId, "claim");
   return {
     kind: "claim",
     matchId: `friendly-${managerProfileId}-${week}-${claim.slot}`,
     opponentTeamId: claim.opponentTeamId,
+    opponentRef: opponentReference(managerProfileId, claim.opponentTeamId),
     slot: claim.slot,
     teamName: claim.teamName,
     division: claim.division,
@@ -124,8 +44,8 @@ async function getClaimPreview(
     seed: claim.seed,
     status: claim.status,
     lineup,
-    matchesRemaining: Math.max(0, 5 - count),
-    alreadyClaimed,
+    matchesRemaining: Math.max(0, FRIENDLY_LIMIT - count),
+    ...startInfo,
   };
 }
 
@@ -148,14 +68,7 @@ export const handler = (async (event: {
   const slot = event.arguments.slot;
   const ranking = event.arguments.ranking;
   const expectedTeamName = String(event.arguments.expectedTeamName ?? "");
-  if (
-    !managerProfileId ||
-    !["claim", "complete"].includes(action) ||
-    typeof slot !== "number" ||
-    !Number.isInteger(slot) ||
-    slot < 1 ||
-    slot > 5
-  ) {
+  if (!managerProfileId || !["claim", "complete"].includes(action) || !isFriendlySlot(slot)) {
     throw new Error("A valid weekly friendly-match slot and action are required.");
   }
 
@@ -179,13 +92,10 @@ export const handler = (async (event: {
   }
 
   const now = new Date();
-  const week = getGmtWeekStartDate(now);
+  const { week, claims, expected } = readFriendlyWeek(profile, now);
   const todayGmt = now.toISOString().slice(0, 10);
-  const storedWeek = readWeekField(profile.friendlyMatchGmtWeek);
-  const claims =
-    storedWeek === week ? readClaims(readClaimsField(profile.friendlyMatchClaimsJson)) : [];
   if (action === "complete") {
-    const claim = claims.find((item) => item.slot === slot);
+    const claim = claims[slot - 1];
     if (!claim) {
       return { kind: "expired", slot };
     }
@@ -197,12 +107,14 @@ export const handler = (async (event: {
     throw new Error("The friendly match is still being finalized. Please reload.");
   }
 
-  const oldClaims = readClaimsField(profile.friendlyMatchClaimsJson);
-  const expected = { friendlyMatchGmtWeek: storedWeek, friendlyMatchClaimsJson: oldClaims };
-  const existing =
-    claims.find((item) => item.slot === slot) ?? claims.find((item) => item.status === "claimed");
+  const existing = claims[slot - 1] ?? claims.find((item) => item.status === "claimed");
+  if (existing) {
+    verifyOpponent(managerProfileId, existing.opponentTeamId, event.arguments.expectedOpponentRef);
+  }
   if (existing?.status === "played") {
-    return getClaimPreview(managerProfileId, existing, week, claims.length, true);
+    return getClaimPreview(managerProfileId, existing, week, claims.length, {
+      alreadyClaimed: true,
+    });
   }
   async function start(claim: FriendlyClaim, rankingBefore?: number) {
     const changes =
@@ -210,7 +122,7 @@ export const handler = (async (event: {
         ? undefined
         : {
             friendlyMatchGmtWeek: week,
-            friendlyMatchClaimsJson: JSON.stringify([...claims, claim]),
+            friendlyMatchClaimsJson: JSON.stringify(validateFriendlyClaims([...claims, claim])),
           };
     return startAdHocMatch(
       client,
@@ -238,14 +150,21 @@ export const handler = (async (event: {
     );
   }
   if (existing) {
-    await start(existing);
-    return getClaimPreview(managerProfileId, existing, week, claims.length, true);
+    const { liveStartedAtIso } = await start(existing);
+    return getClaimPreview(managerProfileId, existing, week, claims.length, {
+      alreadyClaimed: true,
+      liveStartedAtIso,
+    });
   }
-  if (claims.length >= 5) {
+  if (claims.length >= FRIENDLY_LIMIT) {
     return { kind: "limit", matchesRemaining: 0 };
   }
   if (slot !== claims.length + 1) {
-    return { kind: "stale", expectedSlot: claims.length + 1, matchesRemaining: 5 - claims.length };
+    return {
+      kind: "stale",
+      expectedSlot: claims.length + 1,
+      matchesRemaining: FRIENDLY_LIMIT - claims.length,
+    };
   }
   if (
     typeof ranking !== "number" ||
@@ -280,6 +199,7 @@ export const handler = (async (event: {
   if (!opponentTeamId || opponentTeamId === managerProfileId) {
     throw new Error("That team is not available for a friendly match.");
   }
+  verifyOpponent(managerProfileId, opponentTeamId, event.arguments.expectedOpponentRef);
   const { data: opponent, errors: opponentErrors } = await client.models.ManagerProfile.get({
     id: opponentTeamId,
   });
@@ -307,19 +227,21 @@ export const handler = (async (event: {
     status: "claimed",
   };
 
-  const replayed = await start(newClaim, requesterRanking.ranking);
-  if (!replayed) {
-    return getClaimPreview(managerProfileId, newClaim, week, claims.length + 1, false);
+  const startInfo = await start(newClaim, requesterRanking.ranking);
+  if (!startInfo.alreadyClaimed) {
+    return getClaimPreview(managerProfileId, newClaim, week, claims.length + 1, startInfo);
   }
   // An identical competing request chose its own seed. Return the committed one.
   const current = await read("ManagerProfile", managerProfileId);
   const latest =
-    current?.friendlyMatchGmtWeek?.S === week ? readClaims(current.friendlyMatchClaimsJson?.S) : [];
+    current?.friendlyMatchGmtWeek?.S === week
+      ? readFriendlyClaims(current.friendlyMatchClaimsJson?.S)
+      : [];
   const winner = latest.find(
     (item) => item.slot === slot && item.opponentTeamId === opponentTeamId,
   );
   if (!winner) {
     throw new Error("The weekly friendly-match list changed. Please reload.");
   }
-  return getClaimPreview(managerProfileId, winner, week, latest.length, true);
+  return getClaimPreview(managerProfileId, winner, week, latest.length, startInfo);
 }) satisfies Handler;

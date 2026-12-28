@@ -286,6 +286,10 @@ test("friendlies count remaining against the day's opening allowance and ignore 
   });
   expect(html).toContain("Challenge (3/4)");
   expect(html).not.toContain("Challenge (3/5)");
+  expect(html).toContain("You have 3 left out of the 4 you had at the start of today (GMT).");
+  expect(html).toContain("five weekly slots reset every Monday at 00:00 GMT");
+  expect(html).toContain("Only matches you start count.");
+  expect(html).not.toContain("daily allowance");
   for (const hidden of [
     renderHome({ cupReserved: true }),
     renderHome({ availability: null }),
@@ -370,6 +374,24 @@ test("uncertain fields carry contextual advice and verified fields stay clean", 
     "About the accuracy of Global Ranking",
   );
 });
+test("an invalid Friendly allowance is reported separately from Challenges and clears when verified", () => {
+  const log = updateHealth({}, "friendlySlots", true, 1);
+  const html = renderHome({
+    log,
+    availability: { hasOtherHumans: true, friendlyMatchesRemaining: 0 },
+  });
+  expect(html).toContain(
+    "Friendlies are unavailable because your weekly match records are inconsistent.",
+  );
+  expect(html).not.toContain(">Friendlies</dt>");
+  expect(html).toContain(">Challenge</dt>");
+  expect(html).not.toContain("Refresh Data");
+  const resolved = updateHealth(log, "friendlySlots", false, now.getTime());
+  expect(renderHome({ log: resolved })).toContain(
+    "Your weekly Friendly match allowance was verified.",
+  );
+});
+
 test("System Status keeps independent issues and only offers refresh for those issues", () => {
   const fixtures = updateHealth({}, "fixtures", true, 1);
   const daily = updateHealth(fixtures, "daily", true, 2);

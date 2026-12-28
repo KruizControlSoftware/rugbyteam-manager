@@ -1886,6 +1886,141 @@ test.each(["challenge", "friendly"])(
   },
 );
 
+const friendlyWeek = "2026-12-21";
+const pendingFriendly = {
+  slot: 1,
+  opponentTeamId: "away",
+  teamName: "Away",
+  ranking: 2,
+  division: 1,
+  seed: 42,
+  botControlled: false,
+  status: "claimed",
+};
+function weeklyMatch(claims: ReadonlyArray<unknown>, week = friendlyWeek) {
+  const profile = {
+    ...clubProfile("home"),
+    friendlyMatchGmtWeek: week,
+    friendlyMatchClaimsJson: JSON.stringify(claims),
+  };
+  db.match.mockResolvedValue({
+    data: { ...fixture, initiatorFriendlyWeek: friendlyWeek, initiatorFriendlySlot: 1 },
+  });
+  db.profile.mockImplementation(({ id }: { id: string }) => ({
+    data: id === "home" ? { ...profile } : clubProfile(id),
+  }));
+  return profile;
+}
+
+function claimWrites() {
+  return db.progress.mock.calls.filter(([r]) => r.query.includes("FinalizeMatchProfile"));
+}
+
+test.each([
+  ["duplicate slot", [pendingFriendly, pendingFriendly]],
+  ["malformed entry", [null, pendingFriendly]],
+  ["different opponent", [{ ...pendingFriendly, opponentTeamId: "someone-else" }]],
+  [
+    "wrong played opponent",
+    [{ ...pendingFriendly, status: "played", opponentTeamId: "someone-else" }],
+  ],
+] as const)(
+  "full time preserves weekly records on %s and leaves the match recoverable",
+  async (_, claims) => {
+    weeklyMatch(claims);
+    await expect(handler(event)).rejects.toMatchObject({ name: MATCH_WORKER_RETRY_ERROR });
+    expect(claimWrites()).toHaveLength(0);
+    expect(db.complete).not.toHaveBeenCalled();
+  },
+);
+
+test.each([
+  { initiatorFriendlySlot: 0 },
+  { initiatorFriendlySlot: 6 },
+  { initiatorFriendlySlot: 1.5 },
+  { initiatorFriendlySlot: null },
+  { initiatorFriendlyWeek: null },
+  { initiatorFriendlyWeek: "2026-12-28" },
+  { initiatorTeamId: "another" },
+])("an invalid Friendly fixture cannot settle a slot (%j)", async (fields) => {
+  weeklyMatch([pendingFriendly]);
+  db.match.mockResolvedValue({
+    data: { ...fixture, initiatorFriendlyWeek: friendlyWeek, initiatorFriendlySlot: 1, ...fields },
+  });
+  await expect(handler(event)).rejects.toMatchObject({ name: MATCH_WORKER_RETRY_ERROR });
+  expect(claimWrites()).toHaveLength(0);
+  expect(db.complete).not.toHaveBeenCalled();
+});
+
+test("full time marks only the verified slot played using the original JSON as its condition", async () => {
+  const prior = { ...pendingFriendly, status: "played", extension: "keep" };
+  const last = { ...pendingFriendly, slot: 2 };
+  const profile = weeklyMatch([prior, last]);
+  db.match.mockResolvedValue({
+    data: { ...fixture, initiatorFriendlyWeek: friendlyWeek, initiatorFriendlySlot: 2 },
+  });
+  await handler(event);
+  expect(claimWrites()).toHaveLength(1);
+  const { input, condition } = claimWrites()[0][0].variables;
+  const raw = z
+    .object({ friendlyMatchClaimsJson: z.string() })
+    .parse(input).friendlyMatchClaimsJson;
+  expect(JSON.parse(raw)).toEqual([prior, { ...last, status: "played" }]);
+  expect({ condition }).toMatchObject({
+    condition: {
+      and: [
+        { friendlyMatchGmtWeek: { eq: friendlyWeek } },
+        { friendlyMatchClaimsJson: { eq: profile.friendlyMatchClaimsJson } },
+      ],
+    },
+  });
+  expect(db.complete).toHaveBeenCalledTimes(1);
+});
+
+test.each(["played", "wrong club", "damaged", "new week", "unchanged"])(
+  "Friendly completion rechecks the full record after an uncertain write (%s)",
+  async (outcome) => {
+    const profile = weeklyMatch([pendingFriendly]);
+    const original = db.progress.getMockImplementation();
+    if (!original) {
+      throw new Error("Missing progress mock.");
+    }
+    db.progress.mockImplementation(async (request) => {
+      if (!request.query.includes("FinalizeMatchProfile")) {
+        return original(request);
+      }
+      if (outcome === "new week") {
+        profile.friendlyMatchGmtWeek = "2026-12-28";
+      } else if (outcome !== "unchanged") {
+        const played = {
+          ...pendingFriendly,
+          status: "played",
+          opponentTeamId: outcome === "wrong club" ? "another" : pendingFriendly.opponentTeamId,
+        };
+        profile.friendlyMatchClaimsJson = JSON.stringify(
+          outcome === "damaged" ? [played, null] : [played],
+        );
+      }
+      return { errors: [{ message: "write conflict" }] };
+    });
+    if (outcome === "played" || outcome === "new week") {
+      await handler(event);
+      expect(db.complete).toHaveBeenCalledTimes(1);
+    } else {
+      await expect(handler(event)).rejects.toMatchObject({ name: MATCH_WORKER_RETRY_ERROR });
+      expect(db.complete).not.toHaveBeenCalled();
+    }
+    expect(claimWrites()).toHaveLength(outcome === "unchanged" ? 3 : 1);
+  },
+);
+
+test("a delayed Sunday result cannot mark Monday’s slot with the same number played", async () => {
+  weeklyMatch([pendingFriendly], "2026-12-28");
+  await handler(event);
+  expect(claimWrites()).toHaveLength(0);
+  expect(db.complete).toHaveBeenCalledTimes(1);
+});
+
 test("full-time recovery waits for both human owners before publishing the score", async () => {
   const { match, saved } = persistedMatch();
   db.complete.mockImplementationOnce(async (_fixture, _ids, score) => {

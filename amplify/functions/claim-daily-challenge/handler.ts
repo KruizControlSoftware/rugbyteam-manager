@@ -1,3 +1,4 @@
+import { opponentReference, verifyOpponent } from "../shared/opponent-reference";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -6,6 +7,7 @@ import { env } from "$amplify/env/claim-daily-challenge";
 import { challengeOpponents, selectedChallengeOpponent } from "../shared/challenge-rankings";
 import { listUnavailableParticipants } from "../shared/list-live-match-participants";
 import { startAdHocMatch } from "../shared/start-ad-hoc-match";
+import type { AdHocMatchStart } from "../shared/start-ad-hoc-match";
 import { read } from "../shared/onboarding-store";
 import { readOpponentLineup } from "../shared/match-availability";
 import type { Schema } from "../../data/resource";
@@ -92,18 +94,19 @@ async function getClaimPreview(
   challengeDateGmt: string,
   seed: number,
   status: string,
-  alreadyClaimed = true,
+  startInfo: AdHocMatchStart,
 ) {
   const lineup = await readOpponentLineup(client, opponentTeamId, "claim");
   return {
     kind: "claim",
     matchId: `challenge-${managerProfileId}-${challengeDateGmt}`,
     opponentTeamId,
+    opponentRef: opponentReference(managerProfileId, opponentTeamId),
     challengeDateGmt,
     ranking,
     seed,
     status,
-    alreadyClaimed,
+    ...startInfo,
     teamName: claimedTeamName,
     division: claimedDivision,
     botControlled: claimedBotControlled,
@@ -114,6 +117,7 @@ async function getClaimPreview(
 async function recoverExistingClaim(
   profile: Awaited<ReturnType<typeof getOwnedProfile>>,
   todayGmt: string,
+  startInfo: AdHocMatchStart = { alreadyClaimed: true },
 ) {
   if (profile.dailyChallengeGmtDate !== todayGmt) {
     return null;
@@ -147,6 +151,7 @@ async function recoverExistingClaim(
     todayGmt,
     seed,
     status,
+    startInfo,
   );
 }
 
@@ -183,10 +188,18 @@ export const handler = (async (event: Pick<Parameters<Handler>[0], "identity" | 
     throw new Error("The challenge match is still being finalized. Please reload.");
   }
 
+  if (action === "claim" && profile.dailyChallengeGmtDate === todayGmt) {
+    verifyOpponent(
+      managerProfileId,
+      String(profile.dailyChallengeOpponentTeamId ?? ""),
+      event.arguments.expectedOpponentRef,
+    );
+  }
   const existingClaim = await recoverExistingClaim(profile, todayGmt);
   if (existingClaim) {
     if (profile.dailyChallengeStatus === "claimed") {
-      await start(profile);
+      const { liveStartedAtIso } = await start(profile);
+      return { ...existingClaim, liveStartedAtIso };
     }
     return existingClaim;
   }
@@ -220,6 +233,7 @@ export const handler = (async (event: Pick<Parameters<Handler>[0], "identity" | 
   );
   const opponent = selectedChallengeOpponent(teams, requestedRanking, expectedTeamName);
   const opponentTeamId = opponent.teamId;
+  verifyOpponent(managerProfileId, opponentTeamId, event.arguments.expectedOpponentRef);
 
   const seedValues = new Uint32Array(1);
   crypto.getRandomValues(seedValues);
@@ -234,11 +248,11 @@ export const handler = (async (event: Pick<Parameters<Handler>[0], "identity" | 
     dailyChallengeSeed: seed,
     dailyChallengeStatus: "claimed",
   };
-  const alreadyClaimed = await start(profile, {
+  const startInfo = await start(profile, {
     changes: claimInput,
     homeRanking,
   });
-  if (alreadyClaimed) {
+  if (startInfo.alreadyClaimed) {
     const saved = await read("ManagerProfile", managerProfileId);
     if (
       saved?.dailyChallengeGmtDate?.S !== todayGmt ||
@@ -259,6 +273,7 @@ export const handler = (async (event: Pick<Parameters<Handler>[0], "identity" | 
           saved.dailyChallengeOpponentBotControlled?.BOOL ?? null,
       },
       todayGmt,
+      startInfo,
     );
   }
   return getClaimPreview(
@@ -271,6 +286,6 @@ export const handler = (async (event: Pick<Parameters<Handler>[0], "identity" | 
     todayGmt,
     seed,
     "claimed",
-    false,
+    startInfo,
   );
 }) satisfies Handler;

@@ -8,6 +8,12 @@ import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtim
 import { DynamoDBClient, TransactWriteItemsCommand } from "@aws-sdk/client-dynamodb";
 import type { TransactWriteItemsCommandInput } from "@aws-sdk/client-dynamodb";
 import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
+import {
+  INVALID_FRIENDLY_SLOTS,
+  isFriendlySlot,
+  isFriendlyWeek,
+  readFriendlyClaims,
+} from "../shared/friendly-allowance";
 import { isHigherRank } from "../shared/challenge-rankings";
 import { saveMatchHistory } from "../shared/match-history";
 import { requireScore } from "../shared/competition-job";
@@ -22,7 +28,12 @@ import { readPublishedLineup } from "../shared/lineup-snapshot";
 import { read } from "../shared/onboarding-store";
 import { lineupPlayer } from "../shared/lineup-player";
 import { listAllPages } from "../shared/list-all-pages";
-import { effectiveMatchLineup, matchKit, MAX_ACTIVE_PLAYERS } from "@rugbyteam-manager/schemas";
+import {
+  effectiveMatchLineup,
+  matchKit,
+  MAX_ACTIVE_PLAYERS,
+  getGmtWeekStartDate,
+} from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/simulate-single-match";
 import type { Schema } from "../../data/resource";
 import {
@@ -488,36 +499,6 @@ interface MatchPlayerSource {
   playerSynergies?: unknown;
 }
 
-interface FriendlyClaimRecord {
-  slot: unknown;
-  status: unknown;
-}
-
-function isFriendlyClaimRecord(value: unknown): value is FriendlyClaimRecord {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    "slot" in value &&
-    "status" in value
-  );
-}
-
-function isClaimStatus(
-  value: FriendlyClaimRecord,
-  slot: number | null | undefined,
-  status: string,
-): boolean {
-  return (
-    "slot" in value &&
-    typeof value.slot === "number" &&
-    value.slot === slot &&
-    "status" in value &&
-    typeof value.status === "string" &&
-    value.status === status
-  );
-}
-
 // The bot roster arrives as JSON while human players arrive as Amplify objects;
 // read only the explicit allowlisted fields into a new snapshot at this boundary.
 function isMatchPlayerSource(value: unknown): value is MatchPlayerSource {
@@ -949,33 +930,48 @@ async function finalizeAdHocClaim(match: Schema["Match"]["type"]) {
     return;
   }
 
-  if (match.competitionType !== "friendly" || typeof match.initiatorFriendlySlot !== "number") {
-    return;
+  const slot = match.initiatorFriendlySlot ?? null;
+  const week = match.initiatorFriendlyWeek ?? null;
+  if (slot === null && week === null) {
+    return; // Legacy fixtures without weekly slots.
   }
-  const week = String(match.initiatorFriendlyWeek ?? "");
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const latest = await client.models.ManagerProfile.get({ id: initiatorTeamId });
-    if (latest.errors?.length || !latest.data) {
-      throw new Error(latest.errors?.[0]?.message ?? "Could not load weekly friendly claims.");
+  if (
+    !isFriendlySlot(slot) ||
+    (initiatorTeamId !== match.homeTeamId && initiatorTeamId !== match.awayTeamId) ||
+    !isFriendlyWeek(week) ||
+    typeof match.matchDateGmt !== "string" ||
+    week !== getGmtWeekStartDate(new Date(match.matchDateGmt))
+  ) {
+    throw new Error(INVALID_FRIENDLY_SLOTS);
+  }
+  const opponentId = initiatorTeamId === match.homeTeamId ? match.awayTeamId : match.homeTeamId;
+  let latest = profile;
+  for (let attempt = 0; ; attempt++) {
+    // A delayed result must never mark a newer week's same-numbered slot.
+    if (latest.friendlyMatchGmtWeek !== week) {
+      if (
+        isFriendlyWeek(latest.friendlyMatchGmtWeek) &&
+        latest.friendlyMatchGmtWeek > week &&
+        latest.friendlyMatchGmtWeek <= getGmtWeekStartDate()
+      ) {
+        return;
+      }
+      throw new Error(INVALID_FRIENDLY_SLOTS);
     }
-    if (latest.data.friendlyMatchGmtWeek !== week) {
-      return;
-    }
-    const oldJson = String(latest.data.friendlyMatchClaimsJson ?? "[]");
-    const raw = parseStoredJson(oldJson);
-    if (!Array.isArray(raw)) {
-      throw new Error("The weekly friendly claim data is invalid.");
-    }
-    const claims = raw.filter(isFriendlyClaimRecord);
-    const claim = claims.find((item) => item.slot === match.initiatorFriendlySlot);
-    if (!claim || (claim.status !== "claimed" && claim.status !== "played")) {
-      throw new Error("The initiating friendly claim is missing.");
+    const oldJson = latest.friendlyMatchClaimsJson;
+    const claims = readFriendlyClaims(oldJson);
+    const claim = claims[slot - 1];
+    if (!claim || claim.opponentTeamId !== opponentId) {
+      throw new Error("The initiating friendly claim is missing or has changed.");
     }
     if (claim.status === "played") {
       return;
     }
+    if (attempt === 3) {
+      throw new Error("Could not mark the friendly claim complete after concurrent updates.");
+    }
     const nextClaims = claims.map((item) =>
-      item.slot === match.initiatorFriendlySlot ? { ...item, status: "played" } : item,
+      item.slot === slot ? { ...item, status: "played" } : item,
     );
     const result = await client.graphql({
       query: UPDATE_PROFILE,
@@ -1000,25 +996,9 @@ async function finalizeAdHocClaim(match: Schema["Match"]["type"]) {
     if (recovered.errors?.length || !recovered.data) {
       throw new Error(result.errors[0]?.message ?? "Could not recover the friendly claim update.");
     }
-    const current: unknown = JSON.parse(String(recovered.data.friendlyMatchClaimsJson ?? "[]"));
-    if (
-      Array.isArray(current) &&
-      current.some(
-        (item) =>
-          isFriendlyClaimRecord(item) &&
-          isClaimStatus(
-            item,
-            typeof match.initiatorFriendlySlot === "number"
-              ? match.initiatorFriendlySlot
-              : undefined,
-            "played",
-          ),
-      )
-    ) {
-      return;
-    }
+    // Revalidate the whole record, including the opponent, on a lost response.
+    latest = recovered.data;
   }
-  throw new Error("Could not mark the friendly claim complete after concurrent updates.");
 }
 
 async function settleParticipant(

@@ -781,8 +781,13 @@ const schema = a
         managerProfileId: a.id().required(),
         mode: a.string().required(),
         claimedMatchId: a.id(),
+        page: a.integer(),
+        search: a.string(),
+        sortBy: a.string(),
+        reuseDirectory: a.boolean(),
         ranking: a.integer(),
         expectedTeamName: a.string(),
+        expectedOpponentRef: a.string(),
       })
       .returns(a.json())
       .authorization((allow) => [allow.authenticated()])
@@ -796,6 +801,7 @@ const schema = a
         challengeDateGmt: a.string(),
         ranking: a.integer(),
         expectedTeamName: a.string(),
+        expectedOpponentRef: a.string(),
       })
       .returns(a.json())
       .authorization((allow) => [allow.authenticated()])
@@ -809,6 +815,7 @@ const schema = a
         slot: a.integer().required(),
         ranking: a.integer(),
         expectedTeamName: a.string(),
+        expectedOpponentRef: a.string(),
       })
       .returns(a.json())
       .authorization((allow) => [allow.authenticated()])

@@ -56,6 +56,7 @@ export const dataFields = {
     "getGlobalRanking",
     "getManagerProfile",
     "listGlobalRankingsByGlobalRankingPartition",
+    "listManagersBySquadState",
     "listMatchHistoryByManagerAndDate",
     "listMatchesByAwayTeamAndDate",
     "listMatchesByHomeTeamAndDate",

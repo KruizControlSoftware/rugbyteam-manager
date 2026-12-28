@@ -14,6 +14,8 @@ const messages = {
   notifications: "Live updates were interrupted. Some new results may be missing.",
   fixtures: "The latest schedule and results could not be verified.",
   menu: "Match availability could not be verified.",
+  friendlySlots:
+    "Friendlies are unavailable because your weekly match records are inconsistent. Please contact support.",
   projection: "Today's match activity could not be verified. Energy projections may be incomplete.",
   syncing: "A live notice arrived before the matching fixture update.",
   seasonChange: "Season setup is in progress. Some figures may still belong to the previous month.",
@@ -43,6 +45,7 @@ const cleared: Record<Signal, string> = {
   notifications: "Live updates resumed.",
   fixtures: "The club fixtures were refreshed.",
   menu: "Match options were refreshed.",
+  friendlySlots: "Your weekly Friendly match allowance was verified.",
   projection: "Match activity was verified.",
   syncing: "The match update arrived.",
   seasonChange: "The new season is ready.",

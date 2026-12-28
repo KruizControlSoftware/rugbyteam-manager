@@ -45,6 +45,38 @@ pages need names for at most 25 clubs, including the featured three. Name
 sorting and search request the full list and filter it in the browser. The
 daily cache is optional and a dashboard refresh can request fresh data.
 
+The Friendly selector searches and sorts eligible clubs on the server and
+returns up to 25 names and ranks per page. Opening or reactivating it reads
+the ranking and active-squad indexes. Ranked clubs missing from the squad
+index are checked in batches of up to 100. Only the compact directory can
+be reused for up to 15 seconds on the same worker while browsing. Every
+page checks the requesting club, weekly allowance and current fixtures.
+Preview and match creation independently verify the selected opponent.
+The Challenge selector still filters its five candidates locally.
+
+Both lists return an opaque opponent reference scoped to the requesting
+club. Pass it back as `expectedOpponentRef` with the name and rank for
+preview and confirmation. A changed rank holder requires a new selection,
+even when both clubs have the same name. The server independently checks
+eligibility and reserves the actual clubs and ranks in the existing
+transaction. Recovery of a committed match uses the recorded opponent.
+
+For live Friendly and Challenge matches, the claim response includes the
+fixture’s original `liveStartedAtIso`, including on a retry. The dashboard
+uses that UTC instant for the competition date, kick-off minute and initial
+countdown. The Live Match Window displays the kick-off in local time.
+
+Outgoing Friendlies use slots 1 through 5 in order, starting each Monday
+at 00:00 GMT. Only the last slot may be awaiting a result. A deleted
+opponent still counts towards the limit. The menu, opponent list, match
+preview, confirmation and full-time worker validate the same records.
+When the last slot is taken after listing, a direct Friendly preview returns
+`{ "kind": "limit", "matchesRemaining": 0 }`, just like a limit at confirmation.
+The client uses these fields to close the preview. If the records are
+inconsistent, System Status explains why Friendlies are unavailable.
+The worker preserves the records for recovery. A delayed result cannot
+use a slot from a later week.
+
 #### Amplify root authorization diagnostics
 
 The transformer bundled with `@aws-amplify/graphql-api-construct@1.22.5`

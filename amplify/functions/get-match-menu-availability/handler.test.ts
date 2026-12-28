@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { PRIORITY_ATTRIBUTE_KEYS } from "@rugbyteam-manager/schemas";
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import type { readTogether } from "../shared/read-together";
+import { opponentReference } from "../shared/opponent-reference";
 import { handler } from "./handler";
 import { handler as options } from "../get-friendly-match-options/handler";
 import { handler as claim } from "../claim-friendly-match/handler";
@@ -14,7 +15,7 @@ const { client, start, commit, together } = vi.hoisted(() => ({
   client: {
     graphql: vi.fn(),
     models: {
-      ManagerProfile: { get: vi.fn() },
+      ManagerProfile: { get: vi.fn(), listManagersBySquadState: vi.fn() },
       MatchHistory: { listMatchHistoryByManagerAndDate: vi.fn() },
       GlobalRanking: {
         get: vi.fn(),
@@ -67,6 +68,24 @@ const ranks = [
   { teamId: "own", ranking: 3 },
   { teamId: "other", ranking: 2 },
 ];
+const played = {
+  slot: 1,
+  opponentTeamId: "other",
+  teamName: "Visitors",
+  ranking: 2,
+  division: 1,
+  botControlled: false,
+  seed: 33,
+  status: "played",
+};
+function weeklyProfile(claims: unknown, week: unknown = "2026-12-28") {
+  ManagerProfile.get.mockImplementation(async ({ id }: { id: string }) => ({
+    data:
+      id === own.id
+        ? { ...own, friendlyMatchGmtWeek: week, friendlyMatchClaimsJson: claims }
+        : other,
+  }));
+}
 const event = { identity: { sub: "manager" }, arguments: { managerProfileId: "own" } };
 const menu = () => handler(event);
 const opponents = (mode = "friendly") =>
@@ -77,10 +96,18 @@ function requirePreview(result: Awaited<ReturnType<typeof options>>) {
   }
   return result;
 }
-const preview = () =>
-  options({ ...event, arguments: { ...event.arguments, mode: "friendly", ranking: 2 } }).then(
-    requirePreview,
-  );
+const requestPreview = () =>
+  options({
+    ...event,
+    arguments: {
+      ...event.arguments,
+      mode: "friendly",
+      ranking: 2,
+      expectedTeamName: other.teamName,
+      expectedOpponentRef: opponentReference(own.id, other.id),
+    },
+  });
+const preview = () => requestPreview().then(requirePreview);
 const play = (slot = 1) =>
   claim({
     ...event,
@@ -90,6 +117,7 @@ const play = (slot = 1) =>
       slot,
       ranking: 2,
       expectedTeamName: "Visitors",
+      expectedOpponentRef: opponentReference(own.id, other.id),
     },
   });
 const cup = {
@@ -104,6 +132,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-12-29T15:36:00Z"));
   vi.resetAllMocks();
+  ManagerProfile.listManagersBySquadState.mockResolvedValue({ data: [own, other] });
   GlobalRanking.get.mockResolvedValue({ data: ranks[0] });
   Player.listPlayersByManagerProfileId.mockResolvedValue({ data: [] });
   together.mockImplementation(async ([club, ...players]) => [
@@ -154,6 +183,340 @@ const archived = {
   seasonMonth: "2026-12",
 };
 
+const directoryIndex = ManagerProfile.listManagersBySquadState;
+function friendlyPage(
+  args: { page?: number; sortBy?: string; search?: string; reuseDirectory?: boolean } = {},
+) {
+  return options({ ...event, arguments: { ...event.arguments, mode: "friendly", ...args } });
+}
+
+function batch<T>(items: Array<T>, nextToken?: string) {
+  const start = Number(nextToken ?? 0);
+  return {
+    data: items.slice(start, start + 500),
+    nextToken: start + 500 < items.length ? String(start + 500) : null,
+  };
+}
+
+test("10,000 indexed clubs use projected pages and return at most 25 names even with 1,000 matches", async () => {
+  const clubs = Array.from({ length: 10_000 }, (_, i) => ({
+    ...other,
+    id: i === 0 ? own.id : "id-" + i,
+    teamName: "Team " + String(10_000 - i).padStart(5, "0"),
+  }));
+  const ranked = clubs.map(({ id }, i) => ({ teamId: id, ranking: i + 1 }));
+  directoryIndex.mockImplementation(async ({ nextToken }: { nextToken?: string }) =>
+    batch(clubs, nextToken),
+  );
+  rankings.mockImplementation(async ({ nextToken }: { nextToken?: string }) =>
+    batch(ranked, nextToken),
+  );
+  const first = await friendlyPage({ page: 0, sortBy: "name" });
+  expect(first).toEqual({
+    kind: "teams",
+    page: 0,
+    pageCount: 400,
+    friendlyMatchesRemaining: 5,
+    teams: Array.from({ length: 25 }, (_, i) => ({
+      teamName: clubs[9999 - i].teamName,
+      opponentRef: opponentReference(own.id, clubs[9999 - i].id),
+      ranking: 10_000 - i,
+    })),
+  });
+  expect(directoryIndex).toHaveBeenCalledWith(
+    expect.objectContaining({
+      squadState: "active",
+      limit: 500,
+      selectionSet: ["id", "teamName", "isSquadInitialized", "deletionStartedAt"],
+    }),
+  );
+  expect(rankings).toHaveBeenCalledWith(
+    expect.objectContaining({
+      globalRankingPartition: "GLOBAL",
+      limit: 500,
+      selectionSet: ["teamId", "ranking"],
+    }),
+  );
+  expect(directoryIndex).toHaveBeenCalledTimes(20);
+  expect(rankings).toHaveBeenCalledTimes(20);
+  const games = Array.from({ length: 1000 }, (_, i) => ({
+    status: "live",
+    homeTeamId: clubs[1 + 2 * i].id,
+    awayTeamId: clubs[2 + 2 * i].id,
+  }));
+  statusQuery.mockImplementation(
+    async ({ status, nextToken }: { status: string; nextToken?: string }) =>
+      batch(status === "live" ? games : [], nextToken),
+  );
+  await expect(friendlyPage({ page: 1, sortBy: "ranking", reuseDirectory: true })).resolves.toEqual(
+    {
+      kind: "teams",
+      page: 1,
+      pageCount: 320,
+      friendlyMatchesRemaining: 5,
+      teams: Array.from({ length: 25 }, (_, i) => ({
+        teamName: clubs[2026 + i].teamName,
+        opponentRef: opponentReference(own.id, clubs[2026 + i].id),
+        ranking: 2027 + i,
+      })),
+    },
+  );
+  await expect(
+    friendlyPage({ search: "  tEAm 00001  ", page: 399, reuseDirectory: true }),
+  ).resolves.toEqual({
+    kind: "teams",
+    page: 0,
+    pageCount: 1,
+    friendlyMatchesRemaining: 5,
+    teams: [
+      {
+        teamName: "Team 00001",
+        ranking: 10_000,
+        opponentRef: opponentReference(own.id, clubs[9999].id),
+      },
+    ],
+  });
+  await expect(friendlyPage({ page: 399, reuseDirectory: true })).resolves.toMatchObject({
+    page: 319,
+    pageCount: 320,
+    teams: expect.arrayContaining([
+      {
+        teamName: "Team 00001",
+        ranking: 10_000,
+        opponentRef: opponentReference(own.id, clubs[9999].id),
+      },
+    ]),
+  });
+  expect(directoryIndex).toHaveBeenCalledTimes(20);
+  expect(rankings).toHaveBeenCalledTimes(20);
+  expect(ManagerProfile.get).toHaveBeenCalledTimes(4);
+  for (const [args] of ManagerProfile.get.mock.calls) {
+    expect(args).toEqual({ id: own.id });
+  }
+  expect(together).not.toHaveBeenCalled();
+  expect(history).not.toHaveBeenCalled();
+  expect(Player.listPlayersByManagerProfileId).not.toHaveBeenCalled();
+  expect(commit).not.toHaveBeenCalled();
+});
+
+test("only club names and ranks are shared between page reads, never exclusions, allowances or previews", async () => {
+  await friendlyPage();
+  ManagerProfile.get.mockResolvedValueOnce({
+    data: {
+      ...other,
+      owner: "second",
+      friendlyMatchGmtWeek: "2026-12-28",
+      friendlyMatchClaimsJson: JSON.stringify([{ ...played, opponentTeamId: "unrelated" }]),
+    },
+  });
+  await expect(
+    options({
+      identity: { sub: "second" },
+      arguments: { managerProfileId: other.id, mode: "friendly", reuseDirectory: true },
+    }),
+  ).resolves.toEqual({
+    kind: "teams",
+    page: 0,
+    pageCount: 1,
+    friendlyMatchesRemaining: 4,
+    teams: [{ teamName: "Home", ranking: 3, opponentRef: opponentReference(other.id, own.id) }],
+  });
+  expect(directoryIndex).toHaveBeenCalledTimes(1);
+  await expect(
+    options({
+      identity: { sub: "second" },
+      arguments: { ...event.arguments, mode: "friendly", reuseDirectory: true },
+    }),
+  ).rejects.toThrow("Not authorized");
+  directoryIndex.mockResolvedValue({ data: [own, { ...other, teamName: "New name" }] });
+  vi.advanceTimersByTime(15_001);
+  await expect(friendlyPage({ reuseDirectory: true })).resolves.toMatchObject({
+    teams: [{ teamName: "New name" }],
+  });
+  directoryIndex.mockResolvedValue({ data: [own, { ...other, deletionStartedAt: "today" }] });
+  await expect(friendlyPage()).resolves.toMatchObject({ teams: [], page: 0, pageCount: 1 });
+  expect(together).not.toHaveBeenCalled();
+});
+
+test("profile index excludes inactive and deleting teams, preserves pending clubs and resolves identical names by rank", async () => {
+  const clubs = [
+    own,
+    { ...other, isSquadInitialized: false },
+    { ...other, id: "deleting", deletionStartedAt: "today" },
+    { ...other, id: "pending", deletionDate: "2027-01-01" },
+    { ...other, id: "same-name" },
+    { ...other, id: "unranked" },
+  ];
+  directoryIndex.mockResolvedValue({ data: clubs });
+  rankings.mockResolvedValue({
+    data: clubs
+      .slice(0, -1)
+      .reverse()
+      .map(({ id }, i) => ({ teamId: id, ranking: i + 1 })),
+  });
+  await expect(friendlyPage({ sortBy: "name" })).resolves.toMatchObject({
+    teams: [
+      { teamName: "Visitors", ranking: 1 },
+      { teamName: "Visitors", ranking: 2 },
+    ],
+  });
+  await expect(friendlyPage({ search: "missing", page: 2 })).resolves.toMatchObject({
+    teams: [],
+    page: 0,
+    pageCount: 1,
+  });
+  expect(together).not.toHaveBeenCalled();
+});
+
+test("pre-index clubs are checked in projected transactions, without exposing incomplete clubs", async () => {
+  directoryIndex.mockResolvedValue({ data: [own] });
+  rankings.mockResolvedValue({
+    data: Array.from({ length: 101 }, (_, i) => ({ teamId: "older-" + i, ranking: i + 1 })),
+  });
+  together.mockImplementation(async (items) =>
+    items.map(({ id }) => ({
+      id: { S: id },
+      isSquadInitialized: { BOOL: id !== "older-0" },
+      teamName: { S: id },
+      deletionStartedAt: id === "older-100" ? { NULL: true } : { S: "today" },
+    })),
+  );
+  await expect(friendlyPage()).resolves.toMatchObject({
+    teams: [{ teamName: "older-100", ranking: 101 }],
+  });
+  expect(together.mock.calls.map(([items]) => items.length)).toEqual([100, 1]);
+  expect(together.mock.calls[0][0][0]).toEqual({
+    model: "ManagerProfile",
+    id: "older-0",
+    fields: ["id", "teamName", "isSquadInitialized", "deletionStartedAt"],
+  });
+  together.mockResolvedValueOnce([]);
+  await expect(friendlyPage()).rejects.toThrow("verify ranked clubs");
+});
+
+test("failed, looping and ambiguous index reads never produce a partial or cached page", async () => {
+  directoryIndex.mockResolvedValue({ data: [own], nextToken: "repeat" });
+  await expect(friendlyPage()).rejects.toThrow("repeated continuation token");
+  directoryIndex.mockResolvedValue({ errors: [{ message: "Index unavailable" }] });
+  await expect(friendlyPage({ reuseDirectory: true })).rejects.toThrow("Index unavailable");
+  directoryIndex.mockResolvedValue({ data: [own, other] });
+  rankings.mockResolvedValue({ data: [...ranks, { teamId: "changed", ranking: 2 }] });
+  await expect(friendlyPage()).rejects.toThrow("ranking changed");
+  rankings.mockResolvedValue({ data: [...ranks, { teamId: "other", ranking: 1 }] });
+  await expect(friendlyPage()).rejects.toThrow("ranking changed");
+  rankings.mockResolvedValue({ data: [...ranks, ranks[1]] });
+  await expect(friendlyPage({ reuseDirectory: true })).resolves.toMatchObject({
+    teams: [{ teamName: "Visitors", ranking: 2 }],
+  });
+});
+
+test("invalid pages, sorts and oversized searches are rejected before directory and fixture reads", async () => {
+  for (const args of [
+    { page: -1 },
+    { page: 1.5 },
+    { sortBy: "unknown" },
+    { search: "x".repeat(65) },
+  ]) {
+    await expect(friendlyPage(args)).rejects.toThrow("Invalid friendly opponent");
+  }
+  expect(statusQuery).not.toHaveBeenCalled();
+  expect(directoryIndex).not.toHaveBeenCalled();
+  expect(rankings).not.toHaveBeenCalled();
+});
+
+test("the paged selector checks its own fixtures and weekly allowance before loading any directory", async () => {
+  home.mockResolvedValueOnce({ data: [{ competitionType: "league", status: "scheduled" }] });
+  await expect(friendlyPage()).rejects.toThrow("already has a match");
+  ManagerProfile.get.mockResolvedValueOnce({
+    data: { ...own, friendlyMatchGmtWeek: "2026-12-28", friendlyMatchClaimsJson: "broken" },
+  });
+  await expect(friendlyPage()).resolves.toEqual({
+    kind: "teams",
+    page: 0,
+    pageCount: 1,
+    friendlyMatchesRemaining: 0,
+    friendlySlotsInvalid: true,
+    teams: [],
+  });
+  expect(directoryIndex).not.toHaveBeenCalled();
+  expect(rankings).not.toHaveBeenCalled();
+});
+
+test.each(["friendly", "challenge"] as const)(
+  "%s keeps each same-named club distinct from list to preview, including after a rank swap",
+  async (mode) => {
+    vi.setSystemTime(new Date("2026-12-27T15:00:00Z"));
+    const second = { ...other, id: "another-club" };
+    directoryIndex.mockResolvedValue({ data: [own, other, second] });
+    ManagerProfile.get.mockImplementation(async ({ id }: { id: string }) => ({
+      data: id === own.id ? own : id === second.id ? second : other,
+    }));
+    let swapped = false;
+    rankings.mockImplementation(async ({ ranking }: { ranking?: { eq?: number; lt?: number } }) => {
+      const pair = [
+        { teamId: swapped ? second.id : other.id, ranking: 2 },
+        { teamId: swapped ? other.id : second.id, ranking: 1 },
+      ];
+      return {
+        data: ranking?.eq
+          ? pair.filter((row) => row.ranking === ranking.eq)
+          : ranking?.lt
+            ? pair
+            : [...ranks.slice(0, 1), ...pair],
+      };
+    });
+    async function atRankTwo() {
+      const page = await opponents(mode);
+      const row = page.teams?.find((team) => team.ranking === 2);
+      if (!row) {
+        throw new Error("Missing second rank.");
+      }
+      return row;
+    }
+    const selected = await atRankTwo();
+    expect(selected).toEqual({
+      teamName: other.teamName,
+      ranking: 2,
+      opponentRef: opponentReference(own.id, other.id),
+    });
+    const inspect = (expectedOpponentRef?: string) =>
+      options({
+        ...event,
+        arguments: {
+          ...event.arguments,
+          mode,
+          ranking: selected.ranking,
+          expectedTeamName: selected.teamName,
+          expectedOpponentRef,
+        },
+      });
+    await expect(inspect()).rejects.toThrow("ranking changed");
+    await expect(inspect(opponentReference("different-viewer", other.id))).rejects.toThrow(
+      "ranking changed",
+    );
+    expect(history).not.toHaveBeenCalled();
+    await expect(inspect(selected.opponentRef)).resolves.toMatchObject({
+      kind: "preview",
+      ...selected,
+    });
+    swapped = true;
+    history.mockClear();
+    Player.listPlayersByManagerProfileId.mockClear();
+    await expect(inspect(selected.opponentRef)).rejects.toThrow("ranking changed");
+    expect(history).not.toHaveBeenCalled();
+    expect(Player.listPlayersByManagerProfileId).not.toHaveBeenCalled();
+    const updated = await atRankTwo();
+    expect(updated.opponentRef).not.toEqual(selected.opponentRef);
+    await expect(inspect(updated.opponentRef)).resolves.toMatchObject({
+      kind: "preview",
+      ...updated,
+    });
+    expect(history).toHaveBeenCalledWith(expect.objectContaining({ managerProfileId: second.id }));
+    expect(commit).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+  },
+);
+
 test("the selected friendly preview merges home, away and archive pages without disclosing internal fields", async () => {
   const game = {
     id: "away",
@@ -193,6 +556,8 @@ test("the selected friendly preview merges home, away and archive pages without 
         { ...archived, matchDateGmt: "2026-09-30", id: "other::expired" },
       ],
     });
+  await expect(opponents()).resolves.toMatchObject({ kind: "teams" });
+  expect(history).not.toHaveBeenCalled();
   away.mockResolvedValue({
     data: [
       game,
@@ -216,8 +581,6 @@ test("the selected friendly preview merges home, away and archive pages without 
       },
     ],
   });
-  await expect(opponents()).resolves.toMatchObject({ kind: "teams" });
-  expect(history).not.toHaveBeenCalled();
   const result = await preview();
   expect(result.kind).toBe("preview");
   expect(result.previousResults).toEqual([
@@ -379,15 +742,140 @@ test("a free weekday allows a friendly at the actual minute but does not open ra
     "division#competitionType": { S: "0#friendly" },
   });
 });
-test.each([42, "{", "{}", "false"])(
-  "a malformed weekly counter %j blocks friendlies",
-  async (raw) => {
-    ManagerProfile.get.mockResolvedValueOnce({
-      data: { ...own, friendlyMatchGmtWeek: "2026-12-28", friendlyMatchClaimsJson: raw },
+test.each([
+  ["first slot is 2", [{ ...played, slot: 2 }]],
+  ["duplicate", [played, played]],
+  ["gap", [played, { ...played, slot: 3 }]],
+  ["out of order", [{ ...played, slot: 2 }, played]],
+  ["zero", [{ ...played, slot: 0 }]],
+  ["fractional", [{ ...played, slot: 1.5 }]],
+  ["over limit", Array.from({ length: 6 }, (_, i) => ({ ...played, slot: i + 1 }))],
+  ["missing opponent details", [{ slot: 1, opponentTeamId: "other", status: "played" }]],
+  ["missing club", [{ ...played, opponentTeamId: "" }]],
+  ["unknown status", [{ ...played, status: "pending" }]],
+  ["non-integer seed", [{ ...played, seed: 0.1 }]],
+  ["multiple reservations", [1, 2].map((slot) => ({ ...played, slot, status: "claimed" }))],
+  [
+    "reservation before a result",
+    [
+      { ...played, status: "claimed" },
+      { ...played, slot: 2 },
+    ],
+  ],
+] as const)(
+  "malformed slots (%s) cannot be offered, previewed, spent or completed",
+  async (_, claims) => {
+    weeklyProfile(JSON.stringify(claims));
+    await expect(menu()).resolves.toMatchObject({
+      friendlyMatchesRemaining: 0,
+      friendlySlotsInvalid: true,
     });
-    await expect(menu()).resolves.toMatchObject({ friendlyMatchesRemaining: 0 });
+    await expect(friendlyPage({ reuseDirectory: true })).resolves.toMatchObject({
+      teams: [],
+      friendlyMatchesRemaining: 0,
+      friendlySlotsInvalid: true,
+    });
+    await expect(requestPreview()).rejects.toThrow("support");
+    await expect(play(2)).rejects.toThrow("support");
+    await expect(
+      claim({ ...event, arguments: { ...event.arguments, action: "complete", slot: 1 } }),
+    ).rejects.toThrow("support");
+    expect(directoryIndex).not.toHaveBeenCalled();
+    expect(together).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
   },
 );
+
+test.each([42, "{", "{}", "false", "", null])(
+  "unreadable current week data %j blocks listings and writes",
+  async (raw) => {
+    weeklyProfile(raw);
+    await expect(menu()).resolves.toMatchObject({ friendlyMatchesRemaining: 0 });
+    await expect(friendlyPage()).resolves.toMatchObject({ teams: [], friendlyMatchesRemaining: 0 });
+    await expect(play()).rejects.toThrow("support");
+    expect(commit).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+  },
+);
+
+test.each([null, "2026-12-29", "2026-12-00", "2027-01-04", 5])(
+  "an unsafe week key %j cannot reset existing claims",
+  async (week) => {
+    weeklyProfile(JSON.stringify([played]), week);
+    await expect(menu()).resolves.toMatchObject({ friendlyMatchesRemaining: 0 });
+    await expect(friendlyPage()).resolves.toMatchObject({ teams: [], friendlyMatchesRemaining: 0 });
+    await expect(play()).rejects.toThrow("support");
+    expect(commit).not.toHaveBeenCalled();
+  },
+);
+
+test("a broken Friendly counter leaves Sunday Challenges available and expires at Monday GMT", async () => {
+  vi.setSystemTime(new Date("2027-01-03T23:59:59.999Z"));
+  weeklyProfile(JSON.stringify([{ ...played, slot: 2 }]));
+  await expect(menu()).resolves.toMatchObject({
+    friendlyMatchesRemaining: 0,
+    hasHigherRankedHumans: true,
+  });
+  await expect(opponents("challenge")).resolves.toMatchObject({
+    teams: [{ teamName: "Visitors" }],
+  });
+  vi.setSystemTime(new Date("2027-01-04T00:00:00Z"));
+  await expect(menu()).resolves.toMatchObject({ friendlyMatchesRemaining: 5 });
+  await expect(friendlyPage()).resolves.toMatchObject({ friendlyMatchesRemaining: 5 });
+  await expect(play()).resolves.toMatchObject({ slot: 1, matchesRemaining: 4 });
+  expect(commit).toHaveBeenCalledTimes(1);
+});
+
+test("an anonymised opponent still spends one slot and a repeated opponent is valid", async () => {
+  weeklyProfile(
+    JSON.stringify([
+      {
+        ...played,
+        opponentTeamId: "__deleted_team__",
+        teamName: "Unavailable team",
+        botControlled: true,
+      },
+      { ...played, slot: 2 },
+      { ...played, slot: 3 },
+    ]),
+  );
+  await expect(menu()).resolves.toMatchObject({ friendlyMatchesRemaining: 2 });
+  await expect(friendlyPage()).resolves.toMatchObject({ friendlyMatchesRemaining: 2 });
+  await expect(play(4)).resolves.toMatchObject({ slot: 4, matchesRemaining: 1 });
+});
+
+test("a stale slot request reports the next slot without reserving it", async () => {
+  weeklyProfile(JSON.stringify([played]));
+  await expect(play(3)).resolves.toEqual({ kind: "stale", expectedSlot: 2, matchesRemaining: 4 });
+  expect(start).not.toHaveBeenCalled();
+  expect(commit).not.toHaveBeenCalled();
+});
+
+test.each(["played", "claimed"])(
+  "a fifth %s slot returns a structured limit without reading an opponent",
+  async (status) => {
+    const slots = Array.from({ length: 5 }, (_, i) => ({
+      ...played,
+      slot: i + 1,
+      status: i === 4 ? status : "played",
+    }));
+    weeklyProfile(JSON.stringify(slots));
+    await expect(friendlyPage()).resolves.toMatchObject({ teams: [], friendlyMatchesRemaining: 0 });
+    await expect(requestPreview()).resolves.toEqual({ kind: "limit", matchesRemaining: 0 });
+    expect(rankings).not.toHaveBeenCalled();
+    expect(together).not.toHaveBeenCalled();
+    expect(history).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+  },
+);
+test("a completed fifth Friendly remains spent when confirmed again", async () => {
+  weeklyProfile(JSON.stringify(Array.from({ length: 5 }, (_, i) => ({ ...played, slot: i + 1 }))));
+  await expect(play(5)).resolves.toMatchObject({ status: "played", alreadyClaimed: true });
+  expect(start).not.toHaveBeenCalled();
+  expect(commit).not.toHaveBeenCalled();
+});
 test("a completed championship match on a second page keeps the whole date reserved", async () => {
   away
     .mockResolvedValueOnce({ data: [], nextToken: "more" })
@@ -415,11 +903,7 @@ test("the outgoing limit survives the extra dates and resets on Monday", async (
       ...own,
       friendlyMatchGmtWeek: "2026-12-28",
       friendlyMatchClaimsJson: JSON.stringify(
-        Array.from({ length: 5 }, (_, i) => ({
-          slot: i + 1,
-          opponentTeamId: "other",
-          status: "played",
-        })),
+        Array.from({ length: 5 }, (_, i) => ({ ...played, slot: i + 1 })),
       ),
     },
   });
@@ -694,6 +1178,9 @@ function sundayRanking(current: number, positions: Array<number>) {
   vi.setSystemTime(new Date("2026-12-27T15:00:00Z"));
   const me = { teamId: own.id, ranking: current };
   const others = positions.map((ranking) => ({ teamId: "club-" + ranking, ranking }));
+  ManagerProfile.listManagersBySquadState.mockResolvedValue({
+    data: [own, ...others.map(({ teamId }) => ({ ...other, id: teamId, teamName: teamId }))],
+  });
   GlobalRanking.get.mockResolvedValue({ data: me });
   rankings.mockImplementation(
     async ({
@@ -738,7 +1225,13 @@ function sundayRanking(current: number, positions: Array<number>) {
 const challengePreview = (ranking: number, expectedTeamName = "Team " + ranking) =>
   options({
     ...event,
-    arguments: { ...event.arguments, mode: "challenge", ranking, expectedTeamName },
+    arguments: {
+      ...event.arguments,
+      mode: "challenge",
+      ranking,
+      expectedTeamName,
+      expectedOpponentRef: opponentReference(own.id, "club-" + ranking),
+    },
   }).then(requirePreview);
 test("the published status keeps youth out of every public lineup despite a stale active slot", async () => {
   const member = {
@@ -807,7 +1300,11 @@ test.each([
     await expect(menu()).resolves.toMatchObject({ hasHigherRankedHumans: true });
     await expect(opponents("challenge")).resolves.toEqual({
       kind: "teams",
-      teams: expected.map((ranking) => ({ ranking, teamName: "Team " + ranking })),
+      teams: expected.map((ranking) => ({
+        ranking,
+        teamName: "Team " + ranking,
+        opponentRef: opponentReference(own.id, "club-" + ranking),
+      })),
     });
   },
 );
