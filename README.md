@@ -117,6 +117,51 @@ manual check. There are no new alarms or messages sent to a person.
    authorized recovery. Never replay a match or a season job from a queue notice
    alone. A closed month's draw and standings writes are rejected.
 
+### Home, match results and incident checks
+
+Home counts the current division, the club's Cup bracket and its own
+Challenges and Friendlies. Days and Monday-based weeks use the GMT game
+calendar within the season. Fixture times and the season boundary appear in
+local time. Friendly slots reset weekly. Today's denominator adds today's
+outgoing matches back to the remaining slots. Incoming matches spend none.
+Position changes use the same Championship order before and after the
+period. Changes wait for all its division scores and published ranks. An
+absent Challenge rank change remains unconfirmed, including older matches
+that have no saved change.
+
+System Status describes evidence available to this club. A result becomes
+overdue two minutes after the expected four-minute game. An interrupted
+request can have succeeded on the server. A recovered connection alone does
+not prove its outcome. The dashboard keeps the last clearance per symptom
+in memory for up to an hour. It never names another manager as the cause.
+Refresh Data requests a guarded read. It never repeats a write.
+Use the operator queue and workflow checks above for failures outside the
+club's view. Keep queue contents and execution details out of the browser.
+
+Leaderboard opens on Results. The club's completed current fixtures and
+confirmed live scores are used immediately. Two earlier calendar months are
+available when the club has results. Keep the history query, archive writes,
+retention and deletion safeguards even though the old Recent Matches panel
+is gone. Match announcements, reconnects and tab activation share the
+existing refresh guards. Future reads of other clubs' scores are scheduled
+around expected finishes. A new full-time signal can arrive before the
+fixture index updates.
+
+Use the existing AppSync WebSocket connection for live notices. Keep
+command acceptance and the per-side 15-second cooldown in the same
+transaction. The match engine's internal triggers do not use this command
+writer. Keep workflow retries in Step Functions and timed recovery in
+EventBridge Scheduler. SNS fan-out, a queue per browser or another socket
+would still need authenticated reads after a missed delivery. Do not
+replay an uncertain instruction on reconnect.
+
+Before load testing 10,000 clubs and 1,000 overlapping games, verify regional
+concurrency headroom for workers and other functions. Measure match dispatch
+delay, runtime, notification traffic, throttling, ranking and opponent reads,
+and recovery of delayed results. A match currently holds one worker for up
+to four minutes of play plus setup and completion. A staged load test should
+use a disposable environment and a separately agreed budget.
+
 ### Championship tie-breaks
 
 Live and final tables compare table points, points difference, points scored

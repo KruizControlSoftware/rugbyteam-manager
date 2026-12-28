@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ScheduledMatchFixtureSchema } from "@rugbyteam-manager/schemas";
+import { ScheduledMatchFixtureSchema, clubStatusSchema } from "@rugbyteam-manager/schemas";
 import { loadAmplifyDataClient } from "./load-amplify-data-client";
 
 export const seasonViewCacheSchema = z.object({
@@ -30,6 +30,7 @@ export const seasonViewCacheSchema = z.object({
     }),
   ),
   standings: z.array(z.unknown()),
+  status: clubStatusSchema.nullish(),
   archives: z.array(
     z.object({
       id: z.unknown(),
@@ -44,10 +45,12 @@ export async function readSeasonView(
   managerProfileId: string,
   seasonMonth: string,
   division: number,
+  purpose?: "home" | "standings" | "fixtures",
 ) {
   const client = await loadAmplifyDataClient();
   const { data, errors } = await client.queries.getManagerSeasonView({
     managerProfileId,
+    purpose,
     seasonMonth,
     division,
   });

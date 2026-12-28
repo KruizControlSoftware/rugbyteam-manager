@@ -293,3 +293,43 @@ test.each([
   await expect(send(input)).rejects.toThrow("valid tactical switch");
   expect(db.submit).not.toHaveBeenCalled();
 });
+
+test("the command and per-side cooldown are committed together, with an inclusive 15-second boundary", async () => {
+  for (const id of ["home", "away"]) {
+    await send(request(id, id));
+    const transaction = db.submit.mock.calls.at(-1)?.[0];
+    const update = transaction?.[1].Update;
+    expect(update?.ExpressionAttributeNames?.["#last"]).toBe(id + "InstructionAt");
+    expect(update?.ConditionExpression).toContain(
+      "attribute_not_exists(#last) OR #last <= :cutoff",
+    );
+    expect(update?.UpdateExpression).toContain("#last = :now");
+    const values = update?.ExpressionAttributeValues;
+    expect(values?.[":now"]).toEqual(transaction?.[0].Put?.Item?.submittedAtIso);
+    expect(Date.parse(values?.[":now"].S ?? "") - Date.parse(values?.[":cutoff"].S ?? "")).toBe(
+      15_000,
+    );
+  }
+  db.submit.mockRejectedValueOnce(new Error("cooldown"));
+  await expect(send(request("home", "home"))).rejects.toThrow("Could not accept");
+  expect(db.notify).toHaveBeenCalledTimes(2);
+});
+
+test("reopening the match restores only the manager's cooldown", async () => {
+  const homeInstructionAt = "2026-12-27T16:00:00.000Z";
+  const awayInstructionAt = "2026-12-27T16:00:01.000Z";
+  db.session.mockResolvedValue({ data: { ...session, homeInstructionAt, awayInstructionAt } });
+  expect(await read(request("home", "home"))).toMatchObject({
+    canManage: true,
+    instructionAt: homeInstructionAt,
+  });
+  expect(await read(request("away", "away"))).toMatchObject({
+    canManage: true,
+    instructionAt: awayInstructionAt,
+  });
+  db.match.mockResolvedValue({ data: { ...game, homeIsBot: true } });
+  expect(await read(request("home", "home"))).toMatchObject({
+    canManage: false,
+    instructionAt: null,
+  });
+});

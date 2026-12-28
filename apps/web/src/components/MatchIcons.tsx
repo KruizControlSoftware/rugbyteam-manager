@@ -114,11 +114,13 @@ export function MatchTooltip({
 
 const cupPhases = ["Round of 16", "Quarter-Final", "Semi-Final", "Final"];
 
-export function cupPhase({ competitionType, cupRound }: ScheduledMatchFixture) {
+type MatchType = Pick<ScheduledMatchFixture, "competitionType" | "cupRound">;
+
+export function cupPhase({ competitionType, cupRound }: MatchType) {
   return competitionType === "cup" && cupRound ? cupPhases[cupRound - 1] : undefined;
 }
 
-export function MatchTypeIcon({ match }: { match: ScheduledMatchFixture }) {
+export function MatchTypeIcon({ match }: { match: MatchType }) {
   const { competitionType } = match;
   const phase = cupPhase(match);
   const label = competitions[competitionType].label;

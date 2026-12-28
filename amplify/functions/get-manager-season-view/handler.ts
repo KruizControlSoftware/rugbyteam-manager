@@ -1,3 +1,5 @@
+import { competitionStatus, entrants, gameSchema, latestResult } from "./status";
+import { applySeasonDraw, buildLeagueStandings } from "../shared/championship";
 import { TEAMS_PER_LEAGUE } from "@rugbyteam-manager/schemas";
 import { listAllPages } from "../shared/list-all-pages";
 import { Amplify } from "aws-amplify";
@@ -37,6 +39,16 @@ export const handler = (async (event: {
   ) {
     throw new Error("Not authorized to view this manager's season.");
   }
+  if (
+    typeof seasonMonth !== "string" ||
+    typeof division !== "number" ||
+    !/^\d{4}-(0[1-9]|1[0-2])$/.test(seasonMonth) ||
+    division !== (profile.division ?? 1)
+  ) {
+    throw new Error("Please reload to verify the current division.");
+  }
+  const { purpose } = event.arguments;
+  const homeView = purpose === "home";
   const archiveDivision = archiveSeasonMonth
     ? profile.previousDivisionSeasonMonth === seasonMonth
       ? Number(profile.previousDivision ?? profile.division ?? division)
@@ -62,24 +74,28 @@ export const handler = (async (event: {
         }),
       "Could not load away fixtures.",
     ),
-    listAllPages(
-      (nextToken) =>
-        client.models.LeagueStanding.listStandingsBySeasonAndDivision({
-          seasonMonth,
-          division: { eq: division },
-          nextToken,
-        }),
-      "Could not load standings.",
-    ),
-    listAllPages(
-      (nextToken) =>
-        client.models.SeasonArchive.listArchivesByDivisionAndSeason({
-          division: archiveDivision,
-          seasonMonth: archiveSeasonMonth ? { eq: archiveSeasonMonth } : { le: seasonMonth },
-          nextToken,
-        }),
-      "Could not load season archives.",
-    ),
+    purpose === "fixtures"
+      ? []
+      : listAllPages(
+          (nextToken) =>
+            client.models.LeagueStanding.listStandingsBySeasonAndDivision({
+              seasonMonth,
+              division: { eq: division },
+              nextToken,
+            }),
+          "Could not load standings.",
+        ),
+    homeView || purpose === "fixtures"
+      ? []
+      : listAllPages(
+          (nextToken) =>
+            client.models.SeasonArchive.listArchivesByDivisionAndSeason({
+              division: archiveDivision,
+              seasonMonth: archiveSeasonMonth ? { eq: archiveSeasonMonth } : { le: seasonMonth },
+              nextToken,
+            }),
+          "Could not load season archives.",
+        ),
   ]);
   const matches = [...home, ...away].filter(
     (match) =>
@@ -114,21 +130,124 @@ export const handler = (async (event: {
       .sort((a, b) => Number(a.rank) - Number(b.rank))
       .map((row, i) => ({ ...row, rank: i + 1 }));
   }
-  const standings = current.map((row) => ({
-    teamId: row.teamId,
-    teamName: row.teamName,
-    isBot: row.isBot,
-    division: row.division,
-    rank: row.rank,
-    played: row.played,
-    won: row.won,
-    drawn: row.drawn,
-    lost: row.lost,
-    pointsFor: row.pointsFor,
-    pointsAgainst: row.pointsAgainst,
-    bonusPoints: row.bonusPoints,
-    tablePoints: row.tablePoints,
+  let standings = current.map((row) => ({
+    teamId: String(row.teamId),
+    teamName: String(row.teamName),
+    isBot: Boolean(row.isBot),
+    division: Number(row.division),
+    rank: Number(row.rank),
+    played: Number(row.played),
+    won: Number(row.won),
+    drawn: Number(row.drawn),
+    lost: Number(row.lost),
+    pointsFor: Number(row.pointsFor),
+    pointsAgainst: Number(row.pointsAgainst),
+    bonusPoints: Number(row.bonusPoints),
+    tablePoints: Number(row.tablePoints),
   }));
+  if (homeView || purpose === "standings") {
+    standings = applySeasonDraw(seasonMonth, standings);
+  }
+  let status;
+  if (homeView || (purpose === "standings" && standings.length < TEAMS_PER_LEAGUE)) {
+    const cupLevel = matches.find((m) => m.competitionType === "cup" && m.cupLevel)?.cupLevel;
+    const own = homeView ? gameSchema.array().parse(matches) : [];
+    const challenge = latestResult(own, "challenge", profile.id);
+    const [divisionRows, bracket, session] = await Promise.all([
+      listAllPages(
+        (nextToken) =>
+          client.models.Match.listMatchesBySeasonDivisionAndCompetition({
+            seasonMonth,
+            divisionCompetitionType: { eq: { division, competitionType: "league" } },
+            nextToken,
+          }),
+        "Could not read the Championship fixtures.",
+      ),
+      homeView && cupLevel
+        ? listAllPages(
+            (nextToken) =>
+              client.models.Match.listMatchesByCupLevelAndSeason({
+                cupLevel,
+                seasonMonth: { eq: seasonMonth },
+                nextToken,
+              }),
+            "Could not read the Cup bracket.",
+          )
+        : [],
+      challenge
+        ? client.models.MatchSession.get(
+            { id: challenge.id },
+            { selectionSet: ["challengeHomeDelta"] },
+          )
+        : undefined,
+    ]);
+    // Never return other clubs' fixtures. During index convergence, prefer a
+    // completed score over an older scheduled copy of the same match.
+    function merge(rows: typeof matches, kind: string) {
+      const unique = new Map<string, (typeof matches)[number]>();
+      for (const row of [...rows, ...matches]) {
+        if (
+          row.seasonMonth !== seasonMonth ||
+          row.competitionType !== kind ||
+          (kind === "league" ? row.division !== division : row.cupLevel !== cupLevel)
+        ) {
+          continue;
+        }
+        if (unique.get(row.id)?.status !== "completed") {
+          unique.set(row.id, row);
+        }
+      }
+      return gameSchema.array().parse([...unique.values()]);
+    }
+    const league = merge(divisionRows, "league");
+    const cup = merge(bracket, "cup");
+    let teams = entrants(standings, league);
+    if (teams.length > TEAMS_PER_LEAGUE) {
+      const bots = await listAllPages(
+        (nextToken) =>
+          client.models.BotTeam.listBotsBySeasonAndDivision({
+            seasonMonth,
+            division: { eq: division },
+            nextToken,
+            selectionSet: ["id"],
+          }),
+        "Could not verify Championship entrants.",
+      );
+      const active = new Set(bots.map((b) => b.id));
+      teams = teams.filter(
+        (t) =>
+          !(
+            t.id.startsWith("initial-" + seasonMonth + "-") || t.id.startsWith(seasonMonth + "-L")
+          ) || active.has(t.id),
+      );
+    }
+    if (!league.some((m) => m.status === "completed") && !standings.some((r) => r.played > 0)) {
+      standings =
+        teams.length === TEAMS_PER_LEAGUE
+          ? buildLeagueStandings(seasonMonth, division, teams, [])
+          : [];
+    }
+    if (homeView) {
+      const delta = session?.data?.challengeHomeDelta;
+      const movement =
+        !session?.errors?.length && typeof delta === "number"
+          ? challenge?.homeTeamId === profile.id
+            ? delta
+            : -delta
+          : null;
+      status = competitionStatus(
+        seasonMonth,
+        division,
+        String(profile.id),
+        teams,
+        league,
+        cup,
+        own,
+        standings,
+        movement,
+      );
+    }
+  }
   const archives = archiveRows.map((archive) => ({
     id: String(archive.id),
     seasonMonth: archive.seasonMonth,
@@ -162,5 +281,6 @@ export const handler = (async (event: {
     })),
     standings,
     archives,
+    status,
   };
 }) satisfies SeasonHandler;

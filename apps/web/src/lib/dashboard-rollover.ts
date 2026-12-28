@@ -115,3 +115,41 @@ export function createDashboardRollover(initial: DashboardSnapshot, request: () 
 }
 
 export type RolloverReady = ReturnType<typeof createDashboardRollover>["ready"];
+
+// Do not present last month's dashboard snapshot as the confirmed new draw
+// while the existing rollover checks are waiting for the club's checkpoint.
+export function seasonChangePending(profile: Progress, seasonMonth: string, at: Date) {
+  const month = at.toISOString().slice(0, 7);
+  return (
+    seasonMonth !== month ||
+    (at.getUTCDate() === 1 &&
+      at.getTime() < dayStart("GMT", 0, at.getTime()) + limit &&
+      profile.createdAt.slice(0, 7) < month &&
+      profile.lastMonthlyRolloverMonth !== month)
+  );
+}
+
+// Apply the same two-hour catch-up window as the automatic dashboard read.
+// A blank marker on a newly created club is not evidence that a job failed.
+export function rolloverIssues(profile: Progress, at: Date) {
+  const day = at.toISOString().slice(0, 10);
+  const yesterday = new Date(at.getTime() - 86_400_000).toISOString().slice(0, 10);
+  const month = day.slice(0, 7);
+  const check =
+    !profile.deletionDate && at.getUTCHours() >= 2 && profile.createdAt.slice(0, 10) < day;
+  return {
+    daily: Boolean(
+      check &&
+      yesterday.startsWith(month) &&
+      profile.lastProcessedGmtDate &&
+      profile.lastProcessedGmtDate < yesterday,
+    ),
+    weekly: Boolean(check && trainingWeekStatus(profile, at.getTime()) === "delayed"),
+    monthly: Boolean(
+      check &&
+      profile.createdAt.slice(0, 7) < month &&
+      profile.lastMonthlyRolloverMonth &&
+      profile.lastMonthlyRolloverMonth < month,
+    ),
+  };
+}

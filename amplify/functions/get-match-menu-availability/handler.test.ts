@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { PRIORITY_ATTRIBUTE_KEYS } from "@rugbyteam-manager/schemas";
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import type { readTogether } from "../shared/read-together";
 import { handler } from "./handler";
@@ -14,6 +15,7 @@ const { client, start, commit, together } = vi.hoisted(() => ({
     graphql: vi.fn(),
     models: {
       ManagerProfile: { get: vi.fn() },
+      MatchHistory: { listMatchHistoryByManagerAndDate: vi.fn() },
       GlobalRanking: {
         get: vi.fn(),
         listGlobalRankingsByGlobalRankingPartition: vi.fn(),
@@ -53,6 +55,7 @@ vi.mock("aws-amplify/data", () => ({ generateClient: () => client }));
 
 const { ManagerProfile, GlobalRanking, Match, Player } = client.models;
 const rankings = GlobalRanking.listGlobalRankingsByGlobalRankingPartition;
+const history = client.models.MatchHistory.listMatchHistoryByManagerAndDate;
 const {
   listMatchesByHomeTeamAndDate: home,
   listMatchesByAwayTeamAndDate: away,
@@ -68,8 +71,16 @@ const event = { identity: { sub: "manager" }, arguments: { managerProfileId: "ow
 const menu = () => handler(event);
 const opponents = (mode = "friendly") =>
   options({ ...event, arguments: { ...event.arguments, mode } });
+function requirePreview(result: Awaited<ReturnType<typeof options>>) {
+  if (result.kind !== "preview" || !("lineup" in result)) {
+    throw new Error("Expected an opponent preview.");
+  }
+  return result;
+}
 const preview = () =>
-  options({ ...event, arguments: { ...event.arguments, mode: "friendly", ranking: 2 } });
+  options({ ...event, arguments: { ...event.arguments, mode: "friendly", ranking: 2 } }).then(
+    requirePreview,
+  );
 const play = (slot = 1) =>
   claim({
     ...event,
@@ -115,7 +126,7 @@ beforeEach(() => {
   rankings.mockImplementation(async ({ ranking }: { ranking?: unknown }) => ({
     data: ranking ? [ranks[1]] : ranks,
   }));
-  for (const fn of [home, away, statusQuery]) {
+  for (const fn of [home, away, statusQuery, history]) {
     fn.mockResolvedValue({ data: [] });
   }
   client.graphql.mockResolvedValue({ data: {} });
@@ -124,6 +135,232 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.useRealTimers();
 });
+
+const scoreboard = {
+  competitionType: "league",
+  matchDateGmt: "2026-12-26",
+  matchTimeGmt: "18:00",
+  isHome: false,
+  teamName: "Visitors",
+  opponentTeamName: "Rovers",
+  teamScore: 15,
+  opponentScore: 5,
+  opponentIsBot: true,
+};
+const archived = {
+  ...scoreboard,
+  managerProfileId: other.id,
+  id: "other::away",
+  seasonMonth: "2026-12",
+};
+
+test("the selected friendly preview merges home, away and archive pages without disclosing internal fields", async () => {
+  const game = {
+    id: "away",
+    competitionType: "league",
+    matchDateGmt: scoreboard.matchDateGmt,
+    matchTimeGmt: "18:00",
+    homeTeamId: "robot",
+    homeTeamName: "Rovers",
+    homeIsBot: true,
+    homeScore: 5,
+    awayScore: 15,
+    awayTeamId: other.id,
+    awayTeamName: "Visitors",
+    status: "completed",
+  };
+  history
+    .mockResolvedValueOnce({
+      data: [
+        { ...archived, id: "other::future", matchDateGmt: "2026-12-30" },
+        { ...archived, teamScore: 10 },
+        { ...archived, id: "history-away-other" },
+        { ...archived, id: "other::live" },
+        { ...archived, id: "other::incomplete", teamScore: null },
+        { ...archived, id: "foreign", managerProfileId: "unrelated" },
+      ],
+      nextToken: "older",
+    })
+    .mockResolvedValueOnce({
+      data: [
+        {
+          ...archived,
+          matchDateGmt: "2026-10-01",
+          id: "other::older",
+          owner: "private",
+          seasonMonth: "2026-10",
+        },
+        { ...archived, matchDateGmt: "2026-09-30", id: "other::expired" },
+      ],
+    });
+  away.mockResolvedValue({
+    data: [
+      game,
+      { ...game, id: "live", status: "live" },
+      { ...game, id: "scheduled", status: "scheduled" },
+    ],
+  });
+  home.mockResolvedValue({
+    data: [
+      {
+        ...game,
+        id: "cup",
+        competitionType: "cup",
+        cupRound: 2,
+        homeTeamId: other.id,
+        homeTeamName: "Visitors",
+        awayTeamId: "robot",
+        awayTeamName: "Rovers",
+        awayIsBot: true,
+        matchTimeGmt: "19:00",
+      },
+    ],
+  });
+  await expect(opponents()).resolves.toMatchObject({ kind: "teams" });
+  expect(history).not.toHaveBeenCalled();
+  const result = await preview();
+  expect(result.kind).toBe("preview");
+  expect(result.previousResults).toEqual([
+    {
+      ...scoreboard,
+      competitionType: "cup",
+      cupRound: 2,
+      isHome: true,
+      teamScore: 5,
+      opponentScore: 15,
+      matchTimeGmt: "19:00",
+    },
+    scoreboard,
+    { ...scoreboard, matchDateGmt: "2026-10-01" },
+  ]);
+  expect(history).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      managerProfileId: other.id,
+      matchDateGmt: { between: ["2026-10-01", "2026-12-29"] },
+      nextToken: "older",
+      sortDirection: "DESC",
+    }),
+  );
+  expect(home).toHaveBeenCalledWith(expect.objectContaining({ homeTeamId: other.id }));
+  expect(away).toHaveBeenCalledWith(expect.objectContaining({ awayTeamId: other.id }));
+});
+
+test("a Challenge selection can show more than one owner history page, with no reads for stale or unauthorized selections", async () => {
+  sundayRanking(2, [1]);
+  await expect(
+    options({
+      ...event,
+      identity: { sub: "stranger" },
+      arguments: { ...event.arguments, mode: "challenge", ranking: 1 },
+    }),
+  ).rejects.toThrow("Not authorized");
+  await expect(challengePreview(1, "Old name")).rejects.toThrow("ranking changed");
+  expect(history).not.toHaveBeenCalled();
+  const data = Array.from({ length: 26 }, (_, index) => ({
+    ...archived,
+    managerProfileId: "club-1",
+    id: "club-1::" + index,
+    teamName: "Team 1",
+    matchDateGmt: "2026-12-" + String(26 - index).padStart(2, "0"),
+  }));
+  history
+    .mockResolvedValueOnce({ data: data.slice(0, 25), nextToken: "last" })
+    .mockResolvedValueOnce({ data: data.slice(25) });
+  const result = await challengePreview(1);
+  expect(result.previousResults).toHaveLength(26);
+  expect(result.previousResults?.at(-1)).toEqual({
+    ...scoreboard,
+    teamName: "Team 1",
+    matchDateGmt: "2026-12-01",
+  });
+  expect(history).toHaveBeenCalledWith(expect.objectContaining({ managerProfileId: "club-1" }));
+});
+
+test("restoring a Challenge reads only the verified opponent without claiming a match again", async () => {
+  sundayRanking(2, [1]);
+  const claimedMatchId = "existing";
+  const query = () =>
+    options({
+      ...event,
+      arguments: { ...event.arguments, mode: "challenge", claimedMatchId },
+    });
+  const match = {
+    id: claimedMatchId,
+    homeTeamId: "own",
+    initiatorTeamId: "own",
+    awayTeamId: "other",
+    competitionType: "challenge",
+    matchDateGmt: "2026-12-27",
+    status: "live",
+  };
+  home.mockResolvedValueOnce({
+    data: [
+      { ...match, initiatorTeamId: "foreign" },
+      { ...match, matchDateGmt: "2026-12-26" },
+      { ...match, homeTeamId: "foreign" },
+      { ...match, competitionType: "friendly" },
+    ],
+  });
+  await expect(query()).rejects.toThrow("verify");
+  expect(history).not.toHaveBeenCalled();
+  home.mockResolvedValueOnce({ data: [match] });
+  history.mockResolvedValueOnce({ data: [archived] });
+  await expect(query()).resolves.toEqual({ kind: "results", previousResults: [scoreboard] });
+  expect(history).toHaveBeenCalledWith(expect.objectContaining({ managerProfileId: "other" }));
+  expect(rankings).not.toHaveBeenCalled();
+  expect(commit).not.toHaveBeenCalled();
+  expect(start).not.toHaveBeenCalled();
+});
+
+test.each(["challenge", "friendly"])(
+  "a reopened %s waits for full time when the opponent index lags behind the history write",
+  async (mode) => {
+    sundayRanking(2, [1]);
+    const match = {
+      id: "in-progress",
+      homeTeamId: own.id,
+      homeTeamName: own.teamName,
+      initiatorTeamId: own.id,
+      awayTeamId: other.id,
+      awayTeamName: other.teamName,
+      competitionType: mode,
+      matchDateGmt: "2026-12-27",
+      matchTimeGmt: "14:56",
+      status: "live",
+    };
+    const score = {
+      ...scoreboard,
+      competitionType: mode,
+      matchDateGmt: match.matchDateGmt,
+      matchTimeGmt: match.matchTimeGmt,
+      opponentTeamName: own.teamName,
+      opponentIsBot: false,
+    };
+    const query = () =>
+      options({
+        ...event,
+        arguments: { ...event.arguments, mode, claimedMatchId: match.id },
+      });
+    home.mockResolvedValueOnce({ data: [match] }).mockResolvedValueOnce({ data: [] });
+    history.mockResolvedValue({
+      data: [
+        { ...archived, ...score, id: "other::in-progress" },
+        { ...archived, ...score, id: "history-in-progress-other" },
+        archived,
+      ],
+    });
+    await expect(query()).resolves.toEqual({ kind: "results", previousResults: [scoreboard] });
+    const completed = { ...match, status: "completed", homeScore: 5, awayScore: 15 };
+    home.mockResolvedValueOnce({ data: [completed] });
+    away.mockResolvedValueOnce({ data: [match] });
+    await expect(query()).resolves.toEqual({
+      kind: "results",
+      previousResults: [score, scoreboard],
+    });
+    expect(commit).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+  },
+);
 
 test("a free weekday allows a friendly at the actual minute but does not open ranking challenges", async () => {
   await expect(menu()).resolves.toMatchObject({
@@ -291,8 +528,55 @@ test("the menu and selector find opponents on later ranking pages and reject a r
   await expect(menu()).rejects.toThrow("Ranking read failed");
 });
 
+test("opponents see the effective starting role's Quality band without exposing the underlying score", async () => {
+  const forward = {
+    ...Object.fromEntries(PRIORITY_ATTRIBUTE_KEYS.map((key) => [key, 0])),
+    strength: 100,
+    tackling: 100,
+    rucking: 100,
+    discipline: 100,
+    age: 24,
+    height: 2,
+    constitution: 30,
+    energy: 31,
+    morale: 75,
+    name: "Forward",
+    positionGroup: "Front Row",
+    status: "active",
+    templatePosition: 1,
+  };
+  // Identical props fill the temporary XV and bench. Their winger and prop
+  // ratings differ even though neither player has a saved jersey.
+  Player.listPlayersByManagerProfileId.mockResolvedValue({
+    data: Array.from({ length: 16 }, (_, index) => ({ ...forward, id: "p" + index })),
+  });
+  const { lineup } = await preview();
+  expect(lineup).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        lineupSlot: 1,
+        ratings: expect.objectContaining({ quality: "emerald" }),
+      }),
+      expect.objectContaining({
+        lineupSlot: 11,
+        ratings: expect.objectContaining({ quality: "rose" }),
+      }),
+      expect.objectContaining({
+        lineupSlot: 16,
+        ratings: expect.objectContaining({ quality: "emerald" }),
+      }),
+    ]),
+  );
+});
+
 test("preview and claim share the ordered public lineup but handle a failed read differently", async () => {
   const player = {
+    ...Object.fromEntries(PRIORITY_ATTRIBUTE_KEYS.map((key) => [key, 74])),
+    age: 24,
+    height: 2,
+    constitution: 30,
+    energy: 31,
+    morale: 75,
     id: "first",
     name: "Forward",
     positionGroup: "Front Row",
@@ -306,17 +590,58 @@ test("preview and claim share the ordered public lineup but handle a failed read
       ? { data: [player] }
       : {
           data: [
-            { ...player, id: "second", name: "Hooker", templatePosition: 2 },
+            { ...player, id: "second", name: "Hooker", templatePosition: 2, handling: 100 },
             { ...player, id: "academy", status: "youth", lineupSlot: 3 },
           ],
           nextToken: "second-page",
         },
   );
+  const details = {
+    age: 24,
+    height: "Tall",
+    constitution: "rose",
+    energy: "amber",
+    morale: "emerald",
+  };
+  const skills = {
+    strength: "sky",
+    stamina: "sky",
+    handling: "sky",
+    tackling: "sky",
+    rucking: "sky",
+    composure: "sky",
+    discipline: "sky",
+  };
   const lineup = [
-    { name: "Forward", position: "Front Row", lineupSlot: 1 },
-    { name: "Hooker", position: "Front Row", lineupSlot: 2 },
+    {
+      name: "Forward",
+      position: "Front Row",
+      lineupSlot: 1,
+      ratings: { ...details, template: "LHP", quality: "sky", skills },
+    },
+    {
+      name: "Hooker",
+      position: "Front Row",
+      lineupSlot: 2,
+      ratings: {
+        ...details,
+        template: "HK",
+        quality: "emerald",
+        skills: { ...skills, agility: "sky", vision: "sky", handling: "emerald" },
+      },
+    },
   ];
   expect((await preview()).lineup).toEqual(lineup);
+  expect(Player.listPlayersByManagerProfileId.mock.calls[0][1].selectionSet).toEqual(
+    expect.arrayContaining([
+      "age",
+      "height",
+      "constitution",
+      "energy",
+      "morale",
+      ...PRIORITY_ATTRIBUTE_KEYS,
+    ]),
+  );
   expect(together).toHaveBeenCalledTimes(1);
   expect(together.mock.calls[0][0][0].fields).not.toContain("lineupEditDraft");
   const result = await play();
@@ -414,7 +739,50 @@ const challengePreview = (ranking: number, expectedTeamName = "Team " + ranking)
   options({
     ...event,
     arguments: { ...event.arguments, mode: "challenge", ranking, expectedTeamName },
+  }).then(requirePreview);
+test("the published status keeps youth out of every public lineup despite a stale active slot", async () => {
+  const member = {
+    ...Object.fromEntries(PRIORITY_ATTRIBUTE_KEYS.map((key) => [key, 59])),
+    age: 18,
+    height: 0,
+    constitution: 55,
+    energy: 56,
+    morale: 57,
+    status: "active",
+    templatePosition: 1,
+    templateApplied: false,
+    positionGroup: "Front Row",
+  };
+  Player.listPlayersByManagerProfileId.mockResolvedValue({
+    data: [
+      { ...member, id: "academy", name: "Private youth", lineupSlot: 1 },
+      { ...member, id: "member", name: "Eligible player", lineupSlot: 2 },
+    ],
   });
+  const expected = [
+    {
+      name: "Eligible player",
+      position: "Front Row",
+      lineupSlot: expect.any(Number),
+      ratings: {
+        template: null,
+        age: 18,
+        height: "Short",
+        quality: "amber",
+        constitution: "amber",
+        energy: "amber",
+        morale: "amber",
+        skills: Object.fromEntries(PRIORITY_ATTRIBUTE_KEYS.map((key) => [key, "amber"])),
+      },
+    },
+  ];
+  expect((await preview()).lineup).toEqual(expected);
+  const claimed = await play();
+  expect("lineup" in claimed && claimed.lineup).toEqual(expected);
+  sundayRanking(2, [1]);
+  expect((await challengePreview(1)).lineup).toEqual(expected);
+});
+
 test("number one has no challenge, with friendlies still available", async () => {
   sundayRanking(1, [2, 3]);
   await expect(menu()).resolves.toMatchObject({

@@ -1,4 +1,4 @@
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderWithTooltips } from "./render-with-tooltips";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { BOT_AVATAR, BotAvatar, TeamName } from "../components/BotAvatar";
 import { TeamKitPicker } from "../components/TeamKitPicker";
@@ -17,7 +17,7 @@ afterEach(() => {
 test("club setup keeps its original manager placeholder", () => {
   vi.spyOn(Route, "useRouteContext").mockReturnValue({ userId: "test", savedDraft: null });
   const ClubSetup = Route.options.component!;
-  const html = renderToStaticMarkup(<ClubSetup />);
+  const html = renderWithTooltips(<ClubSetup />);
   expect(decodeURIComponent(DEFAULT_AVATAR_128)).toContain("Robo-Rugby robot");
   expect(html).toContain(DEFAULT_AVATAR_128);
   expect(html).not.toContain(BOT_AVATAR);
@@ -30,14 +30,14 @@ test("club setup keeps its original manager placeholder", () => {
 });
 
 test("bot teams use the dedicated silver robot without circular cropping", () => {
-  const html = renderToStaticMarkup(<BotAvatar />);
+  const html = renderWithTooltips(<BotAvatar />);
   expect(html).toContain(BOT_AVATAR);
   expect(html).not.toContain("rounded-full");
   expect(BOT_AVATAR).not.toBe(DEFAULT_AVATAR_128);
 });
 
 test("both square kit previews use their own chosen color", () => {
-  const html = renderToStaticMarkup(
+  const html = renderWithTooltips(
     <TeamKitPicker
       jerseyColor="#10b981"
       shortsColor="#0e162c"
@@ -58,7 +58,7 @@ test("both square kit previews use their own chosen color", () => {
 });
 
 test.each([false, true])("kit colors have one non-submit button each, disabled=%s", (disabled) => {
-  const html = renderToStaticMarkup(
+  const html = renderWithTooltips(
     <TeamKitPicker
       jerseyColor="#ED2222"
       shortsColor="#00007F"
@@ -87,8 +87,6 @@ test.each([false, true])("kit colors have one non-submit button each, disabled=%
 });
 
 test("only robot names receive the silver finish", () => {
-  expect(renderToStaticMarkup(<TeamName name="Falcons" bot />)).toContain(
-    'class="robot-team-name"',
-  );
-  expect(renderToStaticMarkup(<TeamName name="Falcons" bot={false} />)).toBe("Falcons");
+  expect(renderWithTooltips(<TeamName name="Falcons" bot />)).toContain('class="robot-team-name"');
+  expect(renderWithTooltips(<TeamName name="Falcons" bot={false} />)).toBe("Falcons");
 });

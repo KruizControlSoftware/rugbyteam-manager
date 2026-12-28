@@ -57,7 +57,11 @@ export function ReviewFixturesModal({
           onMatchesLoaded={onMatchesLoaded}
         />
         <DialogFooter className="sticky bottom-0 z-10 border-t border-slate-800 bg-slate-950 pt-3">
-          <Button className="min-h-11" onClick={onClose}>
+          <Button
+            aria-description="Close the fixture review. You can view your fixtures again at any time in Schedule."
+            className="min-h-11"
+            onClick={onClose}
+          >
             Close Review
           </Button>
         </DialogFooter>

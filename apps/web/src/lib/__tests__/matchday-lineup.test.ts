@@ -74,7 +74,7 @@ test("exact templates are reserved before filling gaps, regardless of creation o
   expect(lineup.replacementIds).toEqual(["Custom"]);
 });
 
-test("a missing specialist uses an available club-mate in the same unit before a general fallback", () => {
+test("a missing specialist uses the strongest overlap before a custom fallback", () => {
   const squad = [
     player("Custom", null),
     ...startingXV.filter((p) => p.templatePosition !== 2 && p.templatePosition !== 15),

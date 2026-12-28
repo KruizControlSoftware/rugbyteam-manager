@@ -80,6 +80,8 @@ const snapshotSchema = z.object({
   winners: z.unknown().optional(),
   managerStrategy: z.array(z.unknown()).optional(),
   tacticsAvailable: z.boolean().optional(),
+  canManage: z.boolean().optional(),
+  instructionAt: z.iso.datetime().nullish(),
   match: z.object({
     homeTeamId: z.string(),
     awayTeamId: z.string(),
@@ -106,6 +108,8 @@ export function readMatchSnapshot(raw: unknown) {
     winners,
     managerStrategy,
     tacticsAvailable,
+    canManage,
+    instructionAt,
   } = snapshotSchema.parse(fromJson.parse(raw));
   const progress = initialProgress(startedAtIso);
   progress.finished = status === "completed" || match.status === "completed";
@@ -143,7 +147,14 @@ export function readMatchSnapshot(raw: unknown) {
     const parsed = SavedTacticSchema.safeParse(rawSetting);
     return parsed.success ? [parsed.data] : [];
   });
-  return { match, progress, tactics, tacticsAvailable: tacticsAvailable !== false };
+  return {
+    match,
+    progress,
+    tactics,
+    tacticsAvailable: tacticsAvailable !== false,
+    canManage: canManage === true,
+    instructionAt: instructionAt ? Date.parse(instructionAt) : 0,
+  };
 }
 
 const receiptSchema = z.object({
@@ -164,17 +175,13 @@ export function readTacticReceipt(raw: unknown, commandId: string, switchId: Tac
   return receipt.data.tactic;
 }
 
-// Pending switches are visual only and disappear when their request settles.
-// A delayed read cannot replace a newer acknowledged switch with a default.
-export function displayedTactics(
-  saved: ReadonlyArray<SavedTactic>,
-  pending: Partial<Record<TacticId, boolean>>,
-) {
+// Render only acknowledged changes. An in-flight switch has no staged value.
+export function displayedTactics(saved: ReadonlyArray<SavedTactic>) {
   const values = { ...DEFAULT_TACTICS };
   for (const setting of saved) {
     values[setting.switchId] = setting.enabled;
   }
-  return { ...values, ...pending };
+  return values;
 }
 
 const scoreEvent = z.object({

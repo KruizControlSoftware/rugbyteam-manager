@@ -58,7 +58,15 @@ export async function listUnavailableParticipants(
       const page = await client.models.Match.listMatchesByStatusAndDate({
         status,
         matchDateGmt: status !== "live" && now ? fixtureDateRange(now) : undefined,
-        limit: 100,
+        limit: 500,
+        selectionSet: [
+          "status",
+          "competitionType",
+          "matchDateGmt",
+          "matchTimeGmt",
+          "homeTeamId",
+          "awayTeamId",
+        ],
         nextToken,
       });
       if (page.errors?.length) {

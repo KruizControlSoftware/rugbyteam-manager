@@ -32,6 +32,7 @@ interface SeasonReviewModalProps {
   currentMonth: string;
   managerProfileId: string;
   previousDivision: number;
+  currentDivision: number;
   onEnterNewSeason: () => void;
   onClose: () => void;
 }
@@ -53,6 +54,7 @@ export function SeasonReviewModal({
   currentMonth,
   managerProfileId,
   previousDivision,
+  currentDivision,
   onEnterNewSeason,
   onClose,
 }: SeasonReviewModalProps) {
@@ -67,7 +69,7 @@ export function SeasonReviewModal({
       const { data, errors } = await client.queries.getManagerSeasonView({
         managerProfileId,
         seasonMonth: currentMonth,
-        division: previousDivision,
+        division: currentDivision,
         archiveSeasonMonth: previousMonth,
       });
       if (!active || errors?.length || !data) {
@@ -98,7 +100,7 @@ export function SeasonReviewModal({
     return () => {
       active = false;
     };
-  }, [currentMonth, managerProfileId, previousDivision, previousMonth, revision]);
+  }, [currentMonth, managerProfileId, currentDivision, previousMonth, revision]);
 
   if (!standings.length) {
     return null;
@@ -227,7 +229,11 @@ export function SeasonReviewModal({
         </TableContainer>
 
         <DialogFooter className="sticky bottom-0 z-10 border-t border-slate-800 bg-slate-950 pt-3">
-          <Button className="min-h-11" onClick={onEnterNewSeason}>
+          <Button
+            aria-description="Close last season’s review and see your fixtures for the new season."
+            className="min-h-11"
+            onClick={onEnterNewSeason}
+          >
             Enter New Season
           </Button>
         </DialogFooter>

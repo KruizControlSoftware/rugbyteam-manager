@@ -34,6 +34,10 @@ release. Add a tool name to select part of the graph. For example, run
 
 Tooltips must preserve the trigger's usual cursor. Never switch to a question-mark cursor for tooltip text, controls or icons.
 
+Use the shared Tooltip, TextHint and TooltipProvider for hover text in existing and future views. Use DEFAULT_TOOLTIP_DELAY (1.2 seconds) for every hover tooltip, including player attribute previews, legends and column headings. Use useTooltipDelay for custom hover targets outside a standard trigger. Cancel a pending preview when the pointer leaves. Avoid native title hints and immediate CSS hover popups. Keep intentional clicks, keyboard focus and new validation feedback immediate.
+
+Use FloatingNotice for temporary warnings and non-blocking action errors. Show amber feedback for four seconds without moving content, above its control where practical. Disable actions that would have no effect. Use CriticalNotice as the first section for unresolved problems that block a view and have no immediate remedy. Keep the specific validation and blocking recovery flows described below.
+
 Keep all current and future views free of page footers and bottom navigation bars. Use the shared Header on the dashboard and its subviews. Keep Mail and Messages and the avatar visible alongside the hamburger on narrow screens. Keep onboarding free of dashboard navigation.
 
 Use AppMenu and AppMenuItem from components/ui/app-menu for dropdown actions and navigation. Use the shared Select or native select for field choices. Verify that clicking or tapping outside dismisses each open menu, Escape returns focus to its control, and switching menus takes one click. Keep dialog action rows usable.
@@ -50,9 +54,15 @@ For teammate synergy use usesSynergyColor(selected, mate) from lib/roster for bo
 
 In all current and future player views, pass the player or active draft template and attribute key to RatingValue. Use playerRatingStyle for bars and plain tooltip values. Zero stars use grey. For the bands 0–30, 31–59, 60–74 and 75–100 use rose, amber, sky blue and emerald respectively. One star uses lighter shades (200), two use regular shades (300) and three use the same shades as two with bold, underlined numbers. Use one star for every template-based attribute of a custom player without an applied template or position. Preserve the standard palette for CON, AGG, NRG and MOR. Keep roster player names free of underlines.
 
-Player attribute tooltips must include the priority word alongside the existing rating or description. Use the shared PriorityLabel from components/ui/rating for three stars (Crucial in red), two (Important in orange) and one (Niche in yellow). Omit labels for zero or unspecified priority and never render star symbols. RatingValue handles this automatically. Pass inTooltip for values inside an existing preview to avoid nested tooltips. Show a column-wide priority only if every displayed player shares it.
+Player attribute tooltips must include the priority word alongside the existing rating or description. Use the shared PriorityLabel from components/ui/rating for three stars (Crucial in red), two (Important in orange) and one (Niche in yellow). Omit labels for zero or unspecified priority. Never render star symbols for attribute priorities. RatingValue handles this automatically. Pass inTooltip for values inside an existing preview to avoid nested tooltips. Show a column-wide priority only if every displayed player shares it.
 
-Use RatingValue for player Constitution (CON), Aggression (AGG), Energy (NRG) and Morale (MOR) in every view. Show the coloured textual rating in the shared tooltip on the number and inline in existing previews using inTooltip. Compact icon previews can put the same getRating label below the value. These four attributes never show a template priority. Preserve the percent sign for energy and use the aggression key for its distinct scale. Training changes and costs are separate from player ratings.
+Use RatingValue for player Constitution (CON), Aggression (AGG), Energy (NRG) and Morale (MOR) in every view. Show the coloured textual rating in the shared tooltip on each number. These four attributes never show a template priority. Keep the percent sign on numeric energy outside player previews and use the aggression key for its distinct scale. Training changes and costs are separate from player ratings.
+
+Use PlayerName from components/PlayerName in every view of the manager's players. Display Player Quality beside the name as a single responsive row of filled stars without a number or parentheses. Use one solid black star for 0–20, two amber stars for 21–40, three sky blue stars for 41–60, four emerald green stars for 61–80 and five gold stars for 81–100. Keep a thin light edge around the black star for contrast on dark backgrounds. Give the name priority. Hide the entire star strip if it cannot fit beside the full name on one line. Use compact mode where names need truncation and PlayerQuality beside editable names. Include the stars once in any attached player tooltip, subject to the Club Roster exception below. Pass inTooltip to PlayerName or PlayerQuality there. Calculate quality on demand using calculatePlayerQuality with the current attributes and effective lineupSlot. For field positions 1–15 use that position’s weights, including custom players. On the bench or unassigned use the original template, with equal weights for custom players. Supply the actual current slot for drafts, offline comparisons, temporary lineups, opponents, live substitutions and future placement methods. Keep the saved slot separate for publication checks. Three, two, one and zero priority stars weigh 5, 2, 1 and 0 respectively. Apply the shared Quality star colours by star count in names and tooltips. Keep names, stored attributes, sorting and match decisions independent of the display score.
+
+For opponents, exclude all youth players on the server using the authoritative lineup snapshot, including on retries and short-handed teams. Never share their names, identifiers or details. Calculate Player Quality on the server. Show age in years and height as Short, Medium, Tall or Huge. Share only colour bands for Quality, Constitution, Energy, Morale and the starred skills. Render each as an OpponentSquare with an accessible colour label. Never send the numeric ratings or raw skills in opponent previews or claims. Reuse the player tooltip and its icon legend.
+
+For player previews, use PlayerTooltip or SquadPlayerAttributes from components/SquadPlayerAttributes. Wrap the whole player card when present. Always include Age and Height. Show only coloured rating words for Constitution, Energy and Morale in these previews. Keep the yellow information button in the upper right and show an icon legend on hover or click. Only include additional attributes with at least one star in the player's applied template, and explain just the displayed icons. Apply the one-star fallback for custom players. In the Club Roster list, show only the position in the name tooltip when the stars fit beside the name. If the stars do not fit, show them after the position in that tooltip until they fit in the row again. Keep full editor fields, roster columns and individual value tooltips available. Training previews can include projected gains for those same attributes.
 
 ## Recovery in every web view
 
@@ -65,6 +75,13 @@ Use the shared blocking recovery dialog for connection failures and stale data i
 
 ## Dashboard refresh on return and at rollover
 
+For each new or changed feature, evaluate Step Functions, managed EventBridge,
+SNS, SQS, WebSockets including existing AppSync subscriptions, and simpler
+alternatives such as sharing reads, conditional writes and bounded retries.
+Consider reliability, privacy, cost, request volume, payload size and recovery
+with 10,000 clubs and 1,000 near-simultaneous matches. Document material choices
+and distinguish capacity estimates from measured load tests.
+
 Keep all current and future signed-in dashboard views under `DashboardRefresh`. Read saved data from the refreshed dashboard props. For independent queries, include `useDashboardRevision()` in the loading effect, bypass stale caches on return and ignore superseded responses. Use the shared activation listener without polling or relying on shared browser storage. Activation must only read data. Never replay mutations or start a match on return.
 
 Use the shared GMT rollover check for daily, weekly and monthly dashboard data. Derive week and season labels from the same accepted snapshot as their rows. Leave live clocks and local time formatting independent. Keep rollover checks bounded, defer them during saves or recovery, and catch up when a hidden tab becomes visible.
@@ -72,6 +89,10 @@ Use the shared GMT rollover check for daily, weekly and monthly dashboard data. 
 For async saves, get `const beginWrite = useDashboardWrite()` at component level. Call `const endWrite = beginWrite()` before starting the save and call `endWrite()` in `finally`, even if the panel unmounts. Use `useDashboardWrite(busy)` for pending local work and `useDashboardDraft` for editable copies of saved fields. A return overlapping one or more saves must trigger one fresh read after the last save settles. Keep recovery dialogs blocking and retry only the read after a successful save. Preserve filters, tabs and unsaved edits. Test private windows, rapid switching, overlapping saves, panel changes and offline retry.
 
 ## Amplify sandbox validation
+
+The user gives standing approval for the IAM skill's read-only IAM Access
+Analyzer validation of changed policies in Frankfurt (eu-central-1) using
+placeholder identifiers. No separate confirmation is needed for these checks.
 
 The user has given standing approval to update the existing Frankfurt
 `rugbytest` sandbox in `eu-central-1` after testing. Use `vp run sandbox`

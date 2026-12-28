@@ -58,7 +58,11 @@ async function ensureFixture(fixture: ScheduledMatchFixture, existing: Map<strin
 }
 
 export const handler = (async (event: {
-  arguments: { managerProfileId?: unknown; submittedRevision?: unknown };
+  arguments: {
+    managerProfileId?: unknown;
+    submittedRevision?: unknown;
+    expectedLineupDraft?: unknown;
+  };
   identity?: unknown;
 }) => {
   const rawId = event.arguments.managerProfileId;
@@ -81,6 +85,12 @@ export const handler = (async (event: {
   }
   if (stored.isSquadInitialized?.BOOL) {
     return true;
+  }
+  if (
+    !stored.lineupEditDraft?.S ||
+    event.arguments.expectedLineupDraft !== stored.lineupEditDraft.S
+  ) {
+    throw new Error("The lineup was updated elsewhere. Please reload.");
   }
   const roster = await listAllPages(
     (nextToken) =>

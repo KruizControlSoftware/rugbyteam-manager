@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { LeagueStandingRowSchema } from "@rugbyteam-manager/schemas";
+import { LeagueStandingRowSchema, TEAMS_PER_LEAGUE } from "@rugbyteam-manager/schemas";
 import type { LeagueStandingRow } from "@rugbyteam-manager/schemas";
 import type { CompetitionFixture } from "./competition-job";
 import { read } from "./onboarding-store";
@@ -147,28 +147,53 @@ export function buildLeagueStandings(
     record(match.awayTeamId, match.awayScore, match.homeScore);
   }
 
+  return rankTeams(seasonMonth, table.values());
+}
+
+function compareResults(a: TeamStandingAccumulator, b: TeamStandingAccumulator) {
+  return (
+    b.tablePoints - a.tablePoints ||
+    b.pointsFor - b.pointsAgainst - (a.pointsFor - a.pointsAgainst) ||
+    b.pointsFor - a.pointsFor ||
+    b.won - a.won
+  );
+}
+
+// Older publications can have the correct totals but a different order within
+// exact ties. Only normalize a complete, coherent division. A partial index
+// update or a genuine difference in results must still be visible to callers.
+export function applySeasonDraw(seasonMonth: string, rows: Array<LeagueStandingRow>) {
+  if (
+    rows.length !== TEAMS_PER_LEAGUE ||
+    new Set(rows.map((r) => r.teamId)).size !== rows.length ||
+    !LeagueStandingRowSchema.array().safeParse(rows).success
+  ) {
+    return rows;
+  }
+  const published = [...rows].sort((a, b) => a.rank - b.rank);
+  if (
+    published.some(
+      (row, i) => row.rank !== i + 1 || (i > 0 && compareResults(published[i - 1], row) > 0),
+    )
+  ) {
+    return rows;
+  }
+  return rankTeams(seasonMonth, published);
+}
+
+function rankTeams(seasonMonth: string, teams: Iterable<TeamStandingAccumulator>) {
   // Draw once per club for the season. Its relative order survives a rename,
   // a different query order and the removal of a retired bot at rollover.
-  const sorted = Array.from(table.values(), (row) => ({
+  const sorted = Array.from(teams, (row) => ({
     row,
     draw: createHash("sha256")
       .update(JSON.stringify([seasonMonth, row.teamId]))
       .digest(),
   }));
   sorted.sort(({ row: a, draw: drawA }, { row: b, draw: drawB }) => {
-    if (b.tablePoints !== a.tablePoints) {
-      return b.tablePoints - a.tablePoints;
-    }
-    const diffA = a.pointsFor - a.pointsAgainst;
-    const diffB = b.pointsFor - b.pointsAgainst;
-    if (diffB !== diffA) {
-      return diffB - diffA;
-    }
-    if (b.pointsFor !== a.pointsFor) {
-      return b.pointsFor - a.pointsFor;
-    }
-    if (b.won !== a.won) {
-      return b.won - a.won;
+    const comparison = compareResults(a, b);
+    if (comparison) {
+      return comparison;
     }
     const order = drawA.compare(drawB);
     if (order !== 0 || a.teamId === b.teamId) {

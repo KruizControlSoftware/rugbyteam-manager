@@ -241,6 +241,12 @@ export async function handler(event: {
     eventSequence,
     managerStrategy,
     tacticsAvailable,
+    canManage,
+    instructionAt: canManage
+      ? ((match.homeTeamId === managerProfileId
+          ? session?.homeInstructionAt
+          : session?.awayInstructionAt) ?? null)
+      : null,
     winners: publishedTries(
       session?.tryWinnersJson,
       eventSequence,

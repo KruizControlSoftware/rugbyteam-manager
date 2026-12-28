@@ -1,4 +1,11 @@
-import { latestTactics, matchCommandsOpen } from "@rugbyteam-manager/schemas/match-tactics";
+import { CriticalNotice, FloatingNotice } from "@/components/ui/notice";
+import { TextHint } from "@/components/ui/tooltip";
+import {
+  INSTRUCTION_COOLDOWN_MS,
+  instructionSecondsLeft,
+  latestTactics,
+  matchCommandsOpen,
+} from "@rugbyteam-manager/schemas/match-tactics";
 import type { SavedTactic, TacticId } from "@rugbyteam-manager/schemas/match-tactics";
 import { assertServiceResult } from "@/lib/manager-data";
 import { useDashboardRevision, useDashboardWrite } from "./DashboardRefresh";
@@ -162,6 +169,8 @@ export interface LiveMatchWindowProps {
   matches: ReadonlyArray<SeasonMatchItem>;
   manualMatch?: SeasonMatchItem | null;
   onManualMatchClosed?: () => void;
+  onPresenceIssue?: (unconfirmed: boolean) => void;
+  onInstructionIssue?: (unconfirmed: boolean) => void;
   onMatchCompleted: (match: SeasonMatchItem, source: "scheduled" | "manual") => void;
 }
 
@@ -204,6 +213,8 @@ export function LiveMatchWindow({
   manualMatch = null,
   onManualMatchClosed,
   onMatchCompleted,
+  onPresenceIssue,
+  onInstructionIssue,
 }: LiveMatchWindowProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [active, setActive] = useState<SeasonMatchItem | null>(null);
@@ -275,6 +286,7 @@ export function LiveMatchWindow({
     return latestEndMs;
   }, [matches, myTeamId, nowMs]);
 
+  const reportPresence = useEffectEvent((unconfirmed: boolean) => onPresenceIssue?.(unconfirmed));
   // Presence only matters to the hourly dispatcher around an actual match.
   useEffect(() => {
     if (presenceWindowEndsAtMs === undefined) {
@@ -310,12 +322,12 @@ export function LiveMatchWindow({
         const result = await client.mutations.recordManagerHeartbeat({
           managerProfileId: myTeamId,
         });
-        if (!disposed && result.errors?.length) {
-          console.error("Could not record manager heartbeat:", result.errors[0]?.message);
-        }
-      } catch (error) {
         if (!disposed) {
-          console.error("Could not record manager heartbeat:", error);
+          reportPresence(Boolean(result.errors?.length));
+        }
+      } catch {
+        if (!disposed) {
+          reportPresence(true);
         }
       } finally {
         inFlight = false;
@@ -360,7 +372,13 @@ export function LiveMatchWindow({
       myTeamId={myTeamId}
       manual={manual}
       onActive={() => setActive(candidate)}
-      onCompleted={() => onMatchCompleted(candidate, manual ? "manual" : "scheduled")}
+      onInstructionIssue={onInstructionIssue}
+      onCompleted={(homeScore, awayScore) =>
+        onMatchCompleted(
+          { ...candidate, status: "completed", homeScore, awayScore },
+          manual ? "manual" : "scheduled",
+        )
+      }
       onRelease={() => {
         setFinishedId(candidate.id);
         setActive(null);
@@ -379,13 +397,15 @@ function MatchSession({
   manual,
   onActive,
   onCompleted,
+  onInstructionIssue,
   onRelease,
 }: {
   candidateMatch: SeasonMatchItem;
   myTeamId: string;
   manual: boolean;
   onActive: () => void;
-  onCompleted: () => void;
+  onCompleted: (homeScore: number, awayScore: number) => void;
+  onInstructionIssue?: LiveMatchWindowProps["onInstructionIssue"];
   onRelease: () => void;
 }) {
   const recover = useRecovery();
@@ -409,13 +429,17 @@ function MatchSession({
   const matchId = candidateMatch.id;
   const homeId = candidateMatch.homeTeamId;
   const [matchKitColors, setMatchKitColors] = useState<MatchKitColors>(DEFAULT_MATCH_KIT_COLORS);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [commandError, setCommandError] = useState<string | null>(null);
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const [settings, setSettings] = useState<Array<SavedTactic>>([]);
-  const [pending, setPending] = useState<Partial<Record<TacticId, boolean>>>({});
+  const [pending, setPending] = useState<TacticId>();
   const [tacticsReady, setTacticsReady] = useState(false);
-  const switches = displayedTactics(settings, pending);
-  const controlsReady = tacticsReady && progress.sequence >= 0;
+  const switches = displayedTactics(settings);
+  const sending = useRef(false);
+  const [cooldownUntil, setCooldownUntil] = useState(0);
+  const secondsLeft = instructionSecondsLeft(cooldownUntil, nowMs);
+  const controlsReady = tacticsReady && progress.sequence >= 0 && !secondsLeft && !pending;
 
   // Draggable splitter percentages
   const [leftColPct, setLeftColPct] = useState<number>(64);
@@ -467,17 +491,20 @@ function MatchSession({
     }
     if (!notified.current) {
       notified.current = true;
-      notifyCompletion();
+      notifyCompletion(displayHomeScore, displayAwayScore);
     }
     if (!isModalOpen) {
       release();
     }
-  }, [isMatchFinished, isModalOpen]);
+  }, [isMatchFinished, isModalOpen, displayHomeScore, displayAwayScore]);
 
   // Keep the subscription while the viewer closes and reopens the window.
   // Subscribe when Watch becomes available, before scheduled kick-off.
   const observe = clock.canWatch || (due && !isMatchFinished);
   const readSession = useRef<(() => void) | null>(null);
+  const reportInstruction = useEffectEvent((unavailable: boolean) =>
+    onInstructionIssue?.(unavailable),
+  );
   const showTacticFailure = useEffectEvent(() => {
     if (isModalOpen) {
       recover(new Error("Could not reconnect to the tactical settings."), () =>
@@ -499,7 +526,7 @@ function MatchSession({
         return;
       }
       if (!recover(error, () => setReconnectNonce((n) => n + 1))) {
-        setCommandError(error instanceof Error ? error.message : "Could not load this match.");
+        setSessionError(error instanceof Error ? error.message : "Could not load this match.");
       }
     }
     async function connect() {
@@ -528,9 +555,18 @@ function MatchSession({
             return;
           }
           assertServiceResult(errors, "Could not reconnect to the match session.", !!data);
-          const { match, progress: saved, tactics, tacticsAvailable } = readMatchSnapshot(data);
+          const {
+            match,
+            progress: saved,
+            tactics,
+            tacticsAvailable,
+            canManage,
+            instructionAt,
+          } = readMatchSnapshot(data);
+          setCooldownUntil((current) => Math.max(current, instructionAt + INSTRUCTION_COOLDOWN_MS));
           setSettings((current) => latestTactics(current, tactics));
-          setTacticsReady(tacticsAvailable);
+          setTacticsReady(tacticsAvailable && canManage);
+          reportInstruction(!tacticsAvailable);
           if (!tacticsAvailable) {
             showTacticFailure();
           }
@@ -545,7 +581,7 @@ function MatchSession({
               shortsColor: normalizeKitColor(match.awayShortsColor),
             },
           });
-          setCommandError(null);
+          setSessionError(null);
         } catch (error) {
           interrupted(error);
         } finally {
@@ -670,13 +706,15 @@ function MatchSession({
     if (
       !matchCommandsOpen(started, Date.now(), isMatchFinished) ||
       !controlsReady ||
-      pending[switchId] !== undefined
+      sending.current ||
+      Date.now() < cooldownUntil
     ) {
       return;
     }
     const enabled = !switches[switchId];
+    sending.current = true;
     const endWrite = beginWrite();
-    setPending((current) => ({ ...current, [switchId]: enabled }));
+    setPending(switchId);
     setCommandError(null);
     try {
       const client = await loadAmplifyDataClient();
@@ -694,19 +732,23 @@ function MatchSession({
       });
       assertServiceResult(result.errors, "Could not save this tactic.");
       const saved = readTacticReceipt(result.data, commandId, switchId);
+      const until = Number(saved.version.slice(0, 13)) + INSTRUCTION_COOLDOWN_MS;
+      setNowMs(Date.now());
+      setCooldownUntil((current) => Math.max(current, until));
+      onInstructionIssue?.(false);
       setSettings((current) => latestTactics(current, [saved]));
     } catch (error) {
       // Retry reads the outcome of the original request. Never resend a toggle.
+      onInstructionIssue?.(true);
+      setTacticsReady(false);
       if (!recover(error, () => setReconnectNonce((value) => value + 1))) {
         setCommandError(error instanceof Error ? error.message : "Could not save this tactic.");
+        readSession.current?.();
       }
     } finally {
+      sending.current = false;
       endWrite();
-      setPending((current) => {
-        const next = { ...current };
-        delete next[switchId];
-        return next;
-      });
+      setPending(undefined);
     }
   }
 
@@ -736,6 +778,7 @@ function MatchSession({
         createPortal(
           <div className="fixed inset-0 z-[80] text-slate-100 flex items-center justify-center bg-slate-950/80 p-3 backdrop-blur-sm sm:p-6">
             <div className="flex h-[calc(100dvh-1.5rem)] w-[95vw] max-w-7xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl sm:h-[90vh]">
+              {sessionError && <CriticalNotice message={sessionError} />}
               {/* Modal Header */}
               <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-slate-800 bg-slate-950 px-3 py-2.5 sm:flex-nowrap sm:px-5 sm:py-3">
                 <div className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap sm:gap-3">
@@ -748,6 +791,7 @@ function MatchSession({
                   </span>
                 </div>
                 <button
+                  aria-description="Close the Live Match Window. You can open it again later with the Watch button while the match is still in progress."
                   type="button"
                   aria-label="Close live match window"
                   onClick={() => setIsModalOpen(false)}
@@ -758,12 +802,7 @@ function MatchSession({
               </div>
 
               {commandError && (
-                <p
-                  role="alert"
-                  className="border-b border-amber-900 bg-amber-950/60 px-4 py-2 text-sm text-amber-200"
-                >
-                  {commandError}
-                </p>
+                <FloatingNotice message={commandError} onDismiss={() => setCommandError(null)} />
               )}
 
               {/* Two-Column Split Body */}
@@ -916,6 +955,7 @@ function MatchSession({
 
                   {/* Horizontal Draggable Splitter */}
                   <div
+                    aria-description="Drag this divider up or down to give more space to the pitch or the tactical panel."
                     role="separator"
                     aria-orientation="horizontal"
                     onPointerDown={() => {
@@ -932,8 +972,14 @@ function MatchSession({
                       <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
                         Tactical Remote Control
                       </h3>
-                      <span className="text-[11px] text-slate-400">
-                        Hover over a switch for tactical details
+                      <span className="text-xs tabular-nums text-sky-200" role="status">
+                        {isMatchFinished
+                          ? "Full time"
+                          : secondsLeft
+                            ? `Next instruction in ${secondsLeft}s`
+                            : pending
+                              ? "Sending instruction…"
+                              : "Hover over a switch for tactical details"}
                       </span>
                     </div>
 
@@ -941,50 +987,46 @@ function MatchSession({
                       {TACTICAL_INSTRUCTIONS.map((instr) => {
                         const isOn = Boolean(switches[instr.id]);
                         return (
-                          <div
-                            key={instr.id}
-                            title={instr.tooltip}
-                            className={`group relative flex items-center justify-between rounded-xl border p-3 transition ${
-                              isOn
-                                ? "border-emerald-500/60 bg-emerald-500/10"
-                                : "border-slate-800 bg-slate-950/70 hover:border-slate-700"
-                            }`}
-                          >
-                            <div className="pr-3">
-                              <p className="text-[10px] uppercase tracking-wider text-slate-400">
-                                {instr.category}
-                              </p>
-                              <p className="text-xs font-semibold text-slate-100">{instr.label}</p>
-                            </div>
-
-                            <button
-                              type="button"
-                              role="switch"
-                              aria-checked={isOn}
-                              aria-label={instr.label}
-                              disabled={
-                                !matchCommandsOpen(started, nowMs, isMatchFinished) ||
-                                !controlsReady ||
-                                pending[instr.id] !== undefined
-                              }
-                              aria-busy={pending[instr.id] !== undefined}
-                              onClick={() => void toggleTactic(instr.id)}
-                              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
-                                isOn ? "bg-emerald-500" : "bg-slate-700"
+                          <TextHint key={instr.id} text={instr.tooltip}>
+                            <div
+                              className={`relative flex items-center justify-between rounded-xl border p-3 transition ${
+                                isOn
+                                  ? "border-emerald-500/60 bg-emerald-500/10"
+                                  : "border-slate-800 bg-slate-950/70 hover:border-slate-700"
                               }`}
                             >
-                              <span
-                                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
-                                  isOn ? "translate-x-5" : "translate-x-0"
-                                }`}
-                              />
-                            </button>
+                              <div className="pr-3">
+                                <p className="text-[10px] uppercase tracking-wider text-slate-400">
+                                  {instr.category}
+                                </p>
+                                <p className="text-xs font-semibold text-slate-100">
+                                  {instr.label}
+                                </p>
+                              </div>
 
-                            {/* Rich Hover Tooltip */}
-                            <div className="pointer-events-none absolute bottom-full left-1/2 z-30 mb-2 hidden w-64 -translate-x-1/2 rounded-lg border border-slate-700 bg-slate-950 p-2.5 text-[11px] leading-relaxed text-slate-200 shadow-xl group-hover:block">
-                              {instr.tooltip}
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={isOn}
+                                aria-label={instr.label}
+                                disabled={
+                                  !matchCommandsOpen(started, nowMs, isMatchFinished) ||
+                                  !controlsReady
+                                }
+                                aria-busy={pending === instr.id}
+                                onClick={() => void toggleTactic(instr.id)}
+                                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                                  isOn ? "bg-emerald-500" : "bg-slate-700"
+                                }`}
+                              >
+                                <span
+                                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
+                                    isOn ? "translate-x-5" : "translate-x-0"
+                                  }`}
+                                />
+                              </button>
                             </div>
-                          </div>
+                          </TextHint>
                         );
                       })}
                     </div>
@@ -993,6 +1035,7 @@ function MatchSession({
 
                 {/* Vertical Draggable Splitter */}
                 <div
+                  aria-description="Drag this divider left or right to give more space to the pitch and tactical panel or to the match commentary."
                   role="separator"
                   aria-orientation="vertical"
                   onPointerDown={() => {

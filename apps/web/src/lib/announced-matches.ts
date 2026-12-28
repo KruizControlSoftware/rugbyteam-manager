@@ -94,5 +94,15 @@ export function createAnnouncedMatches(
     recent.clear();
   }
 
-  return { announce, observed, schedulePending, clear };
+  return {
+    announce,
+    observed,
+    schedulePending,
+    clear,
+    refresh: () => queue(refresh),
+    checking: () =>
+      [...recent.values()].some((entry) => entry.missing && entry.attempts < delays.length),
+    behind: () =>
+      [...recent.values()].some((entry) => entry.missing && entry.attempts >= delays.length),
+  };
 }

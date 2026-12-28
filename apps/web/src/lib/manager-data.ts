@@ -108,7 +108,7 @@ export function invalidateChallengeRanking(scope: string, matchId: string) {
 
 export function matchHistoryCache(club: ClubIdentity, day: Date) {
   const prefix = clubScope(club) + "match-history:";
-  return { prefix, key: prefix + "v5:" + day.toISOString().slice(0, 10) };
+  return { prefix, key: prefix + "v6:" + day.toISOString().slice(0, 10) };
 }
 
 // Only discard data for the confirmed owner. An older response from a second

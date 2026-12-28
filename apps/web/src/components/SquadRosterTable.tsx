@@ -1,3 +1,5 @@
+import { PlayerTooltip } from "./SquadPlayerAttributes";
+import { PlayerName, PlayerQuality } from "./PlayerName";
 import { BackToTop } from "./BackToTop";
 import type { RosterCategory } from "@/lib/roster";
 import {
@@ -15,7 +17,7 @@ import {
   synergyTeammates,
   usesSynergyColor,
 } from "@/lib/roster";
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   createColumnHelper,
   createSortedRowModel,
@@ -27,6 +29,7 @@ import {
   useTable,
 } from "@tanstack/react-table";
 import {
+  calculatePlayerQuality,
   HEIGHT_LABELS,
   PLAYER_ATTRIBUTE_RULES,
   PLAYER_STATUS_LABELS,
@@ -58,7 +61,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { CircleHelp, Search, TriangleAlert } from "lucide-react";
 
 interface SquadRosterTableProps {
@@ -85,6 +88,16 @@ const columnHelper = createColumnHelper<typeof features, RosterRow>();
 type StatusFilter = "ALL" | PlayerStatus;
 type SpecialityFilter = "ALL" | PositionGroup;
 const rosterColors = ["text-green-400", "text-blue-400", "text-orange-400"] as const;
+const categoryHints: Record<RosterCategory, string> = {
+  ALL: "Show all 16 attributes for the players currently listed.",
+  "Core Physical":
+    "Show only the physical attributes (Constitution, Height, Strength, Speed, Agility and Stamina) for the players currently listed.",
+  "Technical Skill":
+    "Show only the technical attributes (Handling, Tackling, Rucking and Kicking) for the players currently listed.",
+  "Mental Skill":
+    "Show only the mental attributes (Vision, Composure, Discipline and Aggression), plus Energy and Morale, for the players currently listed.",
+};
+
 const categoryLabels: Record<RosterCategory, string> = {
   ALL: "ALL",
   "Core Physical": "Physical",
@@ -111,20 +124,39 @@ function getAttributeValue(player: VirtualPlayer, key: DisplayAttributeKey) {
   );
 }
 
-function PlayerName({ player }: { player: VirtualPlayer }) {
+function RosterName({ player }: { player: VirtualPlayer }) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const [showTooltipStars, setShowTooltipStars] = useState(false);
+
+  // Follow the shared container query for this name, even during a resize.
+  // Only the open tooltip needs to watch its row.
+  useLayoutEffect(() => {
+    if (!open) {
+      return;
+    }
+    const slot = trigger.current?.querySelector(".quality-stars");
+    const stars = slot?.querySelector("svg");
+    if (!slot || !stars) {
+      return;
+    }
+    const update = () => setShowTooltipStars(stars.getClientRects().length === 0);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(slot);
+    return () => observer.disconnect();
+  }, [open]);
+
   return (
-    <Tooltip>
+    <Tooltip onOpenChange={setOpen}>
       <TooltipTrigger asChild>
-        <button type="button" className="min-w-0 truncate text-left no-underline">
-          {player.name}
+        <button ref={trigger} type="button" className="min-w-0 text-left no-underline">
+          <PlayerName player={player} compact />
         </button>
       </TooltipTrigger>
-      <TooltipContent
-        collisionPadding={8}
-        sideOffset={6}
-        className="max-w-[92vw] bg-slate-950 font-semibold text-sky-300"
-      >
+      <TooltipContent className="flex items-center gap-1.5 bg-slate-950 text-slate-100">
         {rosterPositionLabel(player)}
+        {showTooltipStars && <PlayerQuality value={calculatePlayerQuality(player)} inTooltip />}
       </TooltipContent>
     </Tooltip>
   );
@@ -250,7 +282,7 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
             <span
               className={`inline-flex max-w-[calc(50cqi-1rem)] items-center gap-1.5 font-semibold ${nameColor}`}
             >
-              <PlayerName player={info.row.original} />
+              <RosterName player={info.row.original} />
               {hits.length > 0 && (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -293,6 +325,7 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
         header: "Synergy",
         cell: (info) => (
           <Button
+            aria-description="See how well this player works with each of his club-mates."
             type="button"
             aria-label={`View synergy for ${info.row.original.name}`}
             className="size-6 pointer-coarse:size-9 shrink-0 border border-sky-400 bg-blue-700 p-0 has-[>svg]:px-0 text-white hover:bg-blue-600"
@@ -373,6 +406,7 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
 
           <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
             <Button
+              aria-description="Show players from both the A-side and the Youth Academy. Your other filters stay in place."
               type="button"
               size="sm"
               variant={statusFilter === "ALL" ? "default" : "outline"}
@@ -382,6 +416,7 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
               All ({players.length})
             </Button>
             <Button
+              aria-description="Show only the starting XV and replacements. Your other filters stay in place."
               type="button"
               size="sm"
               variant={statusFilter === "active" ? "default" : "outline"}
@@ -391,6 +426,7 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
               {PLAYER_STATUS_LABELS.active} ({activeCount})
             </Button>
             <Button
+              aria-description="Show only Youth Academy players. Your other filters stay in place."
               type="button"
               size="sm"
               variant={statusFilter === "youth" ? "default" : "outline"}
@@ -411,6 +447,7 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
               }
             >
               <SelectTrigger
+                aria-description="Choose a position group to filter the roster. If your selected position falls outside that group, the Position filter resets to All Positions."
                 aria-label="Filter by speciality"
                 size="sm"
                 className="w-full min-w-0 border-slate-700 bg-slate-950 text-xs"
@@ -429,6 +466,7 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
               </SelectContent>
             </Select>
             <PositionFilter
+              hint="Choose a position to show only players who specialise in it. Select All Positions to clear this filter."
               label="Filter by position"
               value={positionFilter}
               onChange={setPositionFilter}
@@ -440,6 +478,7 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
           <div className="ml-auto flex flex-wrap justify-end gap-1">
             {rosterCategories.map((cat) => (
               <Button
+                aria-description={categoryHints[cat]}
                 key={cat}
                 type="button"
                 size="sm"
@@ -462,75 +501,70 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
         ) : (
           <div className="min-w-0 rounded-md border border-slate-800">
             <Table aria-label="Club Roster" className="min-w-max whitespace-nowrap">
-              <TooltipProvider delayDuration={600} skipDelayDuration={0}>
-                <TableHeader>
-                  {table.getHeaderGroups().map((headerGroup) => (
-                    <TableRow key={headerGroup.id} className="border-slate-800">
-                      {headerGroup.headers.map((header) => {
-                        const canSort = header.column.getCanSort();
-                        const sorted = header.column.getIsSorted();
+              <TableHeader>
+                {table.getHeaderGroups().map((headerGroup) => (
+                  <TableRow key={headerGroup.id} className="border-slate-800">
+                    {headerGroup.headers.map((header) => {
+                      const canSort = header.column.getCanSort();
+                      const sorted = header.column.getIsSorted();
 
-                        const title = flexRender(
-                          header.column.columnDef.header,
-                          header.getContext(),
-                        );
-                        const help = columnHelp.get(header.column.id);
-                        const control = canSort ? (
-                          <button
-                            type="button"
-                            onClick={header.column.getToggleSortingHandler()}
-                            className="flex items-center gap-1 hover:text-sky-400"
+                      const title = flexRender(header.column.columnDef.header, header.getContext());
+                      const help = columnHelp.get(header.column.id);
+                      const control = canSort ? (
+                        <button
+                          type="button"
+                          onClick={header.column.getToggleSortingHandler()}
+                          className="flex items-center gap-1 hover:text-sky-400"
+                        >
+                          {title}
+                          {/* Changing the sort glyph must not resize either column. */}
+                          <span
+                            aria-hidden="true"
+                            className="w-3 shrink-0 text-center text-[10px] text-slate-500"
                           >
-                            {title}
-                            {/* Changing the sort glyph must not resize either column. */}
-                            <span
-                              aria-hidden="true"
-                              className="w-3 shrink-0 text-center text-[10px] text-slate-500"
-                            >
-                              {sorted === "asc" ? "▲" : sorted === "desc" ? "▼" : "⇅"}
-                            </span>
-                          </button>
-                        ) : (
-                          <button type="button">{title}</button>
-                        );
-                        return (
-                          <TableHead
-                            key={header.id}
-                            aria-sort={
-                              sorted === "asc"
-                                ? "ascending"
-                                : sorted === "desc"
-                                  ? "descending"
-                                  : undefined
-                            }
-                            className="whitespace-nowrap text-xs font-semibold text-slate-300"
-                          >
-                            {header.isPlaceholder ? null : help ? (
-                              <Tooltip>
-                                <TooltipTrigger asChild>{control}</TooltipTrigger>
-                                <TooltipContent
-                                  sideOffset={6}
-                                  collisionPadding={8}
-                                  className={`whitespace-normal bg-slate-950 text-slate-100 ${
-                                    header.column.id === "positionGroup" ||
-                                    header.column.id === "managerAttunement"
-                                      ? "max-w-[min(14rem,70vw)]"
-                                      : "max-w-[min(21rem,90vw)]"
-                                  }`}
-                                >
-                                  {help}
-                                </TooltipContent>
-                              </Tooltip>
-                            ) : (
-                              control
-                            )}
-                          </TableHead>
-                        );
-                      })}
-                    </TableRow>
-                  ))}
-                </TableHeader>
-              </TooltipProvider>
+                            {sorted === "asc" ? "▲" : sorted === "desc" ? "▼" : "⇅"}
+                          </span>
+                        </button>
+                      ) : (
+                        <button type="button">{title}</button>
+                      );
+                      return (
+                        <TableHead
+                          key={header.id}
+                          aria-sort={
+                            sorted === "asc"
+                              ? "ascending"
+                              : sorted === "desc"
+                                ? "descending"
+                                : undefined
+                          }
+                          className="whitespace-nowrap text-xs font-semibold text-slate-300"
+                        >
+                          {header.isPlaceholder ? null : help ? (
+                            <Tooltip>
+                              <TooltipTrigger asChild>{control}</TooltipTrigger>
+                              <TooltipContent
+                                sideOffset={6}
+                                collisionPadding={8}
+                                className={`whitespace-normal bg-slate-950 text-slate-100 ${
+                                  header.column.id === "positionGroup" ||
+                                  header.column.id === "managerAttunement"
+                                    ? "max-w-[min(14rem,70vw)]"
+                                    : "max-w-[min(21rem,90vw)]"
+                                }`}
+                              >
+                                {help}
+                              </TooltipContent>
+                            </Tooltip>
+                          ) : (
+                            control
+                          )}
+                        </TableHead>
+                      );
+                    })}
+                  </TableRow>
+                ))}
+              </TableHeader>
 
               <TableBody>
                 {rows.map((row) => (
@@ -576,12 +610,14 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
 }
 
 function PositionFilter({
+  hint,
   value,
   onChange,
   speciality = "ALL",
   hasCustomPlayers,
   label,
 }: {
+  hint: string;
   value: string;
   onChange: (value: string) => void;
   speciality?: SpecialityFilter;
@@ -592,6 +628,7 @@ function PositionFilter({
   return (
     <Select value={value} onValueChange={onChange}>
       <SelectTrigger
+        aria-description={hint}
         aria-label={label}
         size="sm"
         className="w-full min-w-0 border-slate-700 bg-slate-950 text-xs"
@@ -637,8 +674,12 @@ function SynergyMatrix({
     <DialogContent className="max-h-[90dvh] grid-rows-[auto_minmax(0,1fr)] overflow-hidden border-slate-800 bg-slate-900 p-4 text-slate-100 sm:max-w-[min(64rem,calc(100%-2rem))] sm:p-6">
       <DialogHeader className="min-w-0 gap-3">
         <DialogTitle className="wrap-anywhere pr-6 text-lg font-bold">
-          <span className={rosterColors[rosterGroup(player, starters)]}>{player.name}</span> —
-          Teammate Synergy Matrix
+          <PlayerTooltip player={player}>
+            <span className={rosterColors[rosterGroup(player, starters)]}>
+              <PlayerName player={player} />
+            </span>
+          </PlayerTooltip>{" "}
+          — Teammate Synergy Matrix
         </DialogTitle>
         <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:grid-cols-[minmax(0,1fr)_auto_9rem_11rem]">
           <DialogDescription className="text-left font-semibold text-sky-300">
@@ -646,6 +687,7 @@ function SynergyMatrix({
           </DialogDescription>
           <label className="flex min-h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs font-medium">
             <input
+              aria-description="Show only club-mates whose positions matter for this player’s synergy. Your other filters stay in place."
               type="checkbox"
               checked={onlyAffected}
               onChange={(event) => setOnlyAffected(event.currentTarget.checked)}
@@ -661,6 +703,7 @@ function SynergyMatrix({
               }
             >
               <SelectTrigger
+                aria-description="Choose which group of club-mates to show. Select All club-mates to clear this filter."
                 aria-label="Filter club-mates by squad"
                 size="sm"
                 className="w-full min-w-0 border-slate-700 bg-slate-950 text-xs"
@@ -676,6 +719,7 @@ function SynergyMatrix({
               </SelectContent>
             </Select>
             <PositionFilter
+              hint="Choose a position to show only club-mates who specialise in it. Select All Positions to clear this filter."
               label="Filter club-mates by position"
               value={position}
               onChange={setPosition}
@@ -693,23 +737,24 @@ function SynergyMatrix({
           {teammates.map((mate) => {
             const level = player.playerSynergies[mate.id] ?? 0;
             return (
-              <li
-                key={mate.id}
-                className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
-              >
-                <div className="min-w-0">
-                  <div className="wrap-anywhere font-semibold">
-                    <span className={rosterColors[rosterGroup(mate, starters)]}>{mate.name}</span>{" "}
-                    <span className="whitespace-nowrap text-white">({mate.age})</span>
+              <PlayerTooltip key={mate.id} player={mate}>
+                <li className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs">
+                  <div className="min-w-0">
+                    <div className="wrap-anywhere font-semibold">
+                      <span className={rosterColors[rosterGroup(mate, starters)]}>
+                        <PlayerName player={mate} />
+                      </span>{" "}
+                      <span className="whitespace-nowrap text-white">({mate.age})</span>
+                    </div>
+                    <div className="text-[11px] text-slate-400">{rosterPositionLabel(mate)}</div>
                   </div>
-                  <div className="text-[11px] text-slate-400">{rosterPositionLabel(mate)}</div>
-                </div>
-                <RatingBadge
-                  value={level}
-                  monochrome={!usesSynergyColor(player, mate)}
-                  className="shrink-0 border"
-                />
-              </li>
+                  <RatingBadge
+                    value={level}
+                    monochrome={!usesSynergyColor(player, mate)}
+                    className="shrink-0 border"
+                  />
+                </li>
+              </PlayerTooltip>
             );
           })}
         </ul>

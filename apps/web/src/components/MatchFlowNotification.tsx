@@ -1,3 +1,4 @@
+import { TextHint } from "@/components/ui/tooltip";
 import { TeamName } from "./BotAvatar";
 import type { SeasonMatchItem } from "./SeasonScheduleView";
 import type { matchClock } from "@/lib/live-match";
@@ -38,31 +39,36 @@ export function MatchFlowNotification({
       aria-label={title}
       className={`match-notice flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-1.5 py-1 text-xs font-semibold text-white sm:gap-3 sm:px-3 sm:text-sm ${palette}`}
     >
-      <div title={teams} className="flex min-w-0 flex-1 items-center justify-center gap-1">
-        <span className="truncate">
-          <TeamName name={match.homeTeamName} bot={match.homeIsBot} />
-        </span>
-        <span aria-hidden="true">-</span>
-        <span className="truncate">
-          <TeamName name={match.awayTeamName} bot={match.awayIsBot} />
-        </span>
-      </div>
+      <TextHint text={teams}>
+        <div className="flex min-w-0 flex-1 items-center justify-center gap-1">
+          <span className="truncate">
+            <TeamName name={match.homeTeamName} bot={match.homeIsBot} />
+          </span>
+          <span aria-hidden="true">-</span>
+          <span className="truncate">
+            <TeamName name={match.awayTeamName} bot={match.awayIsBot} />
+          </span>
+        </div>
+      </TextHint>
       <span className="shrink-0 font-bold tabular-nums" aria-live="polite" aria-atomic="true">
         {score}
       </span>
-      <span
-        role="timer"
-        aria-label={clock.label}
-        title={clock.label}
-        className={
-          clock.canWatch
-            ? "shrink-0 font-mono font-bold"
-            : "order-last shrink-0 font-mono font-bold"
-        }
-      >
-        {clock.time}
-      </span>
+      <TextHint text={clock.label}>
+        <span
+          role="timer"
+          aria-label={clock.label}
+
+          className={
+            clock.canWatch
+              ? "shrink-0 font-mono font-bold"
+              : "order-last shrink-0 font-mono font-bold"
+          }
+        >
+          {clock.time}
+        </span>
+      </TextHint>
       <button
+        aria-description="Open the Live Match Window to follow the match's progress and give tactical instructions to your own team. You can start watching 10 seconds before kick-off."
         type="button"
         disabled={!clock.canWatch}
         onClick={onWatch}

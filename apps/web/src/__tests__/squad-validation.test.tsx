@@ -1,13 +1,17 @@
 import { shouldShowBackToTop } from "../components/BackToTop";
 import {
   PLAYER_ATTRIBUTE_RULES,
-  TrainableAttributeKeySchema,
+  PRIORITY_ATTRIBUTE_KEYS,
+  calculatePlayerQuality,
+  OpponentRatingsSchema,
   VirtualPlayerSchema,
 } from "@rugbyteam-manager/schemas";
 import type { VirtualPlayer } from "@rugbyteam-manager/schemas";
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderWithTooltips } from "./render-with-tooltips";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { SquadPlayerAttributes } from "../components/SquadPlayerAttributes";
+import { PlayerName } from "../components/PlayerName";
+import { OpponentSquare } from "../components/ui/rating";
 import { TooltipProvider } from "../components/ui/tooltip";
 import { buildTemplateStats, Route } from "../routes/_authenticated/onboarding-squad";
 
@@ -19,6 +23,52 @@ vi.mock(import("@tanstack/react-router"), async (importOriginal) => ({
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+test("opponents see colour squares without numeric ratings or visible descriptions", () => {
+  for (const [band, colour] of [
+    ["rose", "rose-200"],
+    ["amber", "amber-200"],
+    ["sky", "sky-100"],
+    ["emerald", "emerald-200"],
+  ] as const) {
+    const markup = renderWithTooltips(<OpponentSquare colour={band} label="Player Quality" />);
+    expect(markup).toContain(`aria-label="Player Quality — ${band}"`);
+    expect(markup).toContain(`bg-current text-${colour}`);
+    expect(markup).toContain('role="img"');
+    expect(markup).toMatch(/><\/span>$/);
+  }
+});
+
+test("the public tooltip shows age, height and position but keeps the strength values private", () => {
+  const ratings = OpponentRatingsSchema.parse({
+    template: "LHP",
+    age: 23,
+    height: "Medium",
+    quality: "sky",
+    constitution: "rose",
+    energy: "amber",
+    morale: "emerald",
+    skills: { strength: "sky", handling: "amber" },
+  });
+  const html = renderWithTooltips(<SquadPlayerAttributes player={{ name: "Forward", ratings }} />);
+  const text = html.replaceAll(/<[^>]+>/g, "");
+  expect(text).toContain("Loosehead Prop");
+  expect(text).toContain("Age 23");
+  expect(text).toContain("Height Medium");
+  expect(text.replace("23", "")).not.toMatch(/\d|Poor|Lacking|Good|Excellent/);
+  expect(html.match(/role="img"/g)).toHaveLength(6);
+  expect(html).toContain("text-sky-300 font-bold underline");
+  expect(html).toContain("bg-current text-amber-200");
+  expect(html).toContain("Attribute legend");
+  for (const extra of [
+    { quality: 87 },
+    { height: 2 },
+    { skills: { strength: 70 } },
+    { speed: 80 },
+  ]) {
+    expect(OpponentRatingsSchema.safeParse({ ...ratings, ...extra }).success).toBe(false);
+  }
 });
 
 function renderDraft(
@@ -56,7 +106,7 @@ function renderSquad(players: Array<VirtualPlayer>, savedDraft: string | null) {
     players,
   });
   const Squad = Route.options.component!;
-  return renderToStaticMarkup(
+  return renderWithTooltips(
     <TooltipProvider>
       <Squad />
     </TooltipProvider>,
@@ -91,7 +141,94 @@ test("only a complete squad outside an edit can open the permanent lock dialog",
   expect(renderSquad(players, edit).match(trigger)?.[0]).toContain('disabled=""');
 });
 
-test("the player tooltip labels only editor attributes and displays the saved values", () => {
+test("Quality uses the current weighted skills, skipping zero stars and non-template attributes", () => {
+  const player = VirtualPlayerSchema.parse({
+    id: "p",
+    name: "Example",
+    templatePosition: 1,
+    templateApplied: true,
+    strength: 100,
+    tackling: 65,
+    rucking: 70,
+    discipline: 90,
+    stamina: 54,
+    composure: 33,
+    handling: 31,
+    speed: 100,
+    agility: 100,
+    vision: 100,
+    kicking: 100,
+  });
+  // Loosehead Prop has four crucial attributes, two important and one niche.
+  expect(calculatePlayerQuality(player)).toBe(Math.round((325 * 5 + 87 * 2 + 31) / 25));
+  const changed = {
+    ...player,
+    speed: 0,
+    kicking: 0,
+    agility: 0,
+    vision: 0,
+    aggression: 0,
+    constitution: 1,
+    energy: 2,
+    morale: 3,
+    lineupSlot: 16,
+  };
+  expect(calculatePlayerQuality(changed)).toBe(73);
+  expect(calculatePlayerQuality({ ...changed, handling: 39 })).toBe(74);
+  expect(calculatePlayerQuality({ ...changed, templateApplied: false })).toBe(Math.round(443 / 11));
+  expect(calculatePlayerQuality({ ...changed, templatePosition: null })).toBe(Math.round(443 / 11));
+  // Left Winger is a very different role from this player's Loosehead Prop template.
+  const winger = { ...changed, lineupSlot: 11 };
+  expect(calculatePlayerQuality(winger)).toBe(Math.round(626 / 23));
+  expect(calculatePlayerQuality({ ...winger, templateApplied: false })).toBe(Math.round(626 / 23));
+  expect(calculatePlayerQuality(winger, 1)).toBe(73);
+  expect(calculatePlayerQuality(winger, 25)).toBe(73);
+  expect(calculatePlayerQuality(winger, null)).toBe(73);
+  expect(calculatePlayerQuality(winger)).toBe(27);
+});
+
+test.each([
+  [0, 1, "#000000"],
+  [20, 1, "#000000"],
+  [21, 2, "#f59e0b"],
+  [30, 2, "#f59e0b"],
+  [31, 2, "#f59e0b"],
+  [40, 2, "#f59e0b"],
+  [41, 3, "#38bdf8"],
+  [59, 3, "#38bdf8"],
+  [60, 3, "#38bdf8"],
+  [61, 4, "#10b981"],
+  [74, 4, "#10b981"],
+  [75, 4, "#10b981"],
+  [80, 4, "#10b981"],
+  [81, 5, "#ffd700"],
+  [100, 5, "#ffd700"],
+] as const)(
+  "Quality %i shows %i stars with the same fill inline and in tooltips",
+  (value, stars, color) => {
+    const player = VirtualPlayerSchema.parse({
+      id: "test",
+      name: "Rugby Player",
+      templatePosition: 9,
+      templateApplied: true,
+    });
+    for (const key of PRIORITY_ATTRIBUTE_KEYS) {
+      player[key] = value;
+    }
+    const html = renderWithTooltips(<PlayerName player={player} />);
+    expect(html).toContain("quality-stars");
+    expect(html).toContain(`fill="${color}"`);
+    const tooltip = renderWithTooltips(<PlayerName player={player} inTooltip />);
+    expect(tooltip).toContain(`fill="${color}"`);
+    expect(html.includes('stroke="#cbd5e1"')).toBe(stars === 1);
+    expect(html.match(/<svg\b/g)).toHaveLength(1);
+    expect(html.match(/<path\b/g)).toHaveLength(stars);
+    expect(html).toContain(`aria-label="Player Quality ${stars} of 5 stars"`);
+    expect(html.replaceAll(/<[^>]+>/g, "")).toBe("Rugby Player");
+  },
+);
+
+test("the player tooltip shows only starred attributes and their priorities, including all 11 for custom players", () => {
   const player = VirtualPlayerSchema.parse({
     id: "private-player-id",
     name: "Sam Smith",
@@ -101,35 +238,79 @@ test("the player tooltip labels only editor attributes and displays the saved va
     kicking: 78,
     availableTrainingPoints: 0,
   });
-  const html = renderToStaticMarkup(<SquadPlayerAttributes player={player} />);
-  const fields = [
-    "name",
-    "status",
-    "age",
-    "availableTrainingPoints",
-    ...TrainableAttributeKeySchema.options,
-  ] as const;
-  expect(html.match(/<svg\b/g)).toHaveLength(fields.length);
-  expect([...html.matchAll(/title="([^"]+)"/g)].map((match) => match[1]).sort()).toEqual(
+  const html = renderWithTooltips(<SquadPlayerAttributes player={player} />);
+  const fields = PRIORITY_ATTRIBUTE_KEYS;
+  expect(html).not.toContain("quality-stars");
+  expect(html.match(/aria-label="Player Quality [1-5] of 5 stars"/g)).toHaveLength(1);
+  expect(html).toContain('aria-label="Attribute legend"');
+  expect(html.match(/<svg\b/g)).toHaveLength(fields.length + 2);
+  expect([...html.matchAll(/aria-description="([^"]+)"/g)].map((match) => match[1]).sort()).toEqual(
     fields.map((key) => PLAYER_ATTRIBUTE_RULES[key].label).sort(),
   );
-  expect(html).toContain(">Youth<");
-  expect(html).toContain(">Tall<");
-  expect(html).toContain('text-sky-100">Good</span>');
+  expect(html).toContain("Custom Setting");
   expect(html).toContain('text-emerald-200">78<');
   expect(html.match(/>Niche</g)).toHaveLength(11);
-  const templated = renderToStaticMarkup(
+  const templated = renderWithTooltips(
     <SquadPlayerAttributes
       player={{ ...player, templateApplied: true, templatePosition: 1, strength: 78 }}
     />,
   );
   expect(templated).toContain('text-emerald-300 font-bold underline">78<');
-  expect(templated).toContain('text-neutral-400">78<');
+  expect(templated).not.toContain('aria-description="Kicking"');
   expect(templated.match(/>Crucial</g)).toHaveLength(4);
   expect(templated.match(/>Important</g)).toHaveLength(2);
   expect(templated.match(/>Niche</g)).toHaveLength(1);
-  expect(html).toContain(">0<");
+  expect(html).toContain("Constitution");
+  expect(html).toContain("Energy");
+  expect(html).toContain("Morale");
+  expect(html).toContain("Height Tall");
+  expect(html).toContain("Age 17");
+  expect(html).toContain("text-yellow-300");
   expect(html).not.toContain(player.id);
+});
+
+test("training previews keep the common legend and player details alongside projected gains", () => {
+  const player = VirtualPlayerSchema.parse({
+    id: "club-player",
+    name: "Test",
+    age: 22,
+    height: 1,
+    constitution: 75,
+    energy: 0,
+    morale: 61,
+    templatePosition: 1,
+    templateApplied: true,
+  });
+  const bar = { currentValue: 40, max: 100, priorUnappliedGain: 2, thisExerciseDelta: 3 };
+  const html = renderWithTooltips(
+    <SquadPlayerAttributes
+      player={player}
+      trainingBars={[
+        { ...bar, label: "Strength", key: "strength" },
+        { ...bar, label: "Agility", key: "agility" },
+      ]}
+    />,
+  );
+  for (const field of [
+    "Attribute legend",
+    "lucide-info",
+    "text-yellow-300",
+    "Age 22",
+    "Height Medium",
+    "Constitution",
+    "Energy",
+    "Morale",
+    "Excellent",
+    "Poor",
+    "Good",
+    "Strength",
+    "+2",
+    "+3",
+  ]) {
+    expect(html).toContain(field);
+  }
+  expect(html).not.toContain("Agility");
+  expect(html).not.toMatch(/>(75|0%|61)</);
 });
 
 test("editor priorities follow the applied template, not just the selected position", () => {
@@ -147,7 +328,9 @@ test("each review card has one keyboard-accessible edit action and no role-only 
   const html = renderDraft("Sam", true);
   const review = html.slice(html.indexOf('id="squad-review"'));
   expect(review.match(/<button\b/g)).toHaveLength(1);
-  expect(review).toMatch(/<button[^>]*type="button"[^>]*>.*#1 Saved Player.*<\/button>/);
+  const action = review.match(/<button[^>]*type="button"[^>]*>.*?<\/button>/s)?.[0];
+  expect(action?.replaceAll(/<[^>]+>/g, "")).toContain("#1 Saved Player");
+  expect(action).toMatch(/aria-label="Player Quality [1-5] of 5 stars"/);
   expect(review).toContain("lucide-pencil");
   expect(review).not.toContain('title="Starters"');
   expect(review).not.toContain(">Edit<");

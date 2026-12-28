@@ -140,7 +140,28 @@ test("the results table exposes the search field, sortable headers and default d
     </TooltipProvider>,
   );
   expect(html).toContain('type="search"');
+  expect(html).toContain('aria-description="Enter all or part of a home or away team');
+  const headings = html.match(/<thead>.*?<\/thead>/s)?.[0] ?? "";
+  expect(headings.match(/aria-description="Sort matches/g)).toHaveLength(4);
+  const type = headings.match(/<button[^>]*>Type/)?.[0];
+  expect(type).toContain('data-slot="tooltip-trigger"');
+  expect(type).not.toContain("aria-description");
   expect(html).toContain('aria-sort="descending"');
   expect(html.match(/scope="col"/g)).toHaveLength(5);
   expect(html).toContain('aria-label="Away team, Bulls"');
+});
+
+test("an incomplete refresh never reports an empty season or hides confirmed scores", () => {
+  const render = (state: "loading" | "stale" | "ready", rows: typeof games = []) =>
+    renderToStaticMarkup(
+      <TooltipProvider>
+        <DashboardResults matches={rows} myTeamId="mine" resultsState={state} />
+      </TooltipProvider>,
+    );
+  expect(render("loading")).toContain("Checking results");
+  expect(render("stale")).toContain("Results could not be verified");
+  expect(render("ready")).toContain("There are no match results yet.");
+  const retained = render("stale", games);
+  expect(retained).toContain("Showing confirmed results");
+  expect(retained).toContain('aria-label="Away team, Bulls"');
 });

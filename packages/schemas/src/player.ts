@@ -146,7 +146,7 @@ export const PLAYER_ATTRIBUTE_RULES = {
     label: "Height",
     category: "Core Physical",
     description:
-      "Physical stature (Normal, Tall, Very Tall, Giant). Boosts line-out jumping reach and aerial contest dominance.",
+      "Physical stature (Short, Medium, Tall, Huge). Boosts line-out jumping reach and aerial contest dominance.",
     min: 0,
     max: 3,
     initialValue: 0,
@@ -348,44 +348,44 @@ export const STARTING_POSITIONS = [
     code: "LHP",
     label: "Loosehead Prop",
     unit: "Front Row",
-    xPercent: 30,
-    yPercent: 14,
+    xPercent: 22,
+    yPercent: 8,
   },
-  { number: 2, code: "HK", label: "Hooker", unit: "Front Row", xPercent: 50, yPercent: 14 },
+  { number: 2, code: "HK", label: "Hooker", unit: "Front Row", xPercent: 50, yPercent: 8 },
   {
     number: 3,
     code: "THP",
     label: "Tighthead Prop",
     unit: "Front Row",
-    xPercent: 70,
-    yPercent: 14,
+    xPercent: 78,
+    yPercent: 8,
   },
-  { number: 4, code: "LK4", label: "Lock (4)", unit: "Second Row", xPercent: 38, yPercent: 27 },
-  { number: 5, code: "LK5", label: "Lock (5)", unit: "Second Row", xPercent: 62, yPercent: 27 },
+  { number: 4, code: "LK4", label: "Lock (4)", unit: "Second Row", xPercent: 36, yPercent: 20 },
+  { number: 5, code: "LK5", label: "Lock (5)", unit: "Second Row", xPercent: 64, yPercent: 20 },
   {
     number: 6,
     code: "BSF",
     label: "Blindside Flanker",
     unit: "Back Row",
     xPercent: 22,
-    yPercent: 39,
+    yPercent: 32,
   },
-  { number: 8, code: "NO8", label: "Number 8", unit: "Back Row", xPercent: 50, yPercent: 42 },
+  { number: 8, code: "NO8", label: "Number 8", unit: "Back Row", xPercent: 50, yPercent: 34 },
   {
     number: 7,
     code: "OSF",
     label: "Openside Flanker",
     unit: "Back Row",
     xPercent: 78,
-    yPercent: 39,
+    yPercent: 32,
   },
-  { number: 9, code: "SH", label: "Scrum-half", unit: "Halfbacks", xPercent: 42, yPercent: 54 },
-  { number: 10, code: "FH", label: "Fly-half", unit: "Halfbacks", xPercent: 58, yPercent: 61 },
-  { number: 12, code: "IC", label: "Inside Centre", unit: "Backs", xPercent: 42, yPercent: 71 },
-  { number: 13, code: "OC", label: "Outside Centre", unit: "Backs", xPercent: 64, yPercent: 75 },
-  { number: 11, code: "LW", label: "Left Winger", unit: "Backs", xPercent: 14, yPercent: 78 },
-  { number: 14, code: "RW", label: "Right Winger", unit: "Backs", xPercent: 86, yPercent: 78 },
-  { number: 15, code: "FB", label: "Fullback", unit: "Fullback", xPercent: 50, yPercent: 90 },
+  { number: 9, code: "SH", label: "Scrum-half", unit: "Halfbacks", xPercent: 36, yPercent: 52 },
+  { number: 10, code: "FH", label: "Fly-half", unit: "Halfbacks", xPercent: 64, yPercent: 54 },
+  { number: 12, code: "IC", label: "Inside Centre", unit: "Backs", xPercent: 37.75, yPercent: 71 },
+  { number: 13, code: "OC", label: "Outside Centre", unit: "Backs", xPercent: 62.25, yPercent: 72 },
+  { number: 11, code: "LW", label: "Left Winger", unit: "Backs", xPercent: 13.25, yPercent: 74 },
+  { number: 14, code: "RW", label: "Right Winger", unit: "Backs", xPercent: 86.75, yPercent: 74 },
+  { number: 15, code: "FB", label: "Fullback", unit: "Fullback", xPercent: 50, yPercent: 92 },
 ] as const;
 
 export type StartingPositionNumber = (typeof STARTING_POSITIONS)[number]["number"];
@@ -967,6 +967,34 @@ export const VirtualPlayerSchema = z
   }));
 
 export type VirtualPlayer = z.infer<typeof VirtualPlayerSchema>;
+
+export type PlayerQualityInput = Pick<
+  VirtualPlayer,
+  PriorityAttributeKey | "templatePosition" | "templateApplied"
+> & { lineupSlot?: number | null };
+
+// The current field role takes precedence, including for custom players.
+// Off the pitch, revert to the original template or equal weights for custom players.
+const qualityWeights = [0, 1, 2, 5] as const;
+export function calculatePlayerQuality(
+  source: PlayerQualityInput | { attributes: PlayerQualityInput; lineupSlot: number | null },
+  lineupSlot = source.lineupSlot,
+): number {
+  const player = "attributes" in source ? source.attributes : source;
+  const position = player.templateApplied === false ? null : player.templatePosition;
+  const template =
+    STARTING_POSITIONS.find((item) => item.number === lineupSlot) ??
+    STARTING_POSITIONS.find((item) => item.number === position);
+  const priorities = template && POSITION_ATTRIBUTE_PRIORITIES[template.number];
+  let total = 0;
+  let weights = 0;
+  for (const key of PRIORITY_ATTRIBUTE_KEYS) {
+    const weight = qualityWeights[priorities?.[key] ?? 1];
+    total += player[key] * weight;
+    weights += weight;
+  }
+  return weights ? Math.round(total / weights) : 0;
+}
 
 // --- 5. Player Creation Schema (Validates Status, Age Range & Scaled Pool) ---
 export const CreatePlayerInputSchema = z

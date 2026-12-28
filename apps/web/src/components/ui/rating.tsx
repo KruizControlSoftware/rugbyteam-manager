@@ -1,8 +1,8 @@
-import { getRating } from "@rugbyteam-manager/schemas";
-import type { AttributePriority, TeamSkillKey } from "@rugbyteam-manager/schemas";
+import { getRating, OPPONENT_COLOURS } from "@rugbyteam-manager/schemas";
+import type { AttributePriority, OpponentColour, TeamSkillKey } from "@rugbyteam-manager/schemas";
 import { playerAttributePriority } from "@/lib/roster";
 import type { PlayerRatingKey, PlayerTemplateSelection } from "@/lib/roster";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { TextHint, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 const palette = [
   { text: "text-rose-200", badge: "border-rose-500/40 bg-rose-950/70" },
@@ -65,7 +65,26 @@ export function ratingColor(value: number, attribute?: TeamSkillKey) {
   return palette[getRating(value, attribute).band].text;
 }
 
-function valueStyle(band: ReturnType<typeof getRating>["band"], priority?: AttributePriority) {
+export function OpponentSquare({
+  colour,
+  label,
+  priority,
+}: {
+  colour: OpponentColour;
+  label: string;
+  priority?: AttributePriority;
+}) {
+  const band = OPPONENT_COLOURS.indexOf(colour);
+  return (
+    <span
+      role="img"
+      aria-label={`${label} — ${colour}`}
+      className={`inline-block size-2.5 shrink-0 bg-current ${valueStyle(band, priority)}`}
+    />
+  );
+}
+
+function valueStyle(band: number, priority?: AttributePriority) {
   switch (priority) {
     case 0:
       return "text-neutral-400";
@@ -110,20 +129,27 @@ export function RatingValue({
   const number = `${value}${suffix}`;
   if (!player || priority === 0) {
     return (
-      <span className={style} title={label}>
-        {number}
-      </span>
+      <TextHint text={label}>
+        <span className={style} aria-description={label}>
+          {number}
+        </span>
+      </TextHint>
     );
   }
   const rating = <span className={palette[band].text}>{label}</span>;
   // Existing player previews must not open a second tooltip inside the first.
   if (inTooltip) {
+    if (attribute === "constitution" || attribute === "energy" || attribute === "morale") {
+      return rating;
+    }
     return (
       <>
         {priority ? <PriorityLabel priority={priority} /> : rating}{" "}
-        <span className={style} title={priority ? label : undefined}>
-          {number}
-        </span>
+        <TextHint text={priority ? label : undefined}>
+          <span className={style} aria-description={priority ? label : undefined}>
+            {number}
+          </span>
+        </TextHint>
       </>
     );
   }

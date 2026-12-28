@@ -24,7 +24,7 @@ test("published XV and bench take precedence over specialists, even after bench 
   );
 });
 
-test("incomplete or conflicting slots use the editor's Auto-Assign without mutating saved rows", () => {
+test("incomplete or conflicting slots preserve exact specialist assignments without mutating saved rows", () => {
   const partial = squad.map((p) => ({
     ...p,
     lineupSlot: p.lineupSlot === 1 ? null : p.lineupSlot === 2 ? 3 : p.lineupSlot,
@@ -39,6 +39,23 @@ test("incomplete or conflicting slots use the editor's Auto-Assign without mutat
   ]);
   expect(temporary.map(({ lineupSlot }) => lineupSlot)).toEqual(squad.map((p) => p.lineupSlot));
   expect(source).toEqual(before);
+});
+
+test("only explicit Auto-Assign uses overlap for a gap until the manager publishes", () => {
+  const rows = [
+    ...squad.slice(0, 15).filter((player) => player.templatePosition !== 8),
+    { ...squad[15], templatePosition: 7 },
+    { ...squad[16], templatePosition: 12 },
+    { ...squad[17], templatePosition: 8, templateApplied: false },
+    { ...youth, templatePosition: 8 },
+  ];
+  const before = structuredClone(rows);
+  const proposal = autoAssignLineup(rows);
+  expect(proposal.starters[8]).toBe("club-17");
+  expect(proposal.starters[12]).toBe("club-12");
+  expect(proposal.replacementIds).toEqual(["club-16", "club-18"]);
+  expect(effectiveMatchLineup(rows)[7].player.id).toBe("club-16");
+  expect(rows).toEqual(before);
 });
 
 test("a retired starter is covered by the matching reserve and the remaining bench closes the gap", () => {

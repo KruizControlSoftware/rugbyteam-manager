@@ -1,3 +1,4 @@
+import { FloatingNotice } from "@/components/ui/notice";
 import { useState } from "react";
 import { Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
@@ -7,8 +8,17 @@ import { DashboardMatchResult } from "./DashboardMatchResult";
 import type { SeasonMatchItem } from "./SeasonScheduleView";
 
 const columns = ["Date", "Type", "Home", "Score", "Away"] as const;
+export type ResultsState = "loading" | "ready" | "stale";
 type Column = (typeof columns)[number];
 type Sort = { column: Column; descending: boolean };
+
+const sortHints: Partial<Record<Column, string>> = {
+  Date: "Sort matches by date and kick-off time. Click again to reverse the order.",
+  Home: "Sort matches alphabetically by the home team’s name. Click again to reverse the order.",
+  Score:
+    "Sort matches by the home team’s score, then by the away team’s score. Click again to reverse the order.",
+  Away: "Sort matches alphabetically by the away team’s name. Click again to reverse the order.",
+};
 
 function compareDate(a: SeasonMatchItem, b: SeasonMatchItem) {
   return (
@@ -50,10 +60,14 @@ export function DashboardResults({
   matches,
   myTeamId,
   myAvatarUrl,
+  seasonPicker,
+  resultsState = "ready",
 }: {
+  resultsState?: ResultsState;
   matches: ReadonlyArray<SeasonMatchItem>;
   myTeamId: string;
   myAvatarUrl?: string;
+  seasonPicker?: React.ReactNode;
 }) {
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<Sort>({ column: "Date", descending: true });
@@ -61,20 +75,27 @@ export function DashboardResults({
   const results = visibleResults(matches, query, sort);
   return (
     <section aria-label="Played matches" className="@container mx-auto w-full max-w-[44rem]">
-      <div className="relative mb-2 w-full max-w-xs">
-        <Search
-          aria-hidden="true"
-          className="pointer-events-none absolute top-2.5 left-3 size-4 text-slate-400"
-        />
-        <Input
-          type="search"
-          aria-label="Search team names"
-          placeholder="Search team names"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          className="border-slate-600 pl-9 text-slate-100"
-        />
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <div className="relative min-w-0 flex-1 max-w-xs">
+          <Search
+            aria-hidden="true"
+            className="pointer-events-none absolute top-2.5 left-3 size-4 text-slate-400"
+          />
+          <Input
+            aria-description="Enter all or part of a home or away team’s name to filter the results."
+            type="search"
+            aria-label="Search team names"
+            placeholder="Search team names"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            className="border-slate-600 pl-9 text-slate-100"
+          />
+        </div>
+        {seasonPicker}
       </div>
+      {resultsState === "stale" && matches.length > 0 && (
+        <FloatingNotice message="Showing confirmed results. The latest scores could not be verified." />
+      )}
       <table
         className="w-full table-fixed whitespace-nowrap text-[clamp(0.625rem,4cqi,0.75rem)] @sm:text-sm"
         aria-label="Played matches"
@@ -92,6 +113,7 @@ export function DashboardResults({
               const active = column === sort.column;
               const button = (
                 <button
+                  aria-description={sortHints[column]}
                   type="button"
                   onClick={(event) => {
                     if (column === "Type") {
@@ -160,7 +182,13 @@ export function DashboardResults({
                 className="border-t border-slate-700 py-4 text-center whitespace-normal"
                 role="status"
               >
-                No matches found for this team.
+                {!matches.length && resultsState !== "ready"
+                  ? resultsState === "stale"
+                    ? "Results could not be verified."
+                    : "Checking results…"
+                  : query.trim()
+                    ? "No matches found for this team."
+                    : "There are no match results yet."}
               </td>
             </tr>
           )}

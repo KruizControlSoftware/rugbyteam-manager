@@ -1,6 +1,6 @@
 import { getGmtWeekStartDate } from "@rugbyteam-manager/schemas";
 import { hasChallengeOpponent } from "../shared/challenge-rankings";
-import { listGlobalRankings } from "../shared/list-global-rankings";
+import { listPages } from "../shared/list-all-pages";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -71,16 +71,58 @@ export const handler = (async (event: {
   ) {
     return hidden;
   }
-  const rankings = await listGlobalRankings(client);
-
-  if (!rankings.some((team) => team.teamId !== managerProfileId)) {
-    return hidden;
+  // Only the first available opponent is needed for each menu action.
+  // Read the ranking in ascending order, so the owner's row ends the
+  // search for higher-ranked clubs even when none of those clubs can play.
+  const sunday = now.getUTCDay() === 0;
+  let hasOtherHumans = false;
+  let hasHigherRankedHumans = false;
+  let busy: Set<string> | undefined;
+  const ranking = sunday
+    ? await client.models.GlobalRanking.get({ id: managerProfileId }, { selectionSet: ["ranking"] })
+    : undefined;
+  if (ranking?.errors?.length) {
+    throw new Error("Could not verify the current ranking.");
   }
-  const busy = await listUnavailableParticipants(client, now);
-  if (busy.has(managerProfileId)) {
-    return hidden;
+  const currentRanking = ranking?.data?.ranking;
+  for await (const page of listPages(
+    (nextToken) =>
+      client.models.GlobalRanking.listGlobalRankingsByGlobalRankingPartition({
+        globalRankingPartition: "GLOBAL",
+        sortDirection: "ASC",
+        limit: 50,
+        nextToken,
+        selectionSet: ["teamId", "ranking"],
+      }),
+    "Could not load global rankings.",
+  )) {
+    const rivals = page.flatMap((row) =>
+      typeof row.teamId === "string" &&
+      row.teamId !== managerProfileId &&
+      typeof row.ranking === "number"
+        ? [{ teamId: row.teamId, ranking: row.ranking }]
+        : [],
+    );
+    if (rivals.length) {
+      busy ??= await listUnavailableParticipants(client, now);
+      if (busy.has(managerProfileId)) {
+        return hidden;
+      }
+      const available = rivals.filter((rival) => !busy?.has(rival.teamId));
+      hasOtherHumans ||= available.length > 0;
+      hasHigherRankedHumans =
+        typeof currentRanking === "number" &&
+        (await hasChallengeOpponent(client, currentRanking, available));
+    }
+    if (
+      hasOtherHumans &&
+      (hasHigherRankedHumans ||
+        typeof currentRanking !== "number" ||
+        page.some((row) => row.teamId === managerProfileId))
+    ) {
+      break;
+    }
   }
-  const currentRanking = rankings.find((entry) => entry.teamId === managerProfileId)?.ranking;
   let friendlyMatchCount = 0;
   if (profile.friendlyMatchGmtWeek === getGmtWeekStartDate(now)) {
     try {
@@ -111,15 +153,9 @@ export const handler = (async (event: {
       friendlyMatchCount = 5;
     }
   }
-  const otherRankings = rankings.filter(
-    (entry) => entry.teamId !== managerProfileId && !busy.has(entry.teamId),
-  );
   const result: MatchMenuAvailability = {
-    hasOtherHumans: otherRankings.length > 0,
-    hasHigherRankedHumans:
-      typeof currentRanking === "number" &&
-      now.getUTCDay() === 0 &&
-      (await hasChallengeOpponent(client, currentRanking, otherRankings)),
+    hasOtherHumans,
+    hasHigherRankedHumans,
     hasChallengeClaimToday:
       profile.dailyChallengeGmtDate === todayGmt && profile.dailyChallengeStatus === "claimed",
     hasChallengePlayedToday:

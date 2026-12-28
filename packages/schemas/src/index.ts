@@ -175,10 +175,14 @@ export type SupportedLanguage = z.infer<typeof SupportedLanguageSchema>;
 export type TeamOnboardingInput = z.infer<typeof TeamOnboardingSchema>;
 
 export * from "./player.ts";
+export * from "./opponent-player.ts";
 export * from "./match-lineup.ts";
+export { replacementOrder, matchReplacementPositions } from "./replacement-priorities.ts";
 export * from "./training.ts";
 export * from "./season.ts";
 export * from "./retention.ts";
 export * from "./daily-projection.ts";
 export * from "./kit.ts";
 export * from "./player-names.ts";
+
+export * from "./club-status.ts";

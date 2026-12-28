@@ -106,10 +106,14 @@ test("full time supersedes kick-off and requires both scores, including zero", a
   expect(d.announce(live.id, "completed")).toBe(false);
   expect(d.announce(live.id, "started")).toBe(false);
   d.observed([live]);
+  expect(d.checking()).toBe(true);
+  expect(d.behind()).toBe(false);
   await d.tick();
   d.observed([{ ...finished, homeScore: null }]);
   await d.tick();
   d.observed([finished]);
+  expect(d.checking()).toBe(false);
+  expect(d.behind()).toBe(false);
   await d.tick();
   expect(d.refresh).toHaveBeenCalledTimes(2);
 });
@@ -150,6 +154,8 @@ test("repeated identical pushes cannot extend the four-read limit", async () => 
     await d.tick(6000);
   }
   expect(d.refresh).toHaveBeenCalledTimes(4);
+  expect(d.checking()).toBe(false);
+  expect(d.behind()).toBe(true);
   expect(vi.getTimerCount()).toBe(0);
   d.announce(live.id, "completed");
   d.observed([live]);

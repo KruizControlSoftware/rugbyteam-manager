@@ -1,4 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
+import { VirtualPlayerSchema } from "@rugbyteam-manager/schemas";
 import type { ReactNode } from "react";
 import { expect, test, vi } from "vite-plus/test";
 import { classifyFailure, viewRecovery } from "../lib/recovery";
@@ -38,8 +39,8 @@ test.each([true, false])("offline lineup comparison, compatible squad %s", (comp
     compatible,
   };
   const players = new Map([
-    ["player-a", { name: "Aria" }],
-    ["player-b", { name: "Blake" }],
+    ["player-a", VirtualPlayerSchema.parse({ id: "player-a", name: "Aria" })],
+    ["player-b", VirtualPlayerSchema.parse({ id: "player-b", name: "Blake" })],
   ]);
   const html = renderToStaticMarkup(
     <OfflineDraftReview title="Matchday Lineup" review={review} resolve={vi.fn()}>

@@ -2,6 +2,11 @@ import { z } from "zod";
 
 // The placeholder engine runs four minutes from the actual server start.
 export const LIVE_MATCH_WINDOW_MS = 240_000;
+export const INSTRUCTION_COOLDOWN_MS = 15_000;
+
+export function instructionSecondsLeft(until: number, now: number) {
+  return Math.max(0, Math.ceil((until - now) / 1000));
+}
 
 export function matchCommandsOpen(started: number | null, now: number, finished: boolean) {
   return !finished && started !== null && now >= started && now < started + LIVE_MATCH_WINDOW_MS;

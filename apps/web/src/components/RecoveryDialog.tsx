@@ -42,6 +42,11 @@ export function RecoveryDialog({
         </DialogHeader>
         <DialogFooter>
           <Button
+            aria-description={
+              reload
+                ? "Reload this window to retrieve the latest data from the server before making further changes."
+                : "Try the interrupted action again once your internet connection has been restored."
+            }
             type="button"
             className="bg-sky-600 text-white hover:bg-sky-600"
             disabled={retrying}

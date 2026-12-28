@@ -8,6 +8,7 @@ const retryDelays = [1000, 4000, 15_000];
 export function watchDashboardMatches(
   changed: (event?: MatchChange) => void,
   failure: (error: Error, retry: () => void) => void,
+  interrupted?: () => void,
 ) {
   let generation = 0;
   let attempts = 0;
@@ -51,6 +52,7 @@ export function watchDashboardMatches(
       if (current !== generation) {
         return;
       }
+      interrupted?.();
       generation++;
       subscription?.unsubscribe();
       subscription = undefined;
@@ -80,7 +82,7 @@ export function watchDashboardMatches(
         if (subscription) {
           changed();
         }
-      });
+      }, interrupted);
       const listener = client.models.MatchLiveEvent.onCreate().subscribe({
         next: ({ eventType, matchId }) => {
           if (current !== generation) {

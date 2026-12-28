@@ -128,6 +128,7 @@ export function createChemistryDraft(club: ClubIdentity, raw: string | null, poo
     skills,
     invalid,
     submitted: Boolean(submitted),
+    submittedRevision: remote?.submitted ? remote.revision : undefined,
     restoreLocal: Boolean(restoreLocal),
     stage,
     flush: () => writer.flush(),

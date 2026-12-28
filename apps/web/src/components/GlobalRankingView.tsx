@@ -1,4 +1,5 @@
-import { useDashboardClub, useDashboardRevision } from "./DashboardRefresh";
+import { CriticalNotice } from "@/components/ui/notice";
+import { useDashboardClub, useDashboardRead, useDashboardRevision } from "./DashboardRefresh";
 import {
   clubScope,
   assertServiceResult,
@@ -26,6 +27,13 @@ const rankingListSchema = z.array(
   z.object({ teamName: z.string(), ranking: z.number().int(), delta: z.number().int() }),
 );
 type SortKey = "teamName" | "ranking" | "delta";
+const sortHints: Record<SortKey, string> = {
+  teamName: "Sort teams alphabetically by name. Click again to reverse the order.",
+  ranking: "Sort teams by their global rank. Click again to reverse the order.",
+  delta:
+    "Sort teams by how many places they’ve gained or lost in the global ranking. Click again to reverse the order.",
+};
+
 const PAGE_SIZE = 25;
 
 const rankingPageSchema = z.object({ rows: rankingListSchema, pageCount: z.int().positive() });
@@ -36,6 +44,7 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
   const refreshedChallenge = useRef<string | undefined>(undefined);
   const [results, setResults] = useState<z.infer<typeof rankingPayload>>([]);
   const revision = useDashboardRevision();
+  const beginRead = useDashboardRead();
   const scope = clubScope(useDashboardClub());
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<SortKey>("ranking");
@@ -55,7 +64,11 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
     let active = true;
     const { prefix, key } = rankingCache(scope, new Date());
     const first = requestedPage === 0 && !byDelta && !descending;
-    async function load() {
+    async function load(retrying = false) {
+      const relevant = beginRead(() => active, retrying);
+      if (!relevant()) {
+        return;
+      }
       setLoading(true);
       setError(null);
       try {
@@ -64,7 +77,7 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
         let result = Array.isArray(cached) || first ? cached : undefined;
         if (!result) {
           const client = await loadAmplifyDataClient();
-          if (!active) {
+          if (!relevant()) {
             return;
           }
           const { data, errors } = await client.queries.getOrderedGlobalRanking(
@@ -75,7 +88,7 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
             "Could not load team rankings.",
             data !== undefined && data !== null,
           );
-          if (!active) {
+          if (!relevant()) {
             return;
           }
           result = rankingPayload.parse(typeof data === "string" ? JSON.parse(data) : data);
@@ -86,7 +99,7 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
             writeManagerCache(key, result);
           }
         }
-        if (active) {
+        if (relevant()) {
           refreshedChallenge.current = challenge;
           setResults(result);
           if (
@@ -98,11 +111,11 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
           }
         }
       } catch (error_) {
-        if (active && !recover(error_, load)) {
+        if (relevant() && !recover(error_, () => load(true))) {
           setError(error_ instanceof Error ? error_.message : "Could not load team rankings.");
         }
       } finally {
-        if (active) {
+        if (relevant()) {
           setLoading(false);
         }
       }
@@ -111,7 +124,7 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
     return () => {
       active = false;
     };
-  }, [scope, recover, revision, requestedPage, byDelta, descending, challenge]);
+  }, [scope, recover, revision, requestedPage, byDelta, descending, challenge, beginRead]);
 
   const { podium, pageRows } = useMemo(() => {
     const rows = Array.isArray(results) ? results : results.rows;
@@ -160,12 +173,14 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
 
   return (
     <section className="space-y-section" aria-label="Global team ranking">
+      {error && <CriticalNotice message={error} />}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h2 className="text-xl font-semibold">Global ranking</h2>
           <p className="text-sm text-slate-300">Search teams or sort by any column.</p>
         </div>
         <Input
+          aria-description="Search by team name, global rank or change in rank. The top three teams stay visible."
           aria-label="Search team rankings"
           className="w-full border-slate-600 bg-slate-950 text-slate-100 placeholder:text-slate-400 sm:max-w-xs"
           placeholder="Search team, ranking, or delta"
@@ -208,11 +223,7 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
 
       {loading ? (
         <p className="py-8 text-center text-sm text-slate-300">Loading rankings…</p>
-      ) : error ? (
-        <Card className="border-slate-700 bg-card-deep text-slate-100">
-          <CardContent className="p-5 text-sm text-rose-300">{error}</CardContent>
-        </Card>
-      ) : (
+      ) : error ? null : (
         <>
           <div className="min-w-0 rounded-md border">
             <Table>
@@ -221,6 +232,7 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
                   {(["teamName", "ranking", "delta"] as const).map((key) => (
                     <TableHead key={key} className="text-blue-100">
                       <button
+                        aria-description={sortHints[key]}
                         type="button"
                         className="font-semibold hover:underline"
                         onClick={() => chooseSort(key)}
@@ -265,6 +277,7 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
             </p>
             <div className="flex gap-2">
               <Button
+                aria-description="Show the previous page of teams in the global ranking."
                 variant="outline"
                 disabled={page === 0}
                 onClick={() => setPage((value) => Math.max(0, value - 1))}
@@ -272,6 +285,7 @@ export function GlobalRankingView({ completedId }: { completedId?: string }) {
                 Previous
               </Button>
               <Button
+                aria-description="Show the next page of teams in the global ranking."
                 variant="outline"
                 disabled={page + 1 >= pageCount}
                 onClick={() => setPage((value) => Math.min(pageCount - 1, value + 1))}

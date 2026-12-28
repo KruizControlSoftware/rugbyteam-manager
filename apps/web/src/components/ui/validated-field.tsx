@@ -1,5 +1,6 @@
 import { cloneElement, useEffect, useId, useRef, useState } from "react";
 import type { AriaAttributes, ReactElement } from "react";
+import { useTooltipDelay } from "./tooltip";
 
 type ValidatedFieldProps = {
   children: ReactElement<AriaAttributes>;
@@ -34,7 +35,11 @@ export function ValidatedField({ children, message, attempt = 0, errorId }: Vali
   const id = errorId ?? generatedId;
   const field = useRef<HTMLDivElement>(null);
   const [visit, setVisit] = useState(0);
-  const showError = message ? () => setVisit((previous) => previous + 1) : undefined;
+  const hover = useTooltipDelay(!!message);
+  function showError() {
+    hover.cancel();
+    setVisit((previous) => previous + 1);
+  }
   // Wait for submit validation to finish rendering. Typing and hovering must never scroll.
   useEffect(() => {
     if (!attempt) {
@@ -54,9 +59,10 @@ export function ValidatedField({ children, message, attempt = 0, errorId }: Vali
       ref={field}
       data-field-error={message ? "" : undefined}
       className="relative min-w-0 scroll-mt-24"
-      onFocusCapture={showError}
-      onPointerDown={showError}
-      onPointerEnter={showError}
+      onFocusCapture={message ? showError : undefined}
+      onPointerDown={message ? showError : undefined}
+      onPointerEnter={() => hover.schedule(showError)}
+      onPointerLeave={hover.cancel}
     >
       {message
         ? cloneElement(children, {

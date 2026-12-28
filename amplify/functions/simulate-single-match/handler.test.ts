@@ -7,7 +7,12 @@ import type {
   UpdateItemCommand,
 } from "@aws-sdk/client-dynamodb";
 import type { InvokeCommand } from "@aws-sdk/client-lambda";
-import { generateBotRosterFromHumanBounds } from "@rugbyteam-manager/schemas";
+import {
+  calculatePlayerQuality,
+  generateBotRosterFromHumanBounds,
+  PRIORITY_ATTRIBUTE_KEYS,
+  VirtualPlayerSchema,
+} from "@rugbyteam-manager/schemas";
 import { z } from "zod";
 import { handler } from "./handler";
 import { handler as submit } from "../submit-match-command/handler";
@@ -847,8 +852,12 @@ test.each(["prompt", "delayed", "lost"])(
       expect(input.TransactItems?.[1].Update).toMatchObject({
         TableName: "sessions",
         Key: { id: { S: fixture.id } },
-        UpdateExpression: "SET #bytes = #bytes - :cost ADD acceptedCommandIds :receipt",
-        ExpressionAttributeNames: { "#bytes": "homeCommandBytesLeft" },
+        UpdateExpression:
+          "SET #bytes = #bytes - :cost, #last = :now ADD acceptedCommandIds :receipt",
+        ExpressionAttributeNames: {
+          "#bytes": "homeCommandBytesLeft",
+          "#last": "homeInstructionAt",
+        },
         ConditionExpression: expect.stringMatching(
           /attribute_not_exists\(commandsClosed\).*#bytes >= :cost/,
         ),
@@ -1531,6 +1540,58 @@ const substitution = (ms: number, outPlayerId: string, inPlayerId: string) => ({
   ...command("swap-" + ms, true, ms),
   commandType: "replacement",
   payload: JSON.stringify({ outPlayerId, inPlayerId }),
+});
+
+test("a live swap changes Quality by role and restores the outgoing player's own template", async () => {
+  db.players.mockImplementation(({ managerProfileId }: { managerProfileId: string }) => ({
+    data: humanRoster(managerProfileId).map((player) => ({
+      ...player,
+      ...Object.fromEntries(PRIORITY_ATTRIBUTE_KEYS.map((key) => [key, 0])),
+      templatePosition: 1,
+      strength: 100,
+      tackling: 100,
+      rucking: 100,
+      discipline: 100,
+    })),
+  }));
+  db.lineup.mockImplementation(async (keys) =>
+    lineupRead(keys, new Map(keys.slice(1, 26).map((id, i) => [id, i + 1]))),
+  );
+  const result = startLiveMatch();
+  await vi.advanceTimersByTimeAsync(500);
+  const [stream] = db.subscribe.mock.calls[0];
+  stream.next({ data: { onUpdateMatchCommand: substitution(200, "home-11", "home-16") } });
+  await vi.advanceTimersByTimeAsync(239_500);
+  await expect(result).resolves.toMatchObject({ status: "completed" });
+
+  const snapshot = z.object({
+    teams: z.array(
+      z.object({
+        players: z.array(
+          z.object({
+            playerId: z.string(),
+            lineupSlot: z.number().nullable(),
+            attributes: VirtualPlayerSchema.in.omit({ id: true, name: true }),
+          }),
+        ),
+      }),
+    ),
+  });
+  function quality(raw: unknown, id: string) {
+    const [home] = snapshot.parse(typeof raw === "string" ? JSON.parse(raw) : raw).teams;
+    const player = home.players.find((p) => p.playerId === id);
+    if (!player) {
+      throw new Error("Missing match player");
+    }
+    expect(player.attributes.templatePosition).toBe(1);
+    return calculatePlayerQuality(player);
+  }
+  const before = db.create.mock.calls[0][0].initialStateJson;
+  const after = db.update.mock.calls.at(-1)?.[0].currentStateJson;
+  expect(quality(before, "home-11")).toBe(22);
+  expect(quality(before, "home-16")).toBe(80);
+  expect(quality(after, "home-11")).toBe(80);
+  expect(quality(after, "home-16")).toBe(22);
 });
 
 test("a late substitution restores the correct order for two dependent player swaps", async () => {
@@ -2376,6 +2437,7 @@ test("a winning challenger moves up and both deltas and the settlement marker co
     ["away", "3", "8", "-5"],
   ]);
   expect(writes[2].Update?.ConditionExpression).toContain("attribute_not_exists(#settledAt)");
+  expect(writes[2].Update?.ExpressionAttributeValues?.[":homeDelta"].N).toBe("5");
 });
 test.each([
   [3, 8, true],

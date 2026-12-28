@@ -1,3 +1,9 @@
+import {
+  byCreationOrder,
+  PositionGroupSchema,
+  VirtualPlayerSchema,
+  INITIAL_PLAYER_MORALE,
+} from "@rugbyteam-manager/schemas";
 import { onboardingPath } from "@/lib/onboarding-progress";
 import { cleanEstablishedClubCache } from "@/lib/manager-data";
 import { redirect } from "@tanstack/react-router";
@@ -103,4 +109,40 @@ export async function loadOnboardingPlayers(
     }
   }
   throw new Error("The squad is saved. Reload to display the complete squad.");
+}
+
+// Both onboarding editors must see the same players in creation order.
+export function onboardingPlayers(clubPlayers: Awaited<ReturnType<typeof loadOnboardingPlayers>>) {
+  // Indexed reads have no guaranteed creation order. Keep review numbers stable.
+  clubPlayers.sort(byCreationOrder);
+  return clubPlayers.map((p) => {
+    const parsedGroup = PositionGroupSchema.safeParse(p.positionGroup);
+    return VirtualPlayerSchema.parse({
+      id: String(p.id),
+      name: String(p.name),
+      status: p.status === "youth" ? "youth" : "active",
+      positionGroup: parsedGroup.success ? parsedGroup.data : "Front Row",
+      templateApplied: typeof p.templateApplied === "boolean" ? p.templateApplied : null,
+      templatePosition: typeof p.templatePosition === "number" ? p.templatePosition : null,
+      lineupSlot: typeof p.lineupSlot === "number" ? p.lineupSlot : null,
+      age: Number(p.age ?? 18),
+      constitution: Number(p.constitution ?? 60),
+      height: Number(p.height ?? 0),
+      strength: Number(p.strength ?? 40),
+      speed: Number(p.speed ?? 40),
+      agility: Number(p.agility ?? 40),
+      stamina: Number(p.stamina ?? 50),
+      handling: Number(p.handling ?? 30),
+      tackling: Number(p.tackling ?? 30),
+      rucking: Number(p.rucking ?? 30),
+      kicking: Number(p.kicking ?? 20),
+      vision: Number(p.vision ?? 20),
+      composure: Number(p.composure ?? 20),
+      discipline: Number(p.discipline ?? 20),
+      aggression: Number(p.aggression ?? 75),
+      energy: Number(p.energy ?? 100),
+      morale: Number(p.morale ?? INITIAL_PLAYER_MORALE),
+      availableTrainingPoints: Number(p.availableTrainingPoints ?? 0),
+    });
+  });
 }

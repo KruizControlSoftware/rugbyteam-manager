@@ -20,16 +20,9 @@ test.each([15, 20, 25])("a complete, unchanged side of %i does not need publishi
   expect(lineupToPublish(lineup, firstPublication)).toHaveLength(size);
 });
 
-test("a bench or starter swap enables publication only until undone", () => {
+test("sorting a legacy bench does not enable publication, changing a starter does", () => {
   const { players, lineup } = publishedSide();
   const bench = lineup.replacementIds;
-  [bench[0], bench[1]] = [bench[1], bench[0]];
-  const changed = lineupToPublish(lineup, players);
-  expect(changed).toHaveLength(25);
-  expect(changed?.slice(15, 17)).toEqual([
-    { playerId: "player-17", lineupSlot: 16, previousSlot: 17 },
-    { playerId: "player-16", lineupSlot: 17, previousSlot: 16 },
-  ]);
   [bench[0], bench[1]] = [bench[1], bench[0]];
   expect(lineupToPublish(lineup, players)).toBeNull();
   const { starters } = lineup;

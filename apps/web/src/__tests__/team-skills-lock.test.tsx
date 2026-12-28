@@ -1,4 +1,4 @@
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderWithTooltips } from "./render-with-tooltips";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { INITIAL_TEAM_SKILLS } from "../lib/chemistry-draft";
 import { Route } from "../routes/_authenticated/onboarding-chemistry";
@@ -14,11 +14,18 @@ afterEach(() => {
 
 function renderSkills(savedDraft: string | null) {
   vi.spyOn(Route, "useLoaderData").mockReturnValue({
-    profile: { id: "fixture", createdAt: "2026-01-01T10:00:00.000Z", teamName: "Test", savedDraft },
+    profile: {
+      id: "fixture",
+      createdAt: "2026-01-01T10:00:00.000Z",
+      teamName: "Test",
+      savedDraft,
+      lineupDraft: null,
+    },
+    players: [],
     pooledPoints: 15,
   });
   const Skills = Route.options.component!;
-  return renderToStaticMarkup(<Skills />);
+  return renderWithTooltips(<Skills />);
 }
 
 test("the first lock opens a dialog and an invalid draft cannot open it", () => {
@@ -39,6 +46,6 @@ test("an already submitted allocation can resume setup without a second lock", (
       submitted: true,
     }),
   );
-  expect(html).toContain(">Retry Setup</button>");
+  expect(html).not.toContain("Retry Setup");
   expect(html).not.toContain("Lock Skills &amp; Proceed");
 });

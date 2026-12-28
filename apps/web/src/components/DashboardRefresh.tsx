@@ -35,7 +35,16 @@ export function useDashboardEditors() {
   }
   return drafts;
 }
-const Writes = createContext<() => () => void>(() => () => {});
+const DashboardAccess = createContext<
+  Pick<ReturnType<typeof createDashboardResume>, "beginRead" | "beginWrite">
+>({
+  beginRead: (active = () => true) => active,
+  beginWrite: (): (() => void) => () => {},
+});
+
+export function useDashboardRead() {
+  return useContext(DashboardAccess).beginRead;
+}
 
 const LineupSave = createContext<{
   publication: ReturnType<typeof createLineupPublication>;
@@ -112,9 +121,33 @@ export function useAnnouncedMatches() {
 // Use busy for pending edits. For an async save, hold the returned guard
 // through its finally block even when the initiating panel unmounts.
 export function useDashboardWrite(busy = false) {
-  const beginWrite = useContext(Writes);
+  const { beginWrite } = useContext(DashboardAccess);
   useLayoutEffect(() => (busy ? beginWrite() : undefined), [busy, beginWrite]);
   return beginWrite;
+}
+
+// The final onboarding modal needs the private editor and publication guards,
+// without starting dashboard refreshes, match listeners or rollover timers.
+export function OnboardingLineupProvider({
+  club,
+  children,
+}: {
+  club: ClubIdentity;
+  children: ReactNode;
+}) {
+  const recover = useRecovery();
+  const [editors] = useState(() => ({
+    fields: new Map<string, CachedDraft>(),
+    version: Symbol(),
+    recover,
+  }));
+  return (
+    <DashboardClub.Provider value={club}>
+      <Drafts.Provider value={editors}>
+        <DashboardSaveProvider>{children}</DashboardSaveProvider>
+      </Drafts.Provider>
+    </DashboardClub.Provider>
+  );
 }
 
 export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubIdentity }>({
@@ -178,7 +211,7 @@ export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubId
     });
   }, [announcements, baseline, read, recover, resume, rollover]);
   return (
-    <Writes.Provider value={resume.beginWrite}>
+    <DashboardAccess.Provider value={resume}>
       <Revision.Provider value={revision}>
         <DashboardClub.Provider value={editors.active.profile}>
           <Drafts.Provider value={editors}>
@@ -192,6 +225,6 @@ export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubId
           </Drafts.Provider>
         </DashboardClub.Provider>
       </Revision.Provider>
-    </Writes.Provider>
+    </DashboardAccess.Provider>
   );
 }

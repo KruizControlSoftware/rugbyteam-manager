@@ -1,3 +1,4 @@
+import { CriticalNotice, FloatingNotice } from "@/components/ui/notice";
 import { assertServiceResult } from "@/lib/manager-data";
 import { useDashboardRevision, useDashboardSave, useDashboardWrite } from "./DashboardRefresh";
 import { useRecovery } from "@/components/RecoveryProvider";
@@ -15,6 +16,9 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { OpponentRatingsSchema } from "@rugbyteam-manager/schemas";
+import { OpponentName, PlayerTooltip } from "./SquadPlayerAttributes";
+import { OpponentResults, ClaimedOpponentResults, opponentResultsSchema } from "./OpponentResults";
 
 const teamsPayloadSchema = z.object({
   kind: z.literal("teams"),
@@ -22,6 +26,7 @@ const teamsPayloadSchema = z.object({
 });
 const previewPayloadSchema = z.object({
   kind: z.literal("preview"),
+  previousResults: opponentResultsSchema.optional(),
   matchId: z.string().optional(),
   opponentTeamId: z.string().optional(),
   teamName: z.string(),
@@ -29,7 +34,12 @@ const previewPayloadSchema = z.object({
   ranking: z.number().int().optional(),
   botControlled: z.boolean().optional(),
   lineup: z.array(
-    z.object({ name: z.string(), position: z.string(), lineupSlot: z.number().int() }),
+    z.object({
+      name: z.string(),
+      position: z.string(),
+      lineupSlot: z.number().int(),
+      ratings: OpponentRatingsSchema.optional(),
+    }),
   ),
 });
 const claimPayloadSchema = previewPayloadSchema.extend({
@@ -80,6 +90,37 @@ export type OpponentPreview = TeamPreview & {
   friendlyMatchesRemaining?: number;
 };
 export type OpponentMode = "friendly" | "challenge";
+
+export function OpponentLineupPlayer({ player }: { player: TeamPreview["lineup"][number] }) {
+  const preview = player.ratings ? { name: player.name, ratings: player.ratings } : undefined;
+  const classes =
+    "grid w-full min-w-0 grid-cols-[2rem_minmax(0,1fr)_auto] items-center gap-2 rounded-md border border-slate-800 bg-slate-900 px-3 py-2 text-left text-sm";
+  const content = (
+    <>
+      <span className="font-mono text-xs text-slate-500">
+        {String(player.lineupSlot).padStart(2, "0")}
+      </span>
+      {preview ? (
+        <OpponentName player={preview} compact />
+      ) : (
+        <span className="truncate">{player.name}</span>
+      )}
+      <span className="text-xs text-slate-400">{player.position}</span>
+    </>
+  );
+  return preview ? (
+    <PlayerTooltip player={preview}>
+      <button
+        type="button"
+        className={`${classes} hover:border-slate-600 focus-visible:outline-sky-300`}
+      >
+        {content}
+      </button>
+    </PlayerTooltip>
+  ) : (
+    <div className={classes}>{content}</div>
+  );
+}
 
 function parseResponse<T>(value: unknown, schema: z.ZodType<T>, message: string): T {
   let payload = value;
@@ -347,13 +388,19 @@ export function MatchOpponentFlow({
   const pageTeams = visibleTeams.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
 
   async function selectTeam(team: TeamOption) {
+    if (!isActiveRef.current) {
+      return;
+    }
     setLoadingRanking(team.ranking);
     setError(null);
     setPreview(null);
     try {
-      setPreview(await readPreview(managerProfileId, mode, team));
+      const selected = await readPreview(managerProfileId, mode, team);
+      if (isActiveRef.current) {
+        setPreview(selected);
+      }
     } catch (error_) {
-      if (recover(error_, () => selectTeam(team))) {
+      if (!isActiveRef.current || recover(error_, () => selectTeam(team))) {
         return;
       }
       setError(error_ instanceof Error ? error_.message : "Could not load team details.");
@@ -481,7 +528,12 @@ export function MatchOpponentFlow({
         }
       }}
     >
-      <DialogContent className="flex h-[100dvh] max-h-[100dvh] w-screen max-w-none flex-col gap-0 overflow-hidden rounded-none border-slate-700 bg-slate-950 p-0 text-slate-100 sm:h-[min(90dvh,52rem)] sm:max-h-[90dvh] sm:w-[min(100%-2rem,58rem)] sm:rounded-xl">
+      <DialogContent className="flex h-[100dvh] max-h-[100dvh] w-screen max-w-none flex-col gap-0 overflow-hidden rounded-none border-slate-700 bg-slate-950 p-0 text-slate-100 sm:h-[min(90dvh,52rem)] sm:max-h-[90dvh] sm:w-[calc(100%-2rem)] sm:max-w-[58rem] sm:rounded-xl">
+        {error && !preview && !teams.length && !loadingTeams ? (
+          <CriticalNotice message={error} />
+        ) : (
+          error && <FloatingNotice message={error} onDismiss={() => setError(null)} />
+        )}
         {preview ? (
           <>
             <DialogHeader className="shrink-0 border-b border-slate-800 p-4 pr-14 sm:p-6">
@@ -497,22 +549,30 @@ export function MatchOpponentFlow({
               </DialogDescription>
             </DialogHeader>
             <div className="min-h-0 flex-1 overflow-y-auto px-4 pt-section pb-4 sm:px-6 sm:pb-6">
+              {preview.matchId ? (
+                <ClaimedOpponentResults
+                  key={preview.matchId}
+                  managerProfileId={managerProfileId}
+                  mode={mode}
+                  matchId={preview.matchId}
+                />
+              ) : (
+                <OpponentResults key={preview.ranking} results={preview.previousResults} />
+              )}
               <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
                 <h3 className="font-semibold">Team lineup</h3>
-                <p className="text-xs text-slate-400">15 starters · 10 replacements</p>
+                {preview.lineup.length > 0 && (
+                  <p className="text-xs text-slate-400">
+                    {preview.lineup.filter((member) => member.lineupSlot <= 15).length} starters ·{" "}
+                    {preview.lineup.filter((member) => member.lineupSlot > 15).length} replacements
+                  </p>
+                )}
               </div>
               {preview.lineup.length ? (
                 <ol className="grid gap-1.5 sm:grid-cols-2">
                   {preview.lineup.map((player) => (
-                    <li
-                      key={player.lineupSlot}
-                      className="grid grid-cols-[2rem_minmax(0,1fr)_auto] items-center gap-2 rounded-md border border-slate-800 bg-slate-900 px-3 py-2 text-sm"
-                    >
-                      <span className="font-mono text-xs text-slate-500">
-                        {String(player.lineupSlot).padStart(2, "0")}
-                      </span>
-                      <span className="truncate font-medium">{player.name}</span>
-                      <span className="text-xs text-slate-400">{player.position}</span>
+                    <li key={player.lineupSlot} className="min-w-0">
+                      <OpponentLineupPlayer player={player} />
                     </li>
                   ))}
                 </ol>
@@ -522,16 +582,25 @@ export function MatchOpponentFlow({
                 </p>
               )}
             </div>
-            {error && (
-              <p role="alert" className="px-4 pb-2 text-sm text-red-400 sm:px-6">
-                {error}
-              </p>
-            )}
             <DialogFooter className="shrink-0 border-t border-slate-800 p-4 sm:p-6">
-              <Button variant="outline" disabled={startingMatch} onClick={() => setPreview(null)}>
+              <Button
+                aria-description="Close this team’s preview and return to the list of available opponents."
+                variant="outline"
+                disabled={startingMatch}
+                onClick={() => setPreview(null)}
+              >
                 Cancel
               </Button>
               <Button
+                aria-description={
+                  preview.challengeStatus === "played"
+                    ? "You’ve already completed your Challenge match for today."
+                    : preview.challengeStatus === "claimed"
+                      ? "Return to the Challenge match already in progress against this team."
+                      : mode === "challenge"
+                        ? "Start a Challenge match against this team. If you win, your clubs swap places in the global ranking."
+                        : "Start a friendly match against this team. The result won’t affect your Championship standings or global ranking."
+                }
                 disabled={loadingTeams || startingMatch || preview.challengeStatus === "played"}
                 onClick={() => void confirmOpponent()}
               >
@@ -559,6 +628,7 @@ export function MatchOpponentFlow({
             </DialogHeader>
             <div className="flex shrink-0 flex-col gap-3 px-4 pt-section pb-4 sm:flex-row sm:items-center sm:px-6 sm:pb-6">
               <Input
+                aria-description="Enter all or part of a team’s name to filter the list of available opponents."
                 aria-label="Search team names"
                 placeholder="Search team names"
                 value={search}
@@ -570,6 +640,7 @@ export function MatchOpponentFlow({
               <label className="flex shrink-0 items-center gap-2 text-sm text-slate-300">
                 Sort by
                 <select
+                  aria-description="Sort available opponents by team name or global rank."
                   aria-label="Sort teams by"
                   className="h-10 rounded-md border border-slate-700 bg-slate-900 px-3"
                   value={sortMode}
@@ -586,11 +657,6 @@ export function MatchOpponentFlow({
                 </select>
               </label>
             </div>
-            {error && (
-              <p role="alert" className="px-4 pb-2 text-sm text-red-400 sm:px-6">
-                {error}
-              </p>
-            )}
             <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 sm:px-6">
               {loadingTeams ? (
                 <p className="py-10 text-center text-sm text-slate-400">Loading teams…</p>
@@ -599,6 +665,7 @@ export function MatchOpponentFlow({
                   {pageTeams.map((team) => (
                     <li key={team.ranking}>
                       <button
+                        aria-description="Preview this team’s lineup and previous results before deciding whether to play."
                         type="button"
                         className="flex min-h-12 w-full items-center justify-between gap-3 px-3 py-2 text-left text-sm hover:bg-slate-900 disabled:opacity-50"
                         disabled={loadingRanking !== null}
@@ -628,6 +695,7 @@ export function MatchOpponentFlow({
               </span>
               <div className="flex gap-2">
                 <Button
+                  aria-description="Show the previous page of available opponents."
                   variant="outline"
                   disabled={page === 0}
                   onClick={() => setPage((value) => Math.max(0, value - 1))}
@@ -635,6 +703,7 @@ export function MatchOpponentFlow({
                   Previous
                 </Button>
                 <Button
+                  aria-description="Show the next page of available opponents."
                   variant="outline"
                   disabled={page + 1 >= pageCount}
                   onClick={() => setPage((value) => Math.min(pageCount - 1, value + 1))}

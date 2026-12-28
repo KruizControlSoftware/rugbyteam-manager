@@ -14,6 +14,7 @@ import {
 import { Label } from "./ui/label";
 
 export function OnboardingLockDialog({
+  hints,
   triggerLabel,
   className,
   disabled,
@@ -21,6 +22,7 @@ export function OnboardingLockDialog({
   onLock,
   children,
 }: {
+  hints: { trigger: string; acknowledgement: string; cancel: string; confirm: string };
   triggerLabel: string;
   className: string;
   disabled: boolean;
@@ -43,7 +45,12 @@ export function OnboardingLockDialog({
   return (
     <Dialog open={state !== "closed"} onOpenChange={(open) => setState(open ? "open" : "closed")}>
       <DialogTrigger asChild>
-        <Button type="button" disabled={disabled} className={className}>
+        <Button
+          aria-description={hints.trigger}
+          type="button"
+          disabled={disabled}
+          className={className}
+        >
           {triggerLabel}
         </Button>
       </DialogTrigger>
@@ -63,6 +70,7 @@ export function OnboardingLockDialog({
         </DialogHeader>
         <Label className="cursor-pointer items-start gap-3 rounded-lg border border-slate-700 bg-slate-950/60 p-3 leading-5">
           <input
+            aria-description={hints.acknowledgement}
             type="checkbox"
             className="size-5 shrink-0 cursor-pointer accent-sky-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-300"
             checked={state === "checked"}
@@ -73,6 +81,7 @@ export function OnboardingLockDialog({
         <DialogFooter className="flex-col sm:flex-row">
           <DialogClose asChild>
             <Button
+              aria-description={hints.cancel}
               ref={cancelRef}
               type="button"
               className="bg-blue-600 text-white hover:bg-blue-600"
@@ -83,6 +92,7 @@ export function OnboardingLockDialog({
           <Button
             type="button"
             className="bg-red-700 text-white hover:bg-red-700 disabled:bg-slate-700 disabled:text-slate-300 disabled:opacity-100"
+            aria-description={hints.confirm}
             disabled={!canLock}
             onClick={confirm}
           >

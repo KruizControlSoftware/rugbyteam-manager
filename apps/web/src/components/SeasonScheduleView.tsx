@@ -1,14 +1,19 @@
+import { CriticalNotice, FloatingNotice } from "@/components/ui/notice";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 import { TableContainer } from "./ui/table";
 import { readSeasonView, seasonFixtures, standingsRefreshDelay } from "@/lib/season-view";
 import { useRecovery } from "@/components/RecoveryProvider";
-import { DashboardResults } from "./DashboardResults";
 import { MatchCalendar } from "./MatchCalendar";
 import { BotAvatar, TeamName } from "./BotAvatar";
 import { localDateTime, kickoffOptions, kickoffChangeDate, matchInstant } from "@/lib/local-time";
 import { useDayStart } from "@/lib/use-day-start";
 import { projectPendingKickoff } from "@/lib/fixture-kickoff";
-import { useDashboardClub, useFixtureRevision, useDashboardSave } from "./DashboardRefresh";
+import {
+  useDashboardClub,
+  useDashboardRead,
+  useFixtureRevision,
+  useDashboardSave,
+} from "./DashboardRefresh";
 import { clubScope, assertServiceResult } from "@/lib/manager-data";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
@@ -37,9 +42,8 @@ export interface ArchivedSeasonItem {
 }
 
 export interface SeasonScheduleViewProps {
-  displayMode: "schedule" | "leaderboard" | "home";
+  displayMode: "schedule" | "leaderboard";
   myTeamId: string;
-  myAvatarUrl?: string;
   currentDivision: number;
   seasonMonth: string;
   preferredMatchTimeGmt?: string;
@@ -57,7 +61,6 @@ export interface SeasonScheduleViewProps {
 export function SeasonScheduleView({
   displayMode,
   myTeamId,
-  myAvatarUrl,
   currentDivision,
   seasonMonth,
   preferredMatchTimeGmt = DEFAULT_MATCH_TIME_GMT,
@@ -91,6 +94,7 @@ export function SeasonScheduleView({
     pendingPreferredMatchTimeGmt || preferredMatchTimeGmt || DEFAULT_MATCH_TIME_GMT;
   const selectedTimeGmt = savingTime ?? persistedPreferredTime;
   const revision = useFixtureRevision();
+  const beginRead = useDashboardRead();
   const scope = clubScope(useDashboardClub());
 
   const todayGmt = useDayStart("GMT", displayMode === "schedule" && showKickoffTimeControl);
@@ -115,22 +119,33 @@ export function SeasonScheduleView({
     // Reload when the active preference rolls over to replace projected times. The loader is deliberately
     // not a dependency because it closes over this exact query identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queryKey, scope, revision, completedId]);
+  }, [queryKey, scope, revision, completedId, beginRead]);
 
-  async function loadSeasonView(requestId?: number, force = false, attempt = 0) {
-    const activeRequestId = requestId ?? loadRequestId.current;
+  async function loadSeasonView(
+    requestId = loadRequestId.current,
+    force = false,
+    attempt = 0,
+    retrying = false,
+  ) {
+    const active = () => requestId === loadRequestId.current;
+    const relevant = beginRead(active, retrying);
     if (!force && (viewLoaded || viewLoading)) {
       return;
     }
-    if (activeRequestId !== loadRequestId.current) {
+    if (!relevant()) {
       return;
     }
     clearTimeout(standingsTimer.current);
     setViewLoading(true);
     setViewError(null);
     try {
-      const record = await readSeasonView(myTeamId, seasonMonth, currentDivision);
-      if (activeRequestId !== loadRequestId.current) {
+      const record = await readSeasonView(
+        myTeamId,
+        seasonMonth,
+        currentDivision,
+        displayMode === "leaderboard" ? "standings" : "fixtures",
+      );
+      if (!relevant()) {
         return;
       }
       const loadedMatches = seasonFixtures(record);
@@ -152,8 +167,12 @@ export function SeasonScheduleView({
             )
           : undefined;
       if (delay !== undefined) {
+        // A scheduled follow-up belongs to this visit, even after a manual Retry.
+        const pending = beginRead(active);
         standingsTimer.current = setTimeout(() => {
-          void loadSeasonView(activeRequestId, true, attempt + 1);
+          if (pending()) {
+            void loadSeasonView(requestId, true, attempt + 1);
+          }
         }, delay);
       }
       // A division is written atomically, but its secondary index may briefly
@@ -189,14 +208,14 @@ export function SeasonScheduleView({
       );
       setLoadedQueryKey(queryKey);
     } catch (error) {
-      if (activeRequestId === loadRequestId.current) {
-        if (recover(error, () => loadSeasonView(activeRequestId, true))) {
+      if (relevant()) {
+        if (recover(error, () => loadSeasonView(requestId, true, 0, true))) {
           return;
         }
         setViewError(error instanceof Error ? error.message : "Could not load season data.");
       }
     } finally {
-      if (activeRequestId === loadRequestId.current) {
+      if (relevant()) {
         setViewLoading(false);
       }
     }
@@ -261,42 +280,12 @@ export function SeasonScheduleView({
     [viewArchives, selectedArchiveId],
   );
 
-  if (displayMode === "home") {
-    if (viewError) {
-      return (
-        <p role="alert">
-          Could not load match results.{" "}
-          <button type="button" className="underline" onClick={() => void loadSeasonView()}>
-            Retry
-          </button>
-        </p>
-      );
-    }
-    if (!viewLoaded) {
-      return <p role="status">Loading match results…</p>;
-    }
-    const results = myFixtures.filter(
-      (match) =>
-        match.status === "completed" &&
-        typeof match.homeScore === "number" &&
-        typeof match.awayScore === "number",
-    );
-    if (!results.length) {
-      return <p>There are no match results yet.</p>;
-    }
-    return <DashboardResults matches={results} myTeamId={myTeamId} myAvatarUrl={myAvatarUrl} />;
-  }
   const liveStandings =
     displayMode === "leaderboard" && viewLoaded
       ? [...viewStandings].sort((a, b) => a.rank - b.rank)
       : [];
   const feedback = viewError ? (
-    <p
-      role="alert"
-      className="rounded border border-rose-500/40 bg-rose-950/30 p-3 text-xs text-rose-300"
-    >
-      {viewError}
-    </p>
+    false
   ) : !viewLoaded ? (
     <p className="rounded-lg border border-slate-800 bg-card-deep p-4 text-xs text-slate-400">
       {viewLoading
@@ -306,6 +295,10 @@ export function SeasonScheduleView({
   ) : null;
   return (
     <section className="min-w-0 rounded-xl border border-slate-800 bg-card p-4 sm:p-6">
+      {viewError && <CriticalNotice message={viewError} />}
+      {kickoffError && (
+        <FloatingNotice message={kickoffError} onDismiss={() => setKickoffError(null)} />
+      )}
       <div className="mb-section flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold text-white">
@@ -323,6 +316,7 @@ export function SeasonScheduleView({
               Home Kick-Off (local time)
             </label>
             <select
+              aria-description="Choose your preferred kick-off time for home matches in your local time zone. Changes take effect on the date shown below."
               id="reviewKickoffTimeGmt"
               value={selectedTimeGmt}
               disabled={isSavingTime}
@@ -336,14 +330,13 @@ export function SeasonScheduleView({
               ))}
             </select>
             <span
-              className={`max-w-64 text-right text-[11px] ${kickoffError ? "text-rose-300" : pendingDate && !isSavingTime ? "text-amber-300" : "text-slate-400"}`}
+              className={`max-w-64 text-right text-[11px] ${pendingDate && !isSavingTime ? "text-amber-300" : "text-slate-400"}`}
             >
-              {kickoffError ??
-                (isSavingTime
-                  ? "Saving kickoff preference…"
-                  : pendingDate
-                    ? `Pending change applies ${localDateTime(pendingDate)}`
-                    : `Changes take effect on ${localDateTime(changeDate)}`)}
+              {isSavingTime
+                ? "Saving kickoff preference…"
+                : pendingDate
+                  ? `Pending change applies ${localDateTime(pendingDate)}`
+                  : `Changes take effect on ${localDateTime(changeDate)}`}
             </span>
           </div>
         )}
@@ -355,8 +348,18 @@ export function SeasonScheduleView({
       ) : (
         <Tabs defaultValue="current" onValueChange={() => void loadSeasonView()}>
           <TabsList aria-label="Standings by season">
-            <TabsTrigger value="current">Current Season</TabsTrigger>
-            <TabsTrigger value="archives">Past Seasons ({viewArchives.length})</TabsTrigger>
+            <TabsTrigger
+              aria-description="View the current standings in your Championship division."
+              value="current"
+            >
+              Current Season
+            </TabsTrigger>
+            <TabsTrigger
+              aria-description="Review the final standings in your Championship division for the past two seasons."
+              value="archives"
+            >
+              Past Seasons ({viewArchives.length})
+            </TabsTrigger>
           </TabsList>
           <TabsContent value="current">
             {feedback ?? (
@@ -366,7 +369,7 @@ export function SeasonScheduleView({
                 </h3>
                 {liveStandings.length === 0 ? (
                   <p className="rounded-lg border border-slate-800 bg-card-deep p-4 text-xs text-slate-400">
-                    There are no standings yet. Standings update after each Championship match.
+                    Still to be determined
                   </p>
                 ) : (
                   <>
@@ -499,6 +502,7 @@ export function SeasonScheduleView({
                       Archived Division:
                     </label>
                     <select
+                      aria-description="Choose a past season to see the final standings in the division your club played in that season."
                       id="archiveSeasonSelect"
                       value={selectedArchive?.id ?? ""}
                       onChange={(e) => setSelectedArchiveId(e.target.value)}

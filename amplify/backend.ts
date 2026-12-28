@@ -460,6 +460,8 @@ tableAccess(backend.submitMatchCommand, "MatchSession", ["UpdateItem"], {
       "acceptedCommandIds",
       "homeCommandBytesLeft",
       "awayCommandBytesLeft",
+      "homeInstructionAt",
+      "awayInstructionAt",
     ],
   },
   Null: { "dynamodb:Attributes": "false" },

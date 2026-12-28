@@ -1,5 +1,5 @@
 import { DashboardSaveProvider } from "../components/DashboardRefresh";
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderWithTooltips } from "./render-with-tooltips";
 import { expect, test } from "vite-plus/test";
 import {
   getAttunementLabel,
@@ -41,10 +41,11 @@ import {
 
 test("no season dialog flashes before a manager has a prior result", () => {
   expect(
-    renderToStaticMarkup(
+    renderWithTooltips(
       <SeasonReviewModal
         currentMonth="2026-12"
         previousDivision={1}
+        currentDivision={1}
         managerProfileId="me"
         onClose={() => undefined}
         onEnterNewSeason={() => undefined}
@@ -72,7 +73,7 @@ test("calendar weeks reset each month and advance on Mondays", () => {
 });
 
 test("the planner displays the calendar week independently of the stored schedule key", () => {
-  const html = renderToStaticMarkup(
+  const html = renderWithTooltips(
     <TooltipProvider>
       <DashboardSaveProvider>
         <WeeklyTrainingScheduler
@@ -137,7 +138,7 @@ test("a new roster orders by template then custom, keeps youth last, and respect
 });
 
 test("the roster has a help control, loyalty label and accessible synergy buttons", () => {
-  const html = renderToStaticMarkup(
+  const html = renderWithTooltips(
     <TooltipProvider>
       <SquadRosterTable
         players={[player("Test", 1), player("Bench", 2, "active", 16), player("Youth", 1, "youth")]}
@@ -168,7 +169,12 @@ test("the roster has a help control, loyalty label and accessible synergy button
   expect(html).toContain("Loyalty");
   expect(html).toContain(">Lacking</span>");
   expect(html).toContain("View synergy for Test");
-  expect(html).toMatch(/<button[^>]*\bno-underline\b[^>]*>Test<\/button>/);
+  const name = html.match(/<button[^>]*\bno-underline\b[^>]*>.*?<\/button>/s)?.[0];
+  expect(name).toContain(">Test</span>");
+  expect(name).toContain('data-slot="tooltip-trigger"');
+  expect(name).toContain("quality-stars");
+  expect(name).toMatch(/aria-label="Player Quality [1-5] of 5 stars"/);
+  expect(name).not.toContain("data-player-preview");
   expect(html).not.toMatch(/Manager Rapport|50\/100|Club Squad Roster \(|>Status</);
   for (const color of ["green", "blue", "orange"]) {
     expect(html).toContain("text-" + color + "-400");
@@ -192,18 +198,22 @@ test.each([
     for (const value of [min, max]) {
       const suffix = attribute === "energy" ? "%" : "";
       const props = { player: player("Lock", 4), value, attribute, suffix };
-      const number = renderToStaticMarkup(
+      const number = renderWithTooltips(
         <TooltipProvider>
           <RatingValue {...props} />
         </TooltipProvider>,
       );
-      const badge = renderToStaticMarkup(<RatingBadge value={value} attribute={attribute} />);
+      const badge = renderWithTooltips(<RatingBadge value={value} attribute={attribute} />);
       expect(number).toContain('data-slot="tooltip-trigger"');
       expect(number).toContain(`aria-label="${value}${suffix}, ${label}"`);
       expect(number).not.toContain("title=");
-      const preview = renderToStaticMarkup(<RatingValue {...props} inTooltip />);
+      const preview = renderWithTooltips(<RatingValue {...props} inTooltip />);
       expect(preview).toContain(`class="${color}">${label}</span>`);
-      expect(preview).toContain(`>${value}${suffix}</span>`);
+      if (attribute === "aggression") {
+        expect(preview).toContain(`>${value}</span>`);
+      } else {
+        expect(preview).not.toContain(`>${value}${suffix}</span>`);
+      }
       expect(preview).not.toMatch(/tooltip-trigger|title=|Crucial|Important|Niche/);
       expect(badge).toContain(`>${label}</span>`);
       expect(number).toContain(color);
@@ -248,7 +258,7 @@ test.each([
     for (const priority of [0, 1, 2, 3] as const) {
       const attribute = (["agility", "speed", "vision", "strength"] as const)[priority];
       const lock = player("Lock", 4);
-      const html = renderToStaticMarkup(
+      const html = renderWithTooltips(
         <TooltipProvider>
           <RatingValue value={value} attribute={attribute} player={lock} />
         </TooltipProvider>,
@@ -281,19 +291,20 @@ test.each([
   "standalone and preview %s ratings include the same template priority",
   (attribute, label, color) => {
     const lock = player("Lock", 4);
-    const heading = renderToStaticMarkup(
+    const heading = renderWithTooltips(
       <PriorityLabel columnWide priority={playerAttributePriority(lock, attribute)} />,
     );
     expect(heading).toContain(`${color}">All ${label}</span>`);
     const rating = <RatingValue player={lock} attribute={attribute} value={50} />;
-    const cell = renderToStaticMarkup(<TooltipProvider>{rating}</TooltipProvider>);
+    const cell = renderWithTooltips(<TooltipProvider>{rating}</TooltipProvider>);
     expect(cell).toContain(`aria-label="50, Lacking, ${label}"`);
     expect(cell).not.toContain("title=");
-    const preview = renderToStaticMarkup(
+    const preview = renderWithTooltips(
       <RatingValue player={lock} attribute={attribute} value={50} inTooltip />,
     );
     expect(preview).toContain(`${color}">${label}</span>`);
-    expect(preview).toContain('title="Lacking">50</span>');
+    expect(preview).toContain('aria-description="Lacking"');
+    expect(preview).toContain(">50</span>");
     expect(preview).not.toMatch(/[★☆]/);
   },
 );
@@ -302,11 +313,11 @@ test("custom attributes show Niche while unstarred and independent values have n
   const lock = player("Lock", 4);
   for (const attribute of ["agility", "constitution", "aggression", "energy", "morale"] as const) {
     expect(
-      renderToStaticMarkup(
+      renderWithTooltips(
         <PriorityLabel columnWide priority={playerAttributePriority(lock, attribute)} />,
       ),
     ).toBe("");
-    const html = renderToStaticMarkup(
+    const html = renderWithTooltips(
       <RatingValue player={lock} attribute={attribute} value={50} inTooltip />,
     );
     expect(html).not.toMatch(/Crucial|Important|Niche/);
@@ -315,7 +326,7 @@ test("custom attributes show Niche while unstarred and independent values have n
     { ...lock, templateApplied: false },
     { ...lock, templatePosition: null },
   ]) {
-    const html = renderToStaticMarkup(
+    const html = renderWithTooltips(
       <RatingValue player={custom} attribute="agility" value={50} inTooltip />,
     );
     expect(html).toContain('text-yellow-400">Niche</span>');
@@ -400,7 +411,7 @@ test("synergy colours follow the selected template for all positions, including 
 test("monochrome synergy badges retain the standard labels and four distinct neutral shades", () => {
   const shades = new Set<string>();
   for (const value of [0, 50, 60, 100]) {
-    const badge = renderToStaticMarkup(<RatingBadge value={value} monochrome />);
+    const badge = renderWithTooltips(<RatingBadge value={value} monochrome />);
     expect(badge).toContain(`>${getAttunementLabel(value)}</span>`);
     expect(badge).toMatch(/text-neutral-\d+ border-neutral-\d+ bg-neutral-\d+/);
     shades.add(badge.match(/text-neutral-\d+/)?.[0] ?? "");

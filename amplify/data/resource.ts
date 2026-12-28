@@ -558,9 +558,12 @@ const schema = a
         // Per-side storage remaining for receipts and checkpointed commands.
         homeCommandBytesLeft: a.integer(),
         awayCommandBytesLeft: a.integer(),
+        homeInstructionAt: a.string(),
+        awayInstructionAt: a.string(),
         engineLeaseToken: a.string(),
         engineLeaseUntilEpochSeconds: a.integer(),
         challengeRankingSettledAtIso: a.string(),
+        challengeHomeDelta: a.integer(),
         expiresAt: a.integer(),
       })
       .authorization((allow) => [allow.groups([BACKEND_ONLY_AUTH_GROUP])]),
@@ -646,6 +649,9 @@ const schema = a
         index(amplifyIndexField("seasonMonth"))
           .sortKeys([amplifyIndexField("division"), amplifyIndexField("competitionType")])
           .queryField("listMatchesBySeasonDivisionAndCompetition"),
+        index(amplifyIndexField("cupLevel"))
+          .sortKeys([amplifyIndexField("seasonMonth")])
+          .queryField("listMatchesByCupLevelAndSeason"),
         index(amplifyIndexField("homeTeamId"))
           .sortKeys([amplifyIndexField("matchDateGmt")])
           .queryField("listMatchesByHomeTeamAndDate"),
@@ -700,6 +706,7 @@ const schema = a
       .mutation()
       .arguments({
         submittedRevision: a.string().required(),
+        expectedLineupDraft: a.string().required(),
         managerProfileId: a.id().required(),
       })
       .returns(a.boolean())
@@ -734,6 +741,7 @@ const schema = a
         seasonMonth: a.string().required(),
         division: a.integer().required(),
         archiveSeasonMonth: a.string(),
+        purpose: a.string(),
       })
       .returns(a.json())
       .authorization((allow) => [allow.authenticated()])
@@ -772,6 +780,7 @@ const schema = a
       .arguments({
         managerProfileId: a.id().required(),
         mode: a.string().required(),
+        claimedMatchId: a.id(),
         ranking: a.integer(),
         expectedTeamName: a.string(),
       })

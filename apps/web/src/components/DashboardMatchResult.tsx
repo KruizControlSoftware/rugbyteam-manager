@@ -1,3 +1,4 @@
+import { TextHint } from "@/components/ui/tooltip";
 import { TeamName } from "./BotAvatar";
 import { useEffect, useRef, useState } from "react";
 import type { ScheduledMatchFixture } from "@rugbyteam-manager/schemas";
@@ -90,13 +91,15 @@ export function DashboardMatchResult({
   return (
     <tr ref={row} className="border-t border-slate-700 text-slate-100">
       <td className="text-left text-slate-300 tabular-nums">
-        <time dateTime={kickoff.toISOString()} title={date + " " + time}>
-          <span className="hidden @sm:inline">{date}</span>
-          <span className="@sm:hidden">
-            {kickoff.toLocaleDateString(undefined, { day: "2-digit", month: "2-digit" })}
-          </span>{" "}
-          {time}
-        </time>
+        <TextHint text={date + " " + time}>
+          <time dateTime={kickoff.toISOString()}>
+            <span className="hidden @sm:inline">{date}</span>
+            <span className="@sm:hidden">
+              {kickoff.toLocaleDateString(undefined, { day: "2-digit", month: "2-digit" })}
+            </span>{" "}
+            {time}
+          </time>
+        </TextHint>
       </td>
       <td>
         <div className="flex justify-center">

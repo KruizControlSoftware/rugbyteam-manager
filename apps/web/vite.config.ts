@@ -90,6 +90,13 @@ const config = defineConfig({
       output: {
         codeSplitting: {
           groups: [
+            // Keep the generated API schema independently cacheable. The
+            // root still imports it synchronously before auth and data access.
+            {
+              test: /[/\\]amplify_outputs\.json(?:\?.*)?$/,
+              name: "amplify-outputs",
+              debugName: "Amplify browser configuration",
+            },
             {
               test: nitroNodeModulesPattern,
               name: getBrowserLibraryChunkName,

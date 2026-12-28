@@ -7,12 +7,18 @@ import { LineupDifferences, OfflineDraftReview } from "./OfflineDraftReview";
 import {
   autoAssignAction,
   autoAssignLineup,
-  orderedRoster,
+  rosterPositionOrder,
   rosterPositions,
   sameLineup,
 } from "@/lib/roster";
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, List, Map as MapIcon } from "lucide-react";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { PlayerTooltip } from "./SquadPlayerAttributes";
+import { PlayerName } from "./PlayerName";
+import { DisabledHint, FloatingNotice } from "./ui/notice";
+import { TextHint } from "./ui/tooltip";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
+import { OnboardingLogout } from "./OnboardingLogout";
+import { List, Map as MapIcon } from "lucide-react";
 import {
   HEIGHT_LABELS,
   isPlayerSuitableForPosition,
@@ -36,10 +42,11 @@ import {
 } from "@/components/ui/dialog";
 
 const positionsByNumber = rosterPositions("ALL");
-const benchMoves = [
-  { direction: -1, label: "up", Icon: ArrowUp },
-  { direction: 1, label: "down", Icon: ArrowDown },
-] as const;
+const positionHint =
+  "This dropdown lets you choose a player for this position, thereby removing any player currently in that position, or select “Unassigned” to clear this position.";
+const autoAssignHint =
+  "This button automatically selects the most suitable starting XV for your lineup, without acually saving it. You will still need to use the save button to make these changes to your lineup definite.";
+const alreadyAssigned = "This lineup already matches Auto-Assign.";
 
 interface MatchdayLineupPitchProps {
   managerProfileId: string;
@@ -47,6 +54,7 @@ interface MatchdayLineupPitchProps {
   lineupRevision: number;
   lineupDraft?: string | null;
   onSaved?: () => Promise<void>;
+  finishOnboarding?: (draft: string) => Promise<void>;
 }
 
 export function MatchdayLineupPitch({
@@ -55,9 +63,13 @@ export function MatchdayLineupPitch({
   lineupRevision,
   lineupDraft,
   onSaved,
+  finishOnboarding,
 }: MatchdayLineupPitchProps) {
   const activePlayers = useMemo(
-    () => orderedRoster(players).filter((p) => p.status === "active"),
+    () =>
+      players
+        .filter((p) => p.status === "active")
+        .sort((a, b) => rosterPositionOrder(a) - rosterPositionOrder(b)),
     [players],
   );
 
@@ -74,16 +86,17 @@ export function MatchdayLineupPitch({
     const assigned = new Set(Object.values(slots));
     const bench = activePlayers
       .filter((player) => !assigned.has(player.id))
-      .sort((a, b) => (a.lineupSlot ?? 99) - (b.lineupSlot ?? 99))
       .map((player) => player.id);
     return { starters: slots, replacementIds: bench };
   }, [activePlayers]);
   const { publication, isSaving } = useLineupSave();
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [moveAnnouncement, setMoveAnnouncement] = useState("");
+  const [statusMessage, setStatusMessage] = useState<{
+    message: string;
+    success?: boolean;
+    auto?: boolean;
+  } | null>(null);
   const clearFeedback = useCallback(() => {
     setStatusMessage(null);
-    setMoveAnnouncement("");
   }, []);
   const draft = useDashboardDraft(
     managerProfileId,
@@ -92,14 +105,28 @@ export function MatchdayLineupPitch({
     lineupDraft ?? null,
     { base: String(lineupRevision), publishing: publication.busy, onReplace: clearFeedback },
   );
-  const lineup = useMemo(() => DraftLineupSchema.parse(JSON.parse(draft.value)), [draft.value]);
+  // Normalise old private drafts as well as manual moves. Ties retain creation order.
+  const sortedLineup = useCallback(
+    (value: DraftLineup) => {
+      const bench = new Set(value.replacementIds);
+      return {
+        starters: value.starters,
+        replacementIds: activePlayers.filter((p) => bench.has(p.id)).map((p) => p.id),
+      };
+    },
+    [activePlayers],
+  );
+  const lineup = useMemo(
+    () => sortedLineup(DraftLineupSchema.parse(JSON.parse(draft.value))),
+    [draft.value, sortedLineup],
+  );
   const { starters, replacementIds } = lineup;
   const selection = useRef<{ slot: number; start: DraftLineup; applied: string } | null>(null);
   function setLineup(next: DraftLineup, choice?: { slot: number; start: DraftLineup }) {
     if (publication.busy()) {
       return;
     }
-    const applied = JSON.stringify(next);
+    const applied = JSON.stringify(sortedLineup(next));
     selection.current = choice ? { ...choice, applied } : null;
     draft.set(applied);
     clearFeedback();
@@ -108,7 +135,6 @@ export function MatchdayLineupPitch({
   const [showList, setShowList] = useState(false);
   const [draggedPlayerId, setDraggedPlayerId] = useState<string | null>(null);
   const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
-  const [dragOverBenchIndex, setDragOverBenchIndex] = useState<number | null>(null);
 
   const playerById = useMemo(() => {
     const map = new Map<string, VirtualPlayer>();
@@ -118,13 +144,24 @@ export function MatchdayLineupPitch({
     return map;
   }, [activePlayers]);
 
+  // Preview the draft role without changing the saved slots used for publication.
+  const draftPlayers = useMemo(() => {
+    const roles = new Map(positionsByNumber.map(({ number }) => [starters[number], number]));
+    return new Map(
+      activePlayers.map((player) => [
+        player.id,
+        { ...player, lineupSlot: roles.get(player.id) ?? null },
+      ]),
+    );
+  }, [activePlayers, starters]);
+
   const draggedPlayer = draggedPlayerId ? playerById.get(draggedPlayerId) : undefined;
 
   function changeStarter(slot: number, playerId: string | null, input: "pitch" | "list") {
     if (playerId !== null && !playerById.has(playerId)) {
       return;
     }
-    // Native selects can emit a change for each keystroke. Replace the previous
+    // Type-ahead can emit a change for each keystroke. Replace the previous
     // choice instead of swapping every player passed while typing or arrowing.
     const previous = selection.current;
     const start =
@@ -152,36 +189,6 @@ export function MatchdayLineupPitch({
     setLineup({ starters: slots, replacementIds: bench }, choice);
   }
 
-  const movedButton = useRef<HTMLButtonElement | null>(null);
-  useLayoutEffect(() => {
-    // A reordered row can lose focus. At either end, only the reverse move is available.
-    const button = movedButton.current;
-    movedButton.current = null;
-    if (button?.disabled) {
-      button.parentElement?.querySelector<HTMLButtonElement>("button:enabled")?.focus();
-    } else {
-      button?.focus();
-    }
-  }, [replacementIds]);
-
-  function moveReplacement(index: number, direction: -1 | 1, button: HTMLButtonElement) {
-    const target = index + direction;
-    if (publication.busy() || target < 0 || target >= replacementIds.length) {
-      return;
-    }
-    const player = playerById.get(replacementIds[index]);
-    if (!player) {
-      return;
-    }
-    movedButton.current = button;
-    const bench = [...replacementIds];
-    [bench[index], bench[target]] = [bench[target], bench[index]];
-    setLineup({ starters, replacementIds: bench });
-    setMoveAnnouncement(
-      `${player.name} moved to position ${target + 1} of ${bench.length} on the bench.`,
-    );
-  }
-
   function handleDropOnPitchSlot(targetSlot: number) {
     if (!draggedPlayerId) {
       return;
@@ -191,26 +198,24 @@ export function MatchdayLineupPitch({
     setDraggedPlayerId(null);
   }
 
-  function handleDropOnBench(targetIndex?: number) {
+  function handleDropOnBench() {
     if (!draggedPlayerId || !playerById.has(draggedPlayerId)) {
       return;
     }
-    setDragOverBenchIndex(null);
     const slots = { ...starters };
     const source = Object.entries(slots).find(([, id]) => id === draggedPlayerId)?.[0];
     if (source !== undefined) {
       slots[Number(source)] = null;
+      setLineup({ starters: slots, replacementIds: [...replacementIds, draggedPlayerId] });
     }
-    const bench = replacementIds.filter((id) => id !== draggedPlayerId);
-    bench.splice(targetIndex ?? bench.length, 0, draggedPlayerId);
-    setLineup({ starters: slots, replacementIds: bench });
     setDraggedPlayerId(null);
   }
 
-  const proposed = useMemo(() => autoAssignLineup(players), [players]);
+  const proposed = useMemo(() => sortedLineup(autoAssignLineup(players)), [players, sortedLineup]);
   const action = autoAssignAction(lineup, savedLineup, proposed);
   const recoveryPending = useRecoveryPending();
   const autoAssignBlocked = isSaving || Boolean(draft.review) || recoveryPending;
+  const autoAssignDisabled = autoAssignBlocked || action === "unchanged";
   const [confirmation, setConfirmation] = useState<{
     value: string;
     revision: number;
@@ -218,6 +223,7 @@ export function MatchdayLineupPitch({
     proposed: DraftLineup;
   } | null>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const focusingCancelOnOpen = useRef(false);
 
   // A refresh or a recovery dialog invalidates consent to replace the earlier draft.
   if (
@@ -249,7 +255,7 @@ export function MatchdayLineupPitch({
       return;
     }
     if (action === "unchanged") {
-      setStatusMessage("This lineup already matches Auto-Assign.");
+      setStatusMessage({ message: alreadyAssigned, auto: true });
       return;
     }
     applyAutoAssign();
@@ -262,11 +268,14 @@ export function MatchdayLineupPitch({
     setConfirmation(null);
     setLineup(proposed);
     const bench = proposed.replacementIds.length;
-    setStatusMessage(
-      activePlayers.length < STARTING_POSITIONS.length
-        ? "Not enough A-side players to fill the Starting XV."
-        : `Auto-filled Starting XV and ${bench} replacement${bench === 1 ? "" : "s"}.`,
-    );
+    const complete = activePlayers.length >= STARTING_POSITIONS.length;
+    setStatusMessage({
+      auto: true,
+      success: complete,
+      message: complete
+        ? `Auto-filled 15 starters and ${bench} replacement${bench === 1 ? "" : "s"}.`
+        : "Not enough A-side players to fill all 15 positions.",
+    });
   }
 
   const changes = useMemo(() => lineupToPublish(lineup, playerById), [lineup, playerById]);
@@ -281,6 +290,13 @@ export function MatchdayLineupPitch({
     return publication.publish({
       flush: () => draft.flush(draft.value),
       async submit(expectedDraft) {
+        if (finishOnboarding) {
+          if (!expectedDraft) {
+            throw new Error("Please reload to verify the lineup draft.");
+          }
+          await finishOnboarding(expectedDraft);
+          return;
+        }
         const client = await loadAmplifyDataClient();
         const { data, errors } = await client.mutations.saveManagerLineup({
           managerProfileId,
@@ -292,11 +308,13 @@ export function MatchdayLineupPitch({
       },
       finish(expectedDraft) {
         draft.finish({ draft: expectedDraft, value: draft.value });
-        setStatusMessage("Matchday lineup & replacement order saved!");
+        setStatusMessage({ message: "Lineup saved!", success: true });
       },
       refresh: onSaved,
       failure(error) {
-        setStatusMessage(error instanceof Error ? error.message : "Failed to save lineup.");
+        setStatusMessage({
+          message: error instanceof Error ? error.message : "Failed to save lineup.",
+        });
       },
     });
   }
@@ -312,77 +330,49 @@ export function MatchdayLineupPitch({
       )}
       <CardHeader className="flex flex-col gap-4 border-b border-slate-800 md:flex-row md:items-center md:justify-between">
         <div>
-          <CardTitle className="text-xl font-bold">
-            Matchday Lineup ({assignedStarterCount}/15 Starters • {replacementIds.length}{" "}
-            Unpositioned / Replacements)
-          </CardTitle>
+          <CardTitle className="text-xl font-bold">Matchday Lineup</CardTitle>
           <CardDescription className="text-slate-400">
             <span className="hidden lg:inline">
               Drag players onto the pitch or use the position list.{" "}
             </span>
             <span className="lg:hidden">Choose a player for each position. </span>
-            Use the arrows to reorder replacements.
           </CardDescription>
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2">
+          {draft.ignored && <FloatingNotice message="Squad changed. Outdated draft skipped." />}
           <span role="status" className="text-xs text-slate-300">
-            {draft.ignored
-              ? "Squad changed. Outdated draft skipped."
-              : draft.pending
-                ? "Saving draft…"
-                : draft.dirty
-                  ? "Draft saved"
-                  : ""}
+            {draft.pending ? "Saving draft…" : draft.dirty ? "Draft saved" : ""}
           </span>
           {draft.dirty && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="min-h-11"
-              disabled={isSaving}
-              onClick={() => {
-                draft.discard();
-                clearFeedback();
-              }}
-            >
-              Discard Draft
-            </Button>
+            <TextHint text="This button will undo the changes to your lineup and restores it to your previous lineup.">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="min-h-11"
+                disabled={isSaving}
+                onClick={() => {
+                  draft.discard();
+                  clearFeedback();
+                }}
+              >
+                Discard Draft
+              </Button>
+            </TextHint>
           )}
-          <Button
-            type="button"
-            size="sm"
-            disabled={!canPublish}
-            onClick={() => {
-              void handleSaveLineup();
-            }}
-            className="min-h-11 bg-emerald-700 text-white hover:bg-emerald-600"
-          >
-            {isSaving ? "Saving Lineup..." : "Save Matchday Lineup"}
-          </Button>
-        </div>
-      </CardHeader>
-
-      <CardContent inert={isSaving} className="px-3 sm:px-6">
-        {statusMessage && (
-          <div
-            role="status"
-            className="mb-4 rounded-md border border-sky-500/40 bg-sky-950/50 p-3 text-xs text-sky-300"
-          >
-            {statusMessage}
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_36%]">
-          <section aria-labelledby="lineup-starters-title" className="min-w-0 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <h3 id="lineup-starters-title" className="text-sm font-bold text-slate-100">
-                Starting XV
-              </h3>
+          <div className="flex min-w-0 items-center justify-end gap-2">
+            <TextHint
+              text={
+                showList
+                  ? "This button switches from position-list to pitch-view, without changing the lineup."
+                  : "This button switches from pitch-view to position-list, without changing the lineup."
+              }
+            >
               <Button
                 type="button"
                 variant="outline"
+                disabled={isSaving}
                 className="hidden min-h-11 min-w-44 border-blue-500 bg-blue-950 text-blue-100 focus-visible:ring-sky-300 lg:inline-flex"
                 aria-controls="lineup-pitch lineup-positions"
                 onClick={() => setShowList((current) => !current)}
@@ -390,14 +380,60 @@ export function MatchdayLineupPitch({
                 {showList ? <MapIcon aria-hidden="true" /> : <List aria-hidden="true" />}
                 {showList ? "Show pitch" : "Show position list"}
               </Button>
-            </div>
+            </TextHint>
+            <TextHint
+              text={
+                finishOnboarding
+                  ? "Save your starting XV lineup and finish the onboarding process. After a short while, during which the system sets up your team and schedule, you will arrive in the Dashboard. Please don't close your window until all preparations have finished."
+                  : "This button saves the new lineup for your future matches."
+              }
+            >
+              <Button
+                type="button"
+                size="sm"
+                disabled={!canPublish}
+                onClick={() => {
+                  void handleSaveLineup();
+                }}
+                className="min-h-11 h-auto whitespace-normal bg-emerald-700 text-white enabled:hover:bg-emerald-600 disabled:pointer-events-auto"
+              >
+                {isSaving
+                  ? "Saving Lineup..."
+                  : finishOnboarding
+                    ? "Save Lineout & Finish Onboarding"
+                    : "Save Lineup"}
+              </Button>
+            </TextHint>
+          </div>
+          {finishOnboarding && !isSaving && (
+            <OnboardingLogout
+              beforeLogout={async () => {
+                await draft.flush();
+              }}
+            />
+          )}
+        </div>
+      </CardHeader>
+
+      <CardContent inert={isSaving} className="px-3 sm:px-6">
+        {statusMessage && !statusMessage.auto && (
+          <FloatingNotice
+            message={statusMessage.message}
+            success={statusMessage.success}
+            onDismiss={clearFeedback}
+          />
+        )}
+
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_clamp(15rem,22vw,18rem)]">
+          <section aria-label="Starting positions" className="min-w-0 space-y-2">
             <div
               id="lineup-pitch"
-              className={`relative mx-auto hidden aspect-[68/100] w-full max-w-[660px] overflow-hidden rounded-xl border-2 border-emerald-700/70 bg-emerald-950 shadow-inner ${showList ? "" : "lg:block"}`}
+              className={`relative hidden h-[clamp(34rem,65dvh,42rem)] w-full overflow-hidden rounded-xl border-2 border-emerald-700/70 bg-emerald-950 shadow-inner [--card-opacity:95%] ${showList ? "" : "lg:block"}`}
             >
               <svg
                 viewBox="0 0 680 1000"
-                className="pointer-events-none absolute inset-0 h-full w-full"
+                preserveAspectRatio="none"
+                className="pointer-events-none absolute inset-0 h-full w-full opacity-35"
                 aria-hidden="true"
               >
                 <rect x="0" y="0" width="680" height="1000" fill="#064e3b" />
@@ -480,7 +516,7 @@ export function MatchdayLineupPitch({
               {/* 15 Equal-Sized Position Containers */}
               {positionsByNumber.map((pos) => {
                 const assignedId = starters[pos.number] ?? null;
-                const assignedPlayer = assignedId ? playerById.get(assignedId) : undefined;
+                const assignedPlayer = assignedId ? draftPlayers.get(assignedId) : undefined;
                 const isOver = dragOverSlot === pos.number;
                 const isSuitable =
                   draggedPlayer !== undefined &&
@@ -499,98 +535,136 @@ export function MatchdayLineupPitch({
                 }
 
                 return (
-                  <div
+                  <PlayerTooltip
+                    hint={
+                      assignedPlayer
+                        ? "Drag this player to another position on the pitch or back to the replacements. If the new position is occupied, the player there returns to the replacements."
+                        : undefined
+                    }
+                    player={assignedPlayer}
                     key={pos.number}
-                    style={{
-                      left: `${pos.xPercent}%`,
-                      top: `${pos.yPercent}%`,
-                    }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDragOverSlot(pos.number);
-                    }}
-                    onDragLeave={() => setDragOverSlot(null)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      handleDropOnPitchSlot(pos.number);
-                    }}
-                    className={`absolute flex h-14 w-[19%] max-w-[124px] -translate-x-1/2 -translate-y-1/2 flex-col justify-between rounded-lg border p-1.5 text-left shadow-md transition-all ${borderClass}`}
                   >
-                    <div className="flex items-center justify-between gap-1 text-[10px] leading-none">
-                      <span className="font-bold text-sky-400">
-                        #{pos.number} {pos.code}
-                      </span>
+                    <div
+                      style={{
+                        left: `${pos.xPercent}%`,
+                        top: `${pos.yPercent}%`,
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDragOverSlot(pos.number);
+                      }}
+                      onDragLeave={() => setDragOverSlot(null)}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        handleDropOnPitchSlot(pos.number);
+                      }}
+                      className={`absolute flex h-14 w-[23%] -translate-x-1/2 -translate-y-1/2 flex-col justify-between rounded-lg border p-1.5 text-left shadow-md transition-colors ${borderClass}`}
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[10px] leading-none">
+                        <span className="font-bold text-sky-400">
+                          #{pos.number} {pos.code}
+                        </span>
+
+                        {assignedPlayer ? (
+                          <button
+                            aria-description="Remove this player from the starting XV and return him to the replacements. The position will be left empty."
+                            type="button"
+                            aria-label={`Remove ${assignedPlayer.name} from ${pos.label}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              changeStarter(pos.number, null, "pitch");
+                            }}
+                            className="-mr-1 -mt-1 flex size-7 items-center justify-center rounded bg-slate-800 text-base font-bold text-slate-300 hover:bg-red-600 focus-visible:outline-2 focus-visible:outline-sky-300"
+                          >
+                            ×
+                          </button>
+                        ) : (
+                          <span className="truncate text-slate-400">{pos.unit}</span>
+                        )}
+                      </div>
 
                       {assignedPlayer ? (
-                        <button
-                          type="button"
-                          aria-label={`Remove ${assignedPlayer.name} from ${pos.label}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            changeStarter(pos.number, null, "pitch");
+                        <div
+                          draggable
+                          onDragStart={() => setDraggedPlayerId(assignedPlayer.id)}
+                          onDragEnd={() => {
+                            setDraggedPlayerId(null);
+                            setDragOverSlot(null);
                           }}
-                          className="-mr-1 -mt-1 flex size-7 items-center justify-center rounded bg-slate-800 text-base font-bold text-slate-300 hover:bg-red-600 focus-visible:outline-2 focus-visible:outline-sky-300"
+                          className="cursor-grab truncate text-xs font-semibold text-slate-100 active:cursor-grabbing"
                         >
-                          ×
-                        </button>
+                          <PlayerName player={assignedPlayer} compact />
+                        </div>
                       ) : (
-                        <span className="truncate text-slate-400">{pos.unit}</span>
+                        <div className="truncate text-[10px] italic text-slate-400">
+                          {pos.label}
+                        </div>
                       )}
                     </div>
-
-                    {assignedPlayer ? (
-                      <div
-                        draggable
-                        onDragStart={() => setDraggedPlayerId(assignedPlayer.id)}
-                        onDragEnd={() => {
-                          setDraggedPlayerId(null);
-                          setDragOverSlot(null);
-                        }}
-                        className="cursor-grab truncate text-xs font-semibold text-slate-100 active:cursor-grabbing"
-                        title={`${assignedPlayer.name} • ${assignedPlayer.positionGroup}`}
-                      >
-                        {assignedPlayer.name}
-                      </div>
-                    ) : (
-                      <div className="truncate text-[10px] italic text-slate-400">{pos.label}</div>
-                    )}
-                  </div>
+                  </PlayerTooltip>
                 );
               })}
             </div>
             <div id="lineup-positions" className={showList ? "space-y-2" : "space-y-2 lg:hidden"}>
-              {positionsByNumber.map((position) => (
-                <label
-                  key={position.number}
-                  className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-800 bg-card-deep p-2"
-                >
-                  <span className="w-16 shrink-0 text-xs font-semibold text-sky-300 sm:w-40 sm:text-sm">
-                    #{position.number} <span className="sm:hidden">{position.code}</span>
-                    <span className="hidden sm:inline">{position.label}</span>
-                  </span>
-                  <select
-                    aria-label={`Player for ${position.label}`}
-                    value={starters[position.number] ?? ""}
-                    onBlur={() => {
-                      selection.current = null;
-                    }}
-                    onPointerDown={() => {
-                      selection.current = null;
-                    }}
-                    onChange={(event) =>
-                      changeStarter(position.number, event.target.value || null, "list")
-                    }
-                    className="min-h-11 w-0 min-w-0 flex-1 rounded-md border border-slate-600 bg-slate-900 px-2 py-2 text-base text-slate-100 focus-visible:outline-2 focus-visible:outline-sky-300"
+              {positionsByNumber.map((position) => {
+                const assigned = draftPlayers.get(starters[position.number] ?? "");
+                return (
+                  <PlayerTooltip
+                    key={position.number}
+                    player={assigned}
+                    hint={assigned ? undefined : positionHint}
                   >
-                    <option value="">Unassigned</option>
-                    {activePlayers.map((player) => (
-                      <option key={player.id} value={player.id}>
-                        {player.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ))}
+                    <div className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-800 bg-card-deep p-2">
+                      <span className="w-16 shrink-0 text-xs font-semibold text-sky-300 sm:w-40 sm:text-sm">
+                        #{position.number} <span className="sm:hidden">{position.code}</span>
+                        <span className="hidden sm:inline">{position.label}</span>
+                      </span>
+                      <Select
+                        value={assigned ? "player-" + assigned.id : "unassigned"}
+                        onValueChange={(value) =>
+                          changeStarter(
+                            position.number,
+                            value === "unassigned" ? null : value.slice("player-".length),
+                            "list",
+                          )
+                        }
+                      >
+                        <SelectTrigger
+                          aria-label={`Player for ${position.label}`}
+                          aria-description={assigned ? undefined : positionHint}
+                          onBlur={() => {
+                            selection.current = null;
+                          }}
+                          onPointerDownCapture={() => {
+                            selection.current = null;
+                          }}
+                          className="min-h-11 w-0 min-w-0 flex-1 border-slate-600 bg-slate-900 px-2 text-base text-slate-100 *:data-[slot=select-value]:min-w-0"
+                        >
+                          <SelectValue>
+                            {assigned ? <PlayerName player={assigned} compact /> : "Unassigned"}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent
+                          position="popper"
+                          className="z-[115] max-w-[calc(100vw-1rem)] border-slate-600 bg-slate-950 text-slate-100"
+                        >
+                          <SelectItem value="unassigned">Unassigned</SelectItem>
+                          {Array.from(draftPlayers.values(), (player) => (
+                            <SelectItem
+                              key={player.id}
+                              value={"player-" + player.id}
+                              textValue={player.name}
+                              className="wrap-anywhere focus:bg-blue-900 focus:text-white"
+                            >
+                              <PlayerName player={player} />
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </PlayerTooltip>
+                );
+              })}
             </div>
           </section>
           <section
@@ -600,135 +674,135 @@ export function MatchdayLineupPitch({
               e.preventDefault();
               handleDropOnBench();
             }}
-            className="min-w-0 space-y-2 lg:rounded-xl lg:border lg:border-slate-800 lg:bg-card-deep lg:p-3"
+            className="min-w-0 space-y-2 lg:rounded-xl lg:border lg:border-slate-800 lg:bg-card-deep lg:p-2"
           >
             <h3 id="lineup-bench-title" className="text-sm font-bold text-slate-100">
               Replacements &amp; Unpositioned ({replacementIds.length})
             </h3>
             <Dialog open={confirmation !== null} onOpenChange={requestAutoAssign}>
-              <DialogTrigger asChild>
-                <Button
-                  type="button"
-                  disabled={autoAssignBlocked}
-                  aria-haspopup={action === "confirm" ? "dialog" : undefined}
-                  className="min-h-11 w-full bg-blue-600 text-white hover:bg-blue-700"
+              <div className="relative">
+                {statusMessage?.auto && (
+                  <FloatingNotice
+                    above
+                    message={statusMessage.message}
+                    success={statusMessage.success}
+                    onDismiss={clearFeedback}
+                  />
+                )}
+                <DisabledHint
+                  message={
+                    action === "unchanged" && !statusMessage?.auto ? alreadyAssigned : undefined
+                  }
                 >
-                  Auto-Assign 1–25
-                </Button>
-              </DialogTrigger>
+                  <TextHint text={autoAssignDisabled ? undefined : autoAssignHint}>
+                    <DialogTrigger asChild>
+                      <Button
+                        type="button"
+                        disabled={autoAssignDisabled}
+                        aria-haspopup={action === "confirm" ? "dialog" : undefined}
+                        className="min-h-11 w-full bg-blue-600 text-white hover:bg-blue-700"
+                      >
+                        Auto-Assign 1–25
+                      </Button>
+                    </DialogTrigger>
+                  </TextHint>
+                </DisabledHint>
+              </div>
               <DialogContent
                 showCloseButton={false}
                 className="max-h-[90dvh] overflow-y-auto border-slate-700 bg-slate-900 p-5 text-slate-100 sm:max-w-md"
                 onOpenAutoFocus={(event) => {
                   event.preventDefault();
+                  focusingCancelOnOpen.current = true;
                   cancelRef.current?.focus({ preventScroll: true });
+                  focusingCancelOnOpen.current = false;
                 }}
               >
                 <DialogHeader className="text-left">
                   <DialogTitle>Please Confirm</DialogTitle>
                   <DialogDescription className="leading-relaxed text-slate-300">
-                    Auto-Assign will replace your draft, including the Starting XV and replacement
-                    order. You’ll lose your current edits.
-                    <span className="mt-3 block">Your published lineup will stay unchanged.</span>
+                    Auto-Assign will replace your draft. You’ll lose your current edits.
+                    {!finishOnboarding && (
+                      <span className="mt-3 block">Your published lineup will stay unchanged.</span>
+                    )}
                   </DialogDescription>
                 </DialogHeader>
                 <DialogFooter className="flex-col sm:flex-row">
-                  <DialogClose asChild>
+                  <TextHint text="Use this button to close this dialog and keep your current lineout, including any manual edits.">
+                    <DialogClose asChild>
+                      <Button
+                        ref={cancelRef}
+                        type="button"
+                        onFocus={(event) => {
+                          // Keep the dialog readable on open. Tab and hover still show the hint.
+                          if (focusingCancelOnOpen.current) {
+                            event.preventDefault();
+                          }
+                        }}
+                        className="min-h-11 bg-blue-600 text-white hover:bg-blue-600"
+                      >
+                        Cancel
+                      </Button>
+                    </DialogClose>
+                  </TextHint>
+                  <TextHint text="Use this button to confirm that you want to replace the lineup. These changes are not permanent until saved afterwards.">
                     <Button
-                      ref={cancelRef}
                       type="button"
-                      className="min-h-11 bg-blue-600 text-white hover:bg-blue-600"
+                      className="min-h-11 bg-red-700 text-white hover:bg-red-700"
+                      disabled={!confirmation}
+                      onClick={applyAutoAssign}
                     >
-                      Cancel
+                      Replace Draft
                     </Button>
-                  </DialogClose>
-                  <Button
-                    type="button"
-                    className="min-h-11 bg-red-700 text-white hover:bg-red-700"
-                    disabled={!confirmation}
-                    onClick={applyAutoAssign}
-                  >
-                    Replace Draft
-                  </Button>
+                  </TextHint>
                 </DialogFooter>
               </DialogContent>
             </Dialog>
-            <span className="sr-only" role="status">
-              {moveAnnouncement}
-            </span>
-            <div className="space-y-2 lg:max-h-[48rem] lg:overflow-y-auto lg:pr-1">
+            <div className="space-y-1.5 lg:max-h-[calc(clamp(34rem,65dvh,42rem)-6.5rem)] lg:overflow-y-auto lg:pr-1">
               {replacementIds.map((playerId, index) => {
-                const player = playerById.get(playerId);
+                const player = draftPlayers.get(playerId);
                 if (!player) {
                   return null;
                 }
                 return (
-                  <div
+                  <PlayerTooltip
+                    hintClassName="hidden lg:block"
+                    hint={
+                      showList
+                        ? undefined
+                        : "Drag this player onto the pitch to fill a position. If the position is occupied, the current player returns to the replacements."
+                    }
                     key={player.id}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setDragOverBenchIndex(index);
-                    }}
-                    onDragLeave={() => setDragOverBenchIndex(null)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      handleDropOnBench(index);
-                    }}
-                    className={`flex min-w-0 items-center gap-2 rounded-lg border p-2 ${
-                      dragOverBenchIndex === index
-                        ? "border-amber-400 bg-amber-950/40"
-                        : "border-slate-800 bg-card hover:border-slate-600"
-                    }`}
+                    player={player}
                   >
-                    <div
-                      draggable={!showList}
-                      onDragStart={() => setDraggedPlayerId(player.id)}
-                      onDragEnd={() => {
-                        setDraggedPlayerId(null);
-                        setDragOverBenchIndex(null);
-                      }}
-                      className={`min-w-0 flex-1 ${showList ? "" : "lg:cursor-grab lg:active:cursor-grabbing"}`}
-                    >
-                      <div className="flex items-baseline gap-2">
-                        <span className="shrink-0 text-xs font-bold text-amber-300">
-                          {assignedStarterCount === 15 ? "#" + (16 + index) : "—"}
-                        </span>
-                        <span className="min-w-0 text-sm font-semibold text-slate-100 [overflow-wrap:anywhere]">
-                          {player.name}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 hidden text-xs text-slate-400 lg:block">
-                        {player.positionGroup} • Age {player.age} • {HEIGHT_LABELS[player.height]}
+                    <div className="flex min-w-0 items-center rounded-lg border border-slate-800 bg-card p-2 hover:border-slate-600">
+                      <div
+                        draggable={!showList}
+                        onDragStart={() => setDraggedPlayerId(player.id)}
+                        onDragEnd={() => {
+                          setDraggedPlayerId(null);
+                        }}
+                        className={`min-w-0 flex-1 ${showList ? "" : "lg:cursor-grab lg:active:cursor-grabbing"}`}
+                      >
+                        <div className="flex items-baseline gap-2">
+                          <span className="shrink-0 text-xs font-bold text-amber-300">
+                            {assignedStarterCount === 15 ? "#" + (16 + index) : "—"}
+                          </span>
+                          <span className="min-w-0 text-sm font-semibold text-slate-100 [overflow-wrap:anywhere]">
+                            <PlayerName player={player} />
+                          </span>
+                        </div>
+                        <div className="mt-0.5 hidden text-xs text-slate-400 lg:block">
+                          {player.positionGroup} • Age {player.age} • {HEIGHT_LABELS[player.height]}
+                        </div>
                       </div>
                     </div>
-                    <div className="flex gap-1">
-                      {benchMoves.map(({ direction, label, Icon }) => (
-                        <Button
-                          key={label}
-                          type="button"
-                          size="icon-lg"
-                          variant="outline"
-                          className="size-11 border-blue-500 bg-blue-950 text-blue-100 focus-visible:ring-sky-300"
-                          disabled={
-                            index + direction < 0 || index + direction >= replacementIds.length
-                          }
-                          aria-label={`Move ${player.name} ${label}`}
-                          onClick={(event) =>
-                            moveReplacement(index, direction, event.currentTarget)
-                          }
-                        >
-                          <Icon aria-hidden="true" />
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
+                  </PlayerTooltip>
                 );
               })}
               {replacementIds.length === 0 && (
                 <div className="rounded-lg border border-dashed border-slate-800 p-6 text-center text-xs text-slate-400">
-                  All A-side players are assigned to the Starting XV.
+                  All A-side players are on the pitch.
                 </div>
               )}
             </div>

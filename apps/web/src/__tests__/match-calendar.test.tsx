@@ -144,7 +144,7 @@ test.each([
   const html = calendar([{ ...fixture, homeTeamName: name, homeIsBot: false }]);
   expect(html).toContain(">" + label + "</span>");
   if (label !== name) {
-    expect(html).toContain('title="' + name + '"');
+    expect(html).toContain('aria-label="' + name + '"');
   }
 });
 

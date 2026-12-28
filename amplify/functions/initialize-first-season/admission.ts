@@ -1,10 +1,16 @@
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { z } from "zod";
 import {
+  DraftLineupSchema,
+  parseDashboardDraft,
+  publishedDraft,
+} from "@rugbyteam-manager/schemas/dashboard-drafts";
+import {
   buildInitialPlayerSynergies,
   calculateTeamSkillsPointsSpent,
   initialPlayerBalance,
   MAX_ACTIVE_PLAYERS,
+  STARTING_POSITIONS,
   MAX_YOUTH_PLAYERS,
   TeamChemistryInputSchema,
   TeamSkillKeySchema,
@@ -49,16 +55,39 @@ function frozenProfile(profile: Row) {
     ConditionExpression:
       "#owner = :owner AND " +
       notDeleting +
-      " AND isPlayersLocked = :yes AND isSquadInitialized = :no AND onboardingPlayerDraft = :draft",
+      " AND isPlayersLocked = :yes AND isSquadInitialized = :no AND onboardingPlayerDraft = :draft AND lineupEditDraft = :lineup",
     ExpressionAttributeNames: { "#owner": "owner" },
     ExpressionAttributeValues: {
       ":yes": { BOOL: true },
       ":no": { BOOL: false },
       ":draft": profile.onboardingPlayerDraft,
+      ":lineup": profile.lineupEditDraft,
       ":owner": profile.owner,
       ":nullType": { S: "NULL" },
     },
   };
+}
+
+// Only the confirmed, complete A-side may enter the championship. Drafts are
+// private and can contain unassigned positions right up to this point.
+function initialSlots(profile: Row, players: Array<Player>) {
+  const draft = parseDashboardDraft("lineup", profile.lineupEditDraft.S!);
+  if (!("value" in draft) || draft.base !== "0" || Number(profile.lineupRevision?.N ?? 0) !== 0) {
+    throw new Error(retry);
+  }
+  const { starters, replacementIds } = DraftLineupSchema.parse(JSON.parse(draft.value));
+  const order = [
+    ...Array.from({ length: STARTING_POSITIONS.length }, (_, i) => starters[i + 1]),
+    ...replacementIds,
+  ];
+  const slots = new Map(order.map((id, i) => [id, i + 1]));
+  if (
+    order.length !== MAX_ACTIVE_PLAYERS ||
+    players.some((p) => p.status === "active" && !slots.has(p.id))
+  ) {
+    throw new Error("Please assign all 25 A-side players before finishing onboarding.");
+  }
+  return slots;
 }
 
 export function prepareSquad(profile: Row, revision: unknown, players: Array<Player>, now: string) {
@@ -85,6 +114,7 @@ export function prepareSquad(profile: Row, revision: unknown, players: Array<Pla
   ) {
     throw new Error("Could not verify the locked squad. Reload before retrying setup.");
   }
+  const slots = initialSlots(profile, players);
   const pool = players.reduce((total, p) => total + initialPlayerBalance(p), 0);
   if (calculateTeamSkillsPointsSpent(draft.data.skills) > pool) {
     throw new Error("The submitted skills exceed the original pool.");
@@ -106,7 +136,9 @@ export function prepareSquad(profile: Row, revision: unknown, players: Array<Pla
     };
     // The legacy browser wrote each player's balance, timestamps and synergies together.
     // Never reset those values on a partially or fully completed legacy attempt.
-    if (p.lastTrainedAttributes !== null && p.lastTrainedAttributes !== undefined) {
+    const slot = slots.get(p.id);
+    const legacy = p.lastTrainedAttributes !== null && p.lastTrainedAttributes !== undefined;
+    if (legacy) {
       if (
         p.availableTrainingPoints !== 0 ||
         p.lastTrainedSynergies === null ||
@@ -116,25 +148,32 @@ export function prepareSquad(profile: Row, revision: unknown, players: Array<Pla
       ) {
         throw new Error("Could not verify previously initialized training data.");
       }
-      return { ConditionCheck: check };
-    }
-    if (p.availableTrainingPoints !== initialPlayerBalance(p)) {
+      if (!slot) {
+        return { ConditionCheck: check };
+      }
+    } else if (p.availableTrainingPoints !== initialPlayerBalance(p)) {
       throw new Error("Could not verify this player's original training balance.");
     }
-    const links = buildInitialPlayerSynergies(p.id, ids);
-    const update = fieldsForUpdate({
-      availableTrainingPoints: { N: "0" },
-      managerAttunement: { N: "50" },
-      playerSynergies: {
-        M: Object.fromEntries(Object.entries(links).map(([id, n]) => [id, valueOf(n)])),
-      },
-      lastTrainedAttributes: { M: timestamps },
-      // Missing timestamps count as neglected, even on the squad's first day.
-      lastTrainedSynergies: {
-        M: Object.fromEntries(Object.keys(links).map((id) => [id, { S: now }])),
-      },
-      updatedAt: { S: now },
-    });
+    const changes: Row = { updatedAt: { S: now } };
+    if (slot) {
+      changes.lineupSlot = valueOf(slot);
+    }
+    if (!legacy) {
+      const links = buildInitialPlayerSynergies(p.id, ids);
+      Object.assign(changes, {
+        availableTrainingPoints: { N: "0" },
+        managerAttunement: { N: "50" },
+        playerSynergies: {
+          M: Object.fromEntries(Object.entries(links).map(([id, n]) => [id, valueOf(n)])),
+        },
+        lastTrainedAttributes: { M: timestamps },
+        // Missing timestamps count as neglected, even on the squad's first day.
+        lastTrainedSynergies: {
+          M: Object.fromEntries(Object.keys(links).map((id) => [id, { S: now }])),
+        },
+      });
+    }
+    const update = fieldsForUpdate(changes);
     return {
       Update: {
         ...check,
@@ -288,13 +327,15 @@ export async function activate(
             check.ConditionExpression +
             " AND (attribute_not_exists(setupMonth) OR setupMonth < :month OR (setupMonth = :month AND setupLevel = :level))",
           UpdateExpression:
-            "SET #division = :level, lastMonthlyRolloverMonth = :month, isSquadInitialized = :yes, squadState = :active, onboardingPlayerDraft = :clear, updatedAt = :now REMOVE setupMonth, setupLevel, rosterCount",
+            "SET #division = :level, lastMonthlyRolloverMonth = :month, isSquadInitialized = :yes, squadState = :active, lineupRevision = :first, lineupEditDraft = :marker, onboardingPlayerDraft = :clear, updatedAt = :now REMOVE setupMonth, setupLevel, rosterCount",
           ExpressionAttributeNames: { ...check.ExpressionAttributeNames, "#division": "division" },
           ExpressionAttributeValues: {
             ...check.ExpressionAttributeValues,
             ":level": valueOf(level),
             ":month": { S: month },
             ":active": { S: "active" },
+            ":first": valueOf(1),
+            ":marker": valueOf(publishedDraft("lineup", profile.lineupEditDraft.S!)),
             ":clear": { S: "null" },
             ":now": { S: now },
           },

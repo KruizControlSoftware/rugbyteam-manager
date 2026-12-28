@@ -184,6 +184,28 @@ body::before {
   opacity: 0.8;
 }
 
+/* One em is the full star strip including the gap. Only its slot can shrink.
+   Allow subpixel rounding when comparing its actual and preferred widths. */
+.quality-stars {
+  container: player-quality / inline-size;
+  display: flex;
+  width: 1em;
+  min-width: 0;
+  line-height: 0;
+}
+
+.quality-stars > svg {
+  width: calc(100% - 0.25rem);
+  height: auto;
+  margin-inline-start: 0.25rem;
+}
+
+@container player-quality (width < calc(1em - 0.5px)) {
+  .quality-stars > svg {
+    display: none;
+  }
+}
+
 .championship-banner {
   background:
     linear-gradient(to bottom, transparent 20%, var(--color-slate-950)),
@@ -199,6 +221,11 @@ a {
 
 a:hover {
   color: #246f76;
+}
+
+/* Menu links sit on a dark surface in both themes, including when highlighted. */
+a[role="menuitem"] {
+  color: inherit;
 }
 
 code {
@@ -338,6 +365,11 @@ footer,
 [role="contentinfo"],
 .site-footer {
   display: none !important;
+}
+
+/* Retain native disabled semantics while allowing hover help on unavailable actions. */
+button[aria-description]:disabled {
+  pointer-events: auto;
 }
 
 @layer base {

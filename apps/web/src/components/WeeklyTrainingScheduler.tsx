@@ -1,3 +1,4 @@
+import { FloatingNotice } from "@/components/ui/notice";
 import { assertServiceResult } from "@/lib/manager-data";
 import { useDashboardSave } from "./DashboardRefresh";
 import { useRecovery } from "@/components/RecoveryProvider";
@@ -6,6 +7,7 @@ import {
   DAYS_PER_TRAINING_WEEK,
   MAX_TRAINING_LANES_PER_DAY,
   PLAYER_ATTRIBUTE_RULES,
+  PRIORITY_ATTRIBUTE_KEYS,
   TRAINING_ELIGIBILITY_LABELS,
   canFitInCell,
   findEntryOccupyingCell,
@@ -14,17 +16,18 @@ import {
 } from "@rugbyteam-manager/schemas";
 import type {
   AttributePreviewBar,
-  PlayerTrainingBenefit,
+  PriorityAttributeKey,
   TrainingOption,
   TrainingScheduleEntry,
   VirtualPlayer,
 } from "@rugbyteam-manager/schemas";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { TrainingDrillIcon } from "@/components/TrainingDrillIcon";
-import { RatingValue, playerRatingStyle } from "@/components/ui/rating";
+import { PlayerTooltip } from "./SquadPlayerAttributes";
+import { PlayerName } from "./PlayerName";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { TextHint, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 interface WeeklyTrainingSchedulerProps {
   managerProfileId: string;
@@ -49,39 +52,18 @@ const DAY_META: ReadonlyArray<{
   { day: 5, shortName: "Fri (D5)", matchTag: "League Match" },
 ];
 
-type NumericAttrKey = Exclude<
-  keyof PlayerTrainingBenefit,
-  "managerAttunement" | "playerSynergy" | "energyCost" | "moraleBoost"
->;
-
-const PREVIEW_ATTR_KEYS: ReadonlyArray<NumericAttrKey> = [
-  "constitution",
-  "strength",
-  "speed",
-  "agility",
-  "stamina",
-  "handling",
-  "tackling",
-  "rucking",
-  "kicking",
-  "vision",
-  "composure",
-  "discipline",
-  "aggression",
-];
-
 function buildPlayerPreviewBars(
   player: VirtualPlayer,
   targetEntry: TrainingScheduleEntry,
   allEntries: ReadonlyArray<TrainingScheduleEntry>,
   optionMap: ReadonlyMap<string, TrainingOption>,
-): Array<AttributePreviewBar & { key: NumericAttrKey }> {
+): Array<AttributePreviewBar & { key: PriorityAttributeKey }> {
   const targetOption = optionMap.get(targetEntry.trainingOptionId);
   if (!targetOption) {
     return [];
   }
 
-  const priorUnapplied: Partial<Record<NumericAttrKey, number>> = {};
+  const priorUnapplied: Partial<Record<PriorityAttributeKey, number>> = {};
 
   for (const entry of allEntries) {
     if (entry.id === targetEntry.id) {
@@ -102,7 +84,7 @@ function buildPlayerPreviewBars(
       continue;
     }
 
-    for (const key of PREVIEW_ATTR_KEYS) {
+    for (const key of PRIORITY_ATTRIBUTE_KEYS) {
       const delta = opt.playerBenefit[key];
       if (typeof delta === "number" && delta !== 0) {
         priorUnapplied[key] = (priorUnapplied[key] ?? 0) + delta;
@@ -110,9 +92,8 @@ function buildPlayerPreviewBars(
     }
   }
 
-  return PREVIEW_ATTR_KEYS.map((key) => {
-    const label = key === "aggression" ? "Aggression" : PLAYER_ATTRIBUTE_RULES[key].label;
-    const max = key === "aggression" ? 100 : PLAYER_ATTRIBUTE_RULES[key].max;
+  return PRIORITY_ATTRIBUTE_KEYS.map((key) => {
+    const { label, max } = PLAYER_ATTRIBUTE_RULES[key];
     return {
       key,
       label,
@@ -273,11 +254,7 @@ export function WeeklyTrainingScheduler({
       </CardHeader>
 
       <CardContent className="space-y-5">
-        {errorMsg && (
-          <div className="rounded-md border border-red-500/40 bg-red-950/50 p-3 text-xs text-red-300">
-            {errorMsg}
-          </div>
-        )}
+        {errorMsg && <FloatingNotice message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
 
         {/* Filtered Drill Picker when an Empty Container is Selected */}
         {selectedCell && (
@@ -293,6 +270,7 @@ export function WeeklyTrainingScheduler({
                 </p>
               </div>
               <Button
+                aria-description="Close the drill chooser without changing your training schedule."
                 type="button"
                 size="sm"
                 variant="ghost"
@@ -337,7 +315,11 @@ export function WeeklyTrainingScheduler({
                         </div>
                       </button>
                     </TooltipTrigger>
-                    <TooltipContent className="max-w-sm space-y-2 border-slate-700 bg-slate-950 p-3 text-xs text-slate-200">
+                    <TooltipContent className="max-w-[min(24rem,calc(100vw-1rem))] space-y-2 border-slate-700 bg-slate-950 p-3 text-xs wrap-anywhere text-slate-200">
+                      <p>
+                        Schedule this drill to start in the selected time slot and training lane.
+                        You can add players afterwards.
+                      </p>
                       <div className="font-bold text-sky-300">
                         {opt.name} ({opt.level})
                       </div>
@@ -417,6 +399,7 @@ export function WeeklyTrainingScheduler({
                     if (!occupant) {
                       return (
                         <button
+                          aria-description="Select this day and training lane to see which drills you can schedule here."
                           key={lane}
                           type="button"
                           disabled={busy || isTodayLocked}
@@ -543,17 +526,19 @@ export function WeeklyTrainingScheduler({
                           </Tooltip>
 
                           {!isTodayLocked && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              title="Remove exercise"
-                              onClick={() => {
-                                void changeEntry(occupant);
-                              }}
-                              className="rounded p-0.5 text-slate-400 hover:bg-rose-950 hover:text-rose-400"
-                            >
-                              ✕
-                            </button>
+                            <TextHint text="Remove exercise">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                aria-label="Remove exercise"
+                                onClick={() => {
+                                  void changeEntry(occupant);
+                                }}
+                                className="rounded p-0.5 text-slate-400 hover:bg-rose-950 hover:text-rose-400"
+                              >
+                                ✕
+                              </button>
+                            </TextHint>
                           )}
                         </div>
 
@@ -561,6 +546,7 @@ export function WeeklyTrainingScheduler({
                         {canAddMorePlayers && (
                           <div className="mt-2">
                             <button
+                              aria-description="Show or hide the list of players available for this drill."
                               type="button"
                               disabled={busy}
                               onClick={() =>
@@ -582,20 +568,25 @@ export function WeeklyTrainingScheduler({
                                   </div>
                                 ) : (
                                   availablePlayers.map((p) => (
-                                    <button
+                                    <PlayerTooltip
+                                      hint="Add this player to the selected training drill."
                                       key={p.id}
-                                      disabled={busy}
-                                      type="button"
-                                      onClick={() => {
-                                        void changeEntry(occupant, [
-                                          ...occupant.participantIds,
-                                          p.id,
-                                        ]);
-                                      }}
-                                      className="block w-full truncate rounded px-1.5 py-0.5 text-left text-[10px] text-slate-200 hover:bg-sky-900/60"
+                                      player={p}
                                     >
-                                      + {p.name} ({p.positionGroup})
-                                    </button>
+                                      <button
+                                        disabled={busy}
+                                        type="button"
+                                        onClick={() => {
+                                          void changeEntry(occupant, [
+                                            ...occupant.participantIds,
+                                            p.id,
+                                          ]);
+                                        }}
+                                        className="block w-full rounded px-1.5 py-0.5 text-left text-[10px] wrap-anywhere text-slate-200 hover:bg-sky-900/60"
+                                      >
+                                        + <PlayerName player={p} /> ({p.positionGroup})
+                                      </button>
+                                    </PlayerTooltip>
                                   ))
                                 )}
                               </div>
@@ -619,108 +610,34 @@ export function WeeklyTrainingScheduler({
                               );
 
                               return (
-                                <li
-                                  key={pid}
-                                  className="flex items-center justify-between gap-1 rounded bg-slate-950/70 px-1.5 py-0.5"
-                                >
-                                  <Tooltip>
-                                    <TooltipTrigger asChild>
-                                      <button
-                                        type="button"
-                                        className="truncate text-left text-[10px] text-slate-200 underline decoration-slate-700 decoration-dotted"
-                                      >
-                                        {player.name}
-                                      </button>
-                                    </TooltipTrigger>
-
-                                    <TooltipContent className="w-64 space-y-1.5 border-slate-700 bg-slate-950 p-3 text-xs text-slate-200">
-                                      <div className="font-bold text-slate-100">
-                                        {player.name} — Attribute Preview
-                                      </div>
-                                      <div className="space-y-1">
-                                        {bars.map((b) => {
-                                          const currentPct = Math.min(
-                                            100,
-                                            (b.currentValue / b.max) * 100,
-                                          );
-                                          const bluePct = Math.min(
-                                            100 - currentPct,
-                                            (Math.max(0, b.priorUnappliedGain) / b.max) * 100,
-                                          );
-                                          const yellowPct = Math.min(
-                                            100 - currentPct - bluePct,
-                                            (Math.max(0, b.thisExerciseDelta) / b.max) * 100,
-                                          );
-
-                                          return (
-                                            <div key={b.key}>
-                                              <div className="flex justify-between text-[10px]">
-                                                <span>{b.label}</span>
-                                                <span className="tabular-nums">
-                                                  <RatingValue
-                                                    inTooltip
-                                                    player={player}
-                                                    value={b.currentValue}
-                                                    attribute={b.key}
-                                                  />
-                                                  {b.priorUnappliedGain > 0 && (
-                                                    <span className="text-sky-400">
-                                                      +{b.priorUnappliedGain}
-                                                    </span>
-                                                  )}
-                                                  {b.thisExerciseDelta !== 0 && (
-                                                    <span className="text-amber-400">
-                                                      {b.thisExerciseDelta > 0
-                                                        ? `+${b.thisExerciseDelta}`
-                                                        : b.thisExerciseDelta}
-                                                    </span>
-                                                  )}
-                                                </span>
-                                              </div>
-                                              <div className="flex h-1.5 w-full overflow-hidden rounded bg-slate-800">
-                                                <div
-                                                  style={{
-                                                    width: `${currentPct}%`,
-                                                  }}
-                                                  className={`bg-current ${playerRatingStyle(player, b.key, b.currentValue)}`}
-                                                />
-                                                <div
-                                                  style={{
-                                                    width: `${bluePct}%`,
-                                                  }}
-                                                  className="bg-sky-400"
-                                                />
-                                                <div
-                                                  style={{
-                                                    width: `${yellowPct}%`,
-                                                  }}
-                                                  className="bg-amber-400"
-                                                />
-                                              </div>
-                                            </div>
-                                          );
-                                        })}
-                                      </div>
-                                    </TooltipContent>
-                                  </Tooltip>
-
-                                  {!isTodayLocked && (
+                                <PlayerTooltip key={pid} player={player} trainingBars={bars}>
+                                  <li className="flex items-center justify-between gap-1 rounded bg-slate-950/70 px-1.5 py-0.5">
                                     <button
                                       type="button"
-                                      disabled={busy}
-                                      title="Remove player"
-                                      onClick={() => {
-                                        void changeEntry(
-                                          occupant,
-                                          occupant.participantIds.filter((id) => id !== pid),
-                                        );
-                                      }}
-                                      className="shrink-0 px-1 text-[11px] font-bold text-rose-400 hover:text-rose-300"
+                                      className="min-w-0 text-left text-[10px] text-slate-200 underline decoration-slate-700 decoration-dotted"
                                     >
-                                      −
+                                      <PlayerName player={player} compact />
                                     </button>
-                                  )}
-                                </li>
+                                    {!isTodayLocked && (
+                                      <TextHint text="Remove player">
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          aria-label="Remove player"
+                                          onClick={() => {
+                                            void changeEntry(
+                                              occupant,
+                                              occupant.participantIds.filter((id) => id !== pid),
+                                            );
+                                          }}
+                                          className="shrink-0 px-1 text-[11px] font-bold text-rose-400 hover:text-rose-300"
+                                        >
+                                          −
+                                        </button>
+                                      </TextHint>
+                                    )}
+                                  </li>
+                                </PlayerTooltip>
                               );
                             })}
                           </ul>

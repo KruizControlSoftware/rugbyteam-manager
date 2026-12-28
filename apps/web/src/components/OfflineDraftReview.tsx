@@ -2,6 +2,8 @@ import { useState } from "react";
 import type { ReactNode } from "react";
 import { DraftLineupSchema } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import { STARTING_POSITIONS } from "@rugbyteam-manager/schemas";
+import type { VirtualPlayer } from "@rugbyteam-manager/schemas";
+import { PlayerName } from "./PlayerName";
 import type { DraftChoice, DraftReview } from "@/lib/dashboard-draft";
 import { useRecoveryPending } from "./RecoveryProvider";
 import { Button } from "./ui/button";
@@ -22,8 +24,9 @@ function lineupSlots(raw: string) {
     ...positions.map(({ number, label }) => ({
       label: number + ". " + label,
       id: starters[number],
+      lineupSlot: number,
     })),
-    ...replacementIds.map((id, index) => ({ label: "Bench " + (index + 1), id })),
+    ...replacementIds.map((id, index) => ({ label: "Bench " + (index + 1), id, lineupSlot: null })),
   ];
 }
 
@@ -32,11 +35,21 @@ export function LineupDifferences({
   players,
 }: {
   review: DraftReview;
-  players: ReadonlyMap<string, { name: string }>;
+  players: ReadonlyMap<string, VirtualPlayer>;
 }) {
   const current = lineupSlots(review.current);
   const offline = lineupSlots(review.offline);
-  const name = (id?: string | null) => (id ? (players.get(id)?.name ?? "Unavailable") : "Empty");
+  function name(slot: (typeof current)[number] | undefined) {
+    if (!slot?.id) {
+      return "Empty";
+    }
+    const player = players.get(slot.id);
+    return player ? (
+      <PlayerName player={{ ...player, lineupSlot: slot.lineupSlot }} />
+    ) : (
+      "Unavailable"
+    );
+  }
   return (
     <table className="w-full table-fixed text-left text-xs [overflow-wrap:anywhere] sm:text-sm">
       <caption className="sr-only">Changed positions and bench order</caption>
@@ -54,8 +67,8 @@ export function LineupDifferences({
           return a?.id === b?.id ? null : (
             <tr key={index} className="border-b border-slate-700">
               <th className="p-2 font-medium text-slate-300">{a?.label ?? b?.label}</th>
-              <td className="p-2">{name(a?.id)}</td>
-              <td className="p-2">{name(b?.id)}</td>
+              <td className="p-2">{name(a)}</td>
+              <td className="p-2">{name(b)}</td>
             </tr>
           );
         })}
@@ -111,6 +124,11 @@ export function OfflineDraftReview({
                 className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-600 px-3 py-2 text-sm has-checked:border-sky-300 has-checked:bg-sky-950"
               >
                 <input
+                  aria-description={
+                    option === "current"
+                      ? "In order to solve a synchronisation mismatch, select the visible data as your current version and discard the conflicting offline edit in memory on this device. You’ll still need to click Apply Choice to discard the edit in memory."
+                      : "To resolve the synchronisation mismatch, select the offline edit stored on this device as your current version. You’ll still need to save it after clicking Apply Choice."
+                  }
                   type="radio"
                   name="draft-choice"
                   className="accent-sky-400"
@@ -124,6 +142,11 @@ export function OfflineDraftReview({
         )}
         <DialogFooter>
           <Button
+            aria-description={
+              review.compatible
+                ? "Use the selected version as the version to keep using, discard the other and close this dialog. You’ll still need to save any changes."
+                : "Keep your current lineup and discard the offline lineup on this device. The offline lineup can no longer be used because your squad has changed."
+            }
             type="button"
             className="bg-sky-600 text-white hover:bg-sky-600"
             disabled={review.compatible && !choice}

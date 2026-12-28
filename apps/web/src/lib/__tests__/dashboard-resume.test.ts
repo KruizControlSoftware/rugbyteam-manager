@@ -58,6 +58,83 @@ test("a private tab reads the latest saved value once per return without shared 
   expect(t.apply.mock.calls.flat()).toEqual(["19:00", "18:00", "19:00"]);
 });
 
+test("late Home replies cannot publish values or open recovery during a tab return", async () => {
+  const t = simulateTab();
+  const old = t.beginRead();
+  expect(old()).toBe(true);
+  t.visible(false);
+  expect(old()).toBe(false);
+  t.visible(true);
+  t.focus();
+  // The next dashboard read is still coalescing. A visibility check alone
+  // would accept both a stale success and a stale failure at this point.
+  expect(t.read).not.toHaveBeenCalled();
+  expect(old()).toBe(false);
+  await t.settle();
+  expect(t.apply).toHaveBeenCalledTimes(1);
+  expect(old()).toBe(false);
+  expect(t.beginRead()()).toBe(true);
+});
+
+test("a new activation supersedes Home reads even without a hidden event", async () => {
+  const t = simulateTab();
+  const before = t.beginRead();
+  t.focus();
+  expect(before()).toBe(false);
+  const during = t.beginRead();
+  t.restore();
+  expect(during()).toBe(false);
+  await t.settle();
+  expect(t.read).toHaveBeenCalledTimes(1);
+  expect(t.failure).not.toHaveBeenCalled();
+});
+
+test("Leaderboard reads stop before a replacement snapshot can update the view", async () => {
+  const t = simulateTab();
+  let active = true;
+  const results = t.beginRead(() => active);
+  const poll = t.beginRead(() => active);
+  t.hide();
+  t.restore();
+  expect(results()).toBe(false);
+  expect(poll()).toBe(false);
+  expect(t.read).not.toHaveBeenCalled();
+  await t.settle();
+  const ranking = t.beginRead(() => active);
+  expect(ranking()).toBe(true);
+  active = false;
+  expect(ranking()).toBe(false);
+});
+
+test("explicit Retry survives a tab switch but cannot update a replaced query", async () => {
+  const t = simulateTab();
+  let active = true;
+  t.setBlocked(true);
+  const retry = t.beginRead(() => active, true);
+  t.visible(false);
+  t.visible(true);
+  await t.settle();
+  expect(t.read).not.toHaveBeenCalled();
+  expect(retry()).toBe(true);
+  active = false;
+  expect(retry()).toBe(false);
+});
+
+test("a save by itself keeps valid Home reads, a deferred refresh supersedes them", async () => {
+  const t = simulateTab();
+  const before = t.beginRead();
+  const finish = t.beginWrite();
+  expect(before()).toBe(true);
+  t.request();
+  expect(before()).toBe(false);
+  await t.settle();
+  expect(t.read).not.toHaveBeenCalled();
+  finish();
+  await t.settle();
+  expect(t.read).toHaveBeenCalledTimes(1);
+  expect(t.beginRead()()).toBe(true);
+});
+
 test("returning mid-save requests one fresh read on completion without another focus", async () => {
   const t = simulateTab();
   const finish = t.beginWrite();

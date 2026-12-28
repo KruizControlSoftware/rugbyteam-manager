@@ -1,3 +1,4 @@
+import { FloatingNotice } from "@/components/ui/notice";
 import { signedOutOrThrow } from "@/lib/auth-guard";
 import { useRecovery } from "@/components/RecoveryProvider";
 import { z } from "zod";
@@ -320,12 +321,7 @@ function AuthPage() {
 
         <CardContent>
           {serverError && (
-            <div
-              role="alert"
-              className="mb-4 rounded-md border border-red-500/40 bg-red-950/50 p-3 text-sm text-red-300"
-            >
-              {serverError}
-            </div>
+            <FloatingNotice message={serverError} onDismiss={() => setServerError(null)} />
           )}
 
           {infoMessage && (
@@ -353,11 +349,24 @@ function AuthPage() {
             }}
           >
             <TabsList aria-label="Authentication" className="grid grid-cols-3">
-              <TabsTrigger value="login" disabled={!!pending}>
+              <TabsTrigger
+                aria-description="Open the sign-in form to access your existing account."
+                value="login"
+                disabled={!!pending}
+              >
                 Login
               </TabsTrigger>
-              <TabsTrigger value="register">Register</TabsTrigger>
-              <TabsTrigger value="reset" disabled={!!pending}>
+              <TabsTrigger
+                aria-description="Open the registration form to create a new account."
+                value="register"
+              >
+                Register
+              </TabsTrigger>
+              <TabsTrigger
+                aria-description="Open the password reset form to regain access to your account."
+                value="reset"
+                disabled={!!pending}
+              >
                 Reset
               </TabsTrigger>
             </TabsList>
@@ -381,6 +390,7 @@ function AuthPage() {
                         attempt={loginAttempt}
                       >
                         <Input
+                          aria-description="Enter the email address you used to register your account."
                           id="login-email"
                           type="email"
                           placeholder="manager@club.com"
@@ -402,6 +412,7 @@ function AuthPage() {
                         attempt={loginAttempt}
                       >
                         <Input
+                          aria-description="Enter your account password. If you’ve forgotten it, use the Reset tab."
                           id="login-password"
                           type="password"
                           value={field.state.value}
@@ -415,7 +426,12 @@ function AuthPage() {
 
                 <loginForm.Subscribe selector={(s) => s.isSubmitting}>
                   {(isSubmitting) => (
-                    <Button type="submit" className="w-full" disabled={isSubmitting}>
+                    <Button
+                      aria-description="Sign in to your account using the email address and password you entered."
+                      type="submit"
+                      className="w-full"
+                      disabled={isSubmitting}
+                    >
                       {isSubmitting ? "Signing in..." : "Sign In"}
                     </Button>
                   )}
@@ -444,6 +460,7 @@ function AuthPage() {
                     <Label htmlFor="verify-code">6-Digit Verification Code</Label>
                     <ValidatedField message={codeError} attempt={codeAttempt}>
                       <Input
+                        aria-description="Enter the six-digit code sent to your email address. If you requested a new code, use the most recent one."
                         id="verify-code"
                         autoComplete="one-time-code"
                         disabled={!!busy}
@@ -462,11 +479,17 @@ function AuthPage() {
                     </ValidatedField>
                   </div>
 
-                  <Button type="submit" className="w-full" disabled={!!busy}>
+                  <Button
+                    aria-description="Submit your code to verify your email address and return to the Login tab."
+                    type="submit"
+                    className="w-full"
+                    disabled={!!busy}
+                  >
                     {busy === "confirm" ? "Verifying..." : "Confirm Email"}
                   </Button>
 
                   <Button
+                    aria-description="Request a new six-digit verification code by email. Please, check first if the current six-digit verification code has  arrived in your spam folder."
                     type="button"
                     variant="ghost"
                     className="w-full text-xs text-slate-400"
@@ -477,6 +500,7 @@ function AuthPage() {
                   </Button>
                   {(pending.duplicate || canReturnToLogin) && (
                     <Button
+                      aria-description="Return to the Login tab if you’ve already verified your email address in another tab or on another device."
                       type="button"
                       variant="ghost"
                       className="w-full text-sm"
@@ -505,6 +529,7 @@ function AuthPage() {
                           attempt={registerAttempt}
                         >
                           <Input
+                            aria-description="Enter the email address you’ll use to sign in. We’ll send your verification code to this address."
                             id="reg-email"
                             type="email"
                             placeholder="manager@club.com"
@@ -526,6 +551,7 @@ function AuthPage() {
                           attempt={registerAttempt}
                         >
                           <Input
+                            aria-description="Choose a password with at least 8 characters, including at least one uppercase letter and one number."
                             id="reg-password"
                             type="password"
                             placeholder="Min 8 chars, 1 uppercase, 1 number"
@@ -547,6 +573,7 @@ function AuthPage() {
                           attempt={registerAttempt}
                         >
                           <Input
+                            aria-description="Enter your password again to make sure both entries match."
                             id="reg-confirm"
                             type="password"
                             value={field.state.value}
@@ -560,7 +587,12 @@ function AuthPage() {
 
                   <registerForm.Subscribe selector={(s) => s.isSubmitting}>
                     {(isSubmitting) => (
-                      <Button type="submit" className="w-full" disabled={isSubmitting}>
+                      <Button
+                        aria-description="Submit your registration and receive a six-digit verification code by email."
+                        type="submit"
+                        className="w-full"
+                        disabled={isSubmitting}
+                      >
                         {isSubmitting ? "Creating account..." : "Create Manager Account"}
                       </Button>
                     )}
@@ -588,6 +620,7 @@ function AuthPage() {
                         attempt={resetAttempt}
                       >
                         <Input
+                          aria-description="Enter the email address linked to your account. We’ll send your password reset code to this address."
                           id="reset-email"
                           type="email"
                           disabled={resetStep === "CONFIRM"}
@@ -611,6 +644,7 @@ function AuthPage() {
                             attempt={resetAttempt}
                           >
                             <Input
+                              aria-description="Enter the six-digit password reset code sent to your email address. If you can’t find it, please also check your spam folder."
                               id="reset-code"
                               inputMode="numeric"
                               maxLength={6}
@@ -632,6 +666,7 @@ function AuthPage() {
                             attempt={resetAttempt}
                           >
                             <Input
+                              aria-description="Choose a new password with at least 8 characters, including at least one uppercase letter and one number."
                               id="reset-new-pw"
                               type="password"
                               value={field.state.value}
@@ -647,7 +682,16 @@ function AuthPage() {
 
                 <resetForm.Subscribe selector={(s) => s.isSubmitting}>
                   {(isSubmitting) => (
-                    <Button type="submit" className="w-full" disabled={isSubmitting}>
+                    <Button
+                      aria-description={
+                        resetStep === "REQUEST"
+                          ? "Request a six-digit password reset code by email."
+                          : "Submit your reset code and new password, then return to the Login tab to sign in."
+                      }
+                      type="submit"
+                      className="w-full"
+                      disabled={isSubmitting}
+                    >
                       {isSubmitting
                         ? "Processing..."
                         : resetStep === "REQUEST"
@@ -659,6 +703,7 @@ function AuthPage() {
 
                 {resetStep === "CONFIRM" && (
                   <Button
+                    aria-description="Go back and enter a different email address to request a password reset code."
                     type="button"
                     variant="ghost"
                     className="w-full text-xs text-slate-400"

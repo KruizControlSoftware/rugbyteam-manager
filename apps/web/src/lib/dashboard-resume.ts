@@ -12,6 +12,7 @@ export function createDashboardResume<T>() {
   let blocked = false;
   let requested: "dashboard" | (() => void) | undefined;
   let generation = 0;
+  let visit = 0;
   let timer: number | undefined;
 
   function invalidate() {
@@ -69,12 +70,22 @@ export function createDashboardResume<T>() {
     }
   }
 
+  // Subviews can receive replies before a returning tab's new revision renders.
+  // An explicit retry owns a blocking dialog across focus changes, but even a
+  // retry must stop when the originating view or query has been replaced.
+  function beginRead(active = () => true, retrying = false) {
+    const started = visit;
+    return () => active() && (retrying || (started === visit && !document.hidden));
+  }
+
   function leave() {
+    visit++;
     requested = undefined;
     invalidate();
   }
 
   function request() {
+    visit++;
     requested = "dashboard";
     schedule();
   }
@@ -137,5 +148,5 @@ export function createDashboardResume<T>() {
     };
   }
 
-  return { watch, beginWrite, setBlocked, request, requestFixtures };
+  return { watch, beginRead, beginWrite, setBlocked, request, requestFixtures };
 }

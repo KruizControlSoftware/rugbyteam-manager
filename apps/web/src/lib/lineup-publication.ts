@@ -3,8 +3,8 @@ import type { DraftLineup } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import { createDashboardSave } from "./dashboard-save";
 import type { Retry } from "./recovery";
 
-// Compare the actual published slots, including bench order. A draft can be
-// saved, restored or undone independently of the team's published lineup.
+// Bench order is now derived from templates. Preserve any older published
+// order until a starter changes or a missing/invalid slot needs repairing.
 export function lineupToPublish(
   lineup: DraftLineup,
   players: ReadonlyMap<string, { lineupSlot?: number | null }>,
@@ -24,7 +24,14 @@ export function lineupToPublish(
     }
     assignments.push({ playerId, lineupSlot: index + 1, previousSlot: player.lineupSlot ?? null });
   }
-  return assignments.some((a) => a.lineupSlot !== a.previousSlot) ? assignments : null;
+  const published = new Set(assignments.map((a) => a.previousSlot));
+  return assignments.some(({ lineupSlot, previousSlot }) =>
+    lineupSlot <= STARTING_POSITIONS.length
+      ? lineupSlot !== previousSlot
+      : !published.has(lineupSlot),
+  )
+    ? assignments
+    : null;
 }
 
 type Publication = {

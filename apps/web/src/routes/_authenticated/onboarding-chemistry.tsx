@@ -1,3 +1,4 @@
+import { FloatingNotice } from "@/components/ui/notice";
 import { clubScope } from "@/lib/manager-data";
 import { assertServiceResult } from "@/lib/manager-data";
 import { useOnboardingGuard } from "@/lib/use-onboarding-guard";
@@ -16,7 +17,10 @@ import {
   chemistryDraftFailure,
 } from "@/lib/chemistry-draft";
 import { useEffect, useState } from "react";
-import { loadOnboardingPlayers } from "@/routes/-onboarding";
+import { OnboardingLineupProvider } from "@/components/DashboardRefresh";
+import { MatchdayLineupPitch } from "@/components/MatchdayLineupPitch";
+import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { loadOnboardingPlayers, onboardingPlayers } from "@/routes/-onboarding";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import {
   TOTAL_INITIAL_SQUAD_SIZE,
@@ -68,12 +72,15 @@ export const Route = createFileRoute("/_authenticated/onboarding-chemistry")({
           id: String(rawProfile.id),
           createdAt: rawProfile.createdAt,
           teamName: String(rawProfile.teamName),
+          lineupDraft:
+            typeof rawProfile.lineupEditDraft === "string" ? rawProfile.lineupEditDraft : null,
           savedDraft:
             typeof rawProfile.onboardingPlayerDraft === "string"
               ? rawProfile.onboardingPlayerDraft
               : null,
         },
         pooledPoints,
+        players: onboardingPlayers(clubPlayers),
       };
     },
   },
@@ -84,19 +91,20 @@ export const Route = createFileRoute("/_authenticated/onboarding-chemistry")({
 });
 
 function OnboardingChemistryPage() {
-  const { profile, pooledPoints } = Route.useLoaderData();
+  const { profile, pooledPoints, players } = Route.useLoaderData();
   const navigate = useNavigate();
 
   const [draft] = useState(() => createChemistryDraft(profile, profile.savedDraft, pooledPoints));
   const recover = useRecovery();
   const [skills, setSkills] = useState(draft.skills);
-  const [submitted, setSubmitted] = useState(draft.submitted);
+  const [submittedRevision, setSubmittedRevision] = useState(draft.submittedRevision);
+  const [locking, setLocking] = useState(false);
   const [sync, setSync] = useState<
     "idle" | "saving" | "saved" | ReturnType<typeof chemistryDraftFailure>
   >(draft.restoreLocal ? "saving" : "idle");
   const [retrying, setRetrying] = useState(false);
   const [setupStage, setSetupStage] = useState<TeamSetupStage | null>(null);
-  const isConfirming = setupStage !== null;
+  const isConfirming = locking || setupStage !== null;
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const blocked =
@@ -106,7 +114,8 @@ function OnboardingChemistryPage() {
     "/onboarding-chemistry",
     blocked || isConfirming || draft.invalid,
   );
-  const readOnly = guard.stale || draft.invalid || submitted || isConfirming || blocked;
+  const readOnly =
+    guard.stale || draft.invalid || Boolean(submittedRevision) || isConfirming || blocked;
   const canConfirm = !draft.invalid && !isConfirming && !blocked;
   useEffect(() => {
     if (sync !== "saving" || readOnly) {
@@ -173,40 +182,57 @@ function OnboardingChemistryPage() {
     }
     setErrorMsg(null);
     const parsed = TeamChemistryInputSchema.safeParse(skills);
-    if (!parsed.success || (!submitted && spent > pooledPoints)) {
+    if (!parsed.success || spent > pooledPoints) {
       setErrorMsg("Invalid team skill allocation or budget exceeded.");
       return;
     }
 
-    setSetupStage("team");
+    setLocking(true);
     try {
       if (!(await guard.check())) {
         return;
       }
+      setSubmittedRevision(await draft.submit(parsed.data));
+      setSync("saved");
+    } catch (error) {
+      if (!recover(error)) {
+        setErrorMsg(error instanceof Error ? error.message : "Could not lock team skills.");
+      }
+    } finally {
+      setLocking(false);
+    }
+  }
+
+  async function finishOnboarding(expectedLineupDraft: string) {
+    setSetupStage("team");
+    try {
+      if (!submittedRevision || !(await guard.check())) {
+        throw new Error("Please reload to verify the current onboarding step.");
+      }
       const client = await loadAmplifyDataClient();
-      const submittedRevision = await draft.submit(parsed.data);
-      setSubmitted(true);
       setSetupStage("championship");
-      // Require the revision-aware API. An older deployment must never receive a
-      // request to activate the squad without initializing the players atomically.
       const result = await client.graphql<GraphQLQuery<{ initializeFirstSeason: boolean }>>({
-        query: `mutation ResumeSetup($id: ID!, $revision: String!) {
-          initializeFirstSeason(managerProfileId:$id, submittedRevision:$revision)
+        query: `mutation ResumeSetup($id: ID!, $revision: String!, $lineup: String!) {
+          initializeFirstSeason(managerProfileId:$id, submittedRevision:$revision, expectedLineupDraft:$lineup)
         }`,
-        variables: { id: profile.id, revision: submittedRevision },
+        variables: { id: profile.id, revision: submittedRevision, lineup: expectedLineupDraft },
       });
       assertServiceResult(
         result.errors,
         "Failed to initialize the season.",
         "data" in result && (result.data?.initializeFirstSeason ?? false),
       );
-      draft.clearLocalAfterActivation();
       setSetupStage("dashboard");
-      await navigate({ replace: true, to: "/" });
     } catch (error) {
-      if (!recover(error)) {
-        setErrorMsg(error instanceof Error ? error.message : "Could not finalize setup.");
-      }
+      setSetupStage(null);
+      throw error;
+    }
+  }
+
+  async function openDashboard() {
+    draft.clearLocalAfterActivation();
+    try {
+      await navigate({ replace: true, to: "/" });
     } finally {
       setSetupStage(null);
     }
@@ -214,6 +240,36 @@ function OnboardingChemistryPage() {
 
   if (guard.stale) {
     return <RecoveryDialog sync="conflict" />;
+  }
+  if (submittedRevision && !draft.invalid) {
+    return (
+      <div {...guard.events}>
+        <Dialog open>
+          <DialogContent
+            showCloseButton={false}
+            onEscapeKeyDown={(e) => e.preventDefault()}
+            onInteractOutside={(e) => e.preventDefault()}
+            className="max-h-[96dvh] w-[calc(100%-1rem)] max-w-7xl grid-cols-[minmax(0,1fr)] gap-0 overflow-y-auto border-slate-700 bg-slate-950 p-0 text-slate-100 sm:max-w-7xl"
+          >
+            <DialogTitle className="sr-only">Matchday Lineup</DialogTitle>
+            <DialogDescription className="sr-only">
+              Assign all 15 starting positions to finish onboarding.
+            </DialogDescription>
+            <OnboardingLineupProvider club={profile}>
+              <MatchdayLineupPitch
+                managerProfileId={profile.id}
+                players={players}
+                lineupRevision={0}
+                lineupDraft={profile.lineupDraft}
+                finishOnboarding={finishOnboarding}
+                onSaved={openDashboard}
+              />
+            </OnboardingLineupProvider>
+          </DialogContent>
+        </Dialog>
+        {setupStage && <TeamSetupDialog stage={setupStage} />}
+      </div>
+    );
   }
   return (
     <div {...guard.events} className="min-h-screen px-4 py-8 text-slate-100">
@@ -251,14 +307,7 @@ function OnboardingChemistryPage() {
                 message="The saved draft could not be verified against the current pool. Please reload this window before continuing."
               />
             )}
-            {errorMsg && (
-              <div
-                role="alert"
-                className="rounded-md border border-red-500/40 bg-red-950/50 p-3 text-sm text-red-300"
-              >
-                {errorMsg}
-              </div>
-            )}
+            {errorMsg && <FloatingNotice message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
 
             <div className="grid gap-6 md:grid-cols-2">
               {SKILL_GROUPS.map((group) => (
@@ -294,6 +343,7 @@ function OnboardingChemistryPage() {
 
                             <div className="flex items-center gap-1.5">
                               <Button
+                                aria-description="Decrease this skill by 1 and return the training points to your Savings Pool. The number of points refunded is shown underneath the skill name."
                                 type="button"
                                 variant="outline"
                                 size="sm"
@@ -309,6 +359,7 @@ function OnboardingChemistryPage() {
                                 className="w-8 text-center text-sm font-bold tabular-nums"
                               />
                               <Button
+                                aria-description="Increase this skill by 1 using training points from your Savings Pool. The number of points required is shown underneath the skill name."
                                 type="button"
                                 variant="outline"
                                 size="sm"
@@ -319,6 +370,7 @@ function OnboardingChemistryPage() {
                                 +
                               </Button>
                               <Button
+                                aria-description="Increase this skill by 5 using training points from your Savings Pool. This costs five times the amount shown underneath the skill name."
                                 type="button"
                                 variant="secondary"
                                 size="sm"
@@ -342,6 +394,7 @@ function OnboardingChemistryPage() {
 
             <div className="grid items-center gap-3 border-t border-slate-800 pt-4 md:grid-cols-[1fr_auto_1fr]">
               <Button
+                aria-description="Reset all six team skills to 40 and refund all training points spent on them to your Savings Pool."
                 type="button"
                 variant="outline"
                 className="md:justify-self-start"
@@ -362,44 +415,41 @@ function OnboardingChemistryPage() {
                 )}
               </div>
 
-              {submitted ? (
-                <Button
-                  type="button"
-                  disabled={!canConfirm}
-                  onClick={() => void handleConfirmAndLock()}
+              {!blocked && (
+                <OnboardingLockDialog
+                  hints={{
+                    trigger:
+                      "Opens the confirmation dialog asking whether you want to lock your team skills and proceed to the last phase of the onboarding process: Your Matchday Lineup. You can still cancel and adjust your skills. Once you lock them, you lose any training points left in your Savings Pool.",
+                    acknowledgement:
+                      "Tick this checkbox to enable the ‘Lock Permanently’ button. This is a precaution, because lok permanently will lock your team skills for manual editing and any unspent trainings points will be lost.",
+                    cancel:
+                      "Close this dialog without locking your team skills. Your current allocations stay in place so you can adjust them or spend any remaining training points.",
+                    confirm:
+                      "Permanently lock your team skills and proceed to the final step of onboarding: Your Matchday Lineup. You’ll lose any unspent training points and can no longer edit these skills manually. Your team skills will now only increase by assigning training drills and playing matches.",
+                  }}
+                  triggerLabel={isConfirming ? "Locking Skills…" : "Lock Skills & Proceed"}
                   className="h-auto whitespace-normal bg-emerald-600 text-white hover:bg-emerald-500 md:justify-self-end"
+                  disabled={!canConfirm}
+                  acknowledgement="I am satisfied with my current team skill allocation."
+                  onLock={handleConfirmAndLock}
                 >
-                  {isConfirming ? "Locking Setup..." : "Retry Setup"}
-                </Button>
-              ) : (
-                !blocked && (
-                  <OnboardingLockDialog
-                    triggerLabel={isConfirming ? "Locking Setup..." : "Lock Skills & Proceed"}
-                    className="h-auto whitespace-normal bg-emerald-600 text-white hover:bg-emerald-500 md:justify-self-end"
-                    disabled={!canConfirm}
-                    acknowledgement="I am satisfied with my current team skill allocation."
-                    onLock={handleConfirmAndLock}
-                  >
-                    Locking your team skills permanently closes this editor. You will lose any
-                    unused points in the Savings Pool.
-                    {canSpendTeamPoints(skills, remaining) && (
-                      <span className="block my-4 font-medium text-amber-300">
-                        Be aware: You have not spent all your points and can still improve your
-                        team.
-                      </span>
-                    )}
-                    <span className="mt-4 block">
-                      Do you still want to proceed? Select the checkbox to enable the &quot;Lock
-                      Permanently&quot; button.
+                  Locking your team skills permanently closes this editor. You will lose any unused
+                  points in the Savings Pool. Next, choose your matchday lineup.
+                  {canSpendTeamPoints(skills, remaining) && (
+                    <span className="block my-4 font-medium text-amber-300">
+                      Be aware: You have not spent all your points and can still improve your team.
                     </span>
-                  </OnboardingLockDialog>
-                )
+                  )}
+                  <span className="mt-4 block">
+                    Do you still want to proceed? Select the checkbox to enable the &quot;Lock
+                    Permanently&quot; button.
+                  </span>
+                </OnboardingLockDialog>
               )}
             </div>
           </CardContent>
         </Card>
       </div>
-      {setupStage && <TeamSetupDialog stage={setupStage} />}
       {blocked && (
         <RecoveryDialog
           sync={sync === "failed" ? "reload" : sync}

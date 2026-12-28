@@ -1,4 +1,5 @@
 import { MAX_ACTIVE_PLAYERS, STARTING_POSITIONS } from "./player.js";
+import { matchReplacementPositions } from "./replacement-priorities.ts";
 
 interface LineupPlayer {
   id: string;
@@ -41,9 +42,13 @@ export function starterIds(players: ReadonlyArray<LineupPlayer>) {
 // Use the original roster here. The display list groups duplicate templates
 // together, and STARTING_POSITIONS is arranged by pitch coordinates.
 export function autoAssignLineup(players: ReadonlyArray<LineupPlayer>) {
+  return proposeLineup(players, "auto-assign");
+}
+
+function proposeLineup(players: ReadonlyArray<LineupPlayer>, mode: "auto-assign" | "temporary") {
   const numberedPositions = [...STARTING_POSITIONS].sort((a, b) => a.number - b.number);
   const preferred = starterIds(players);
-  const available = players
+  let available = players
     .filter((player) => player.status === "active")
     .sort(
       (a, b) =>
@@ -68,13 +73,28 @@ export function autoAssignLineup(players: ReadonlyArray<LineupPlayer>) {
     (player, position) =>
       player.lineupSlot === position.number && templatePosition(player) === position.number,
   );
-  fill((player, position) => templatePosition(player) === position.number);
+  if (mode === "auto-assign") {
+    const vacancies = numberedPositions.filter(({ number }) => !starters[number]);
+    const assignments = matchReplacementPositions(
+      vacancies.map(({ number }) => number),
+      available.map(templatePosition),
+    );
+    for (const [slot, index] of assignments) {
+      starters[slot] = available[index].id;
+    }
+    const selected = new Set(assignments.values());
+    available = available.filter((_, index) => !selected.has(index));
+  } else {
+    fill((player, position) => templatePosition(player) === position.number);
+  }
   fill((player, position) => player.lineupSlot === position.number);
-  fill(
-    (player, position) =>
-      STARTING_POSITIONS.find((item) => item.number === templatePosition(player))?.unit ===
-      position.unit,
-  );
+  if (mode === "temporary") {
+    fill(
+      (player, position) =>
+        STARTING_POSITIONS.find((item) => item.number === templatePosition(player))?.unit ===
+        position.unit,
+    );
+  }
   fill(() => true);
 
   return { starters, replacementIds: available.map((player) => player.id) };
@@ -94,7 +114,9 @@ export function effectiveMatchLineup<T extends LineupPlayer>(players: ReadonlyAr
     return ordered.map((player, index) => ({ player, lineupSlot: index + 1 }));
   }
 
-  const { starters, replacementIds } = autoAssignLineup(ordered.sort(byCreationOrder));
+  // The overlap policy is opt-in via the editor. Keep the existing temporary
+  // kick-off, preview and rest calculations until the manager publishes.
+  const { starters, replacementIds } = proposeLineup(ordered.sort(byCreationOrder), "temporary");
   // Retain holes in a short-handed XV, so a specialist still plays in their own position.
   const slots = Array.from({ length: STARTING_POSITIONS.length }, (_, i) => starters[i + 1]);
   return [...slots, ...replacementIds].slice(0, MAX_ACTIVE_PLAYERS).flatMap((id, index) => {

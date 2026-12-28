@@ -40,7 +40,7 @@ function rosterTemplate(player: PlayerTemplateSelection) {
   return numberedPositions.find((p) => p.number === number);
 }
 
-export function rosterPositionLabel(player: VirtualPlayer) {
+export function rosterPositionLabel(player: PlayerTemplateSelection) {
   return rosterTemplate(player)?.label ?? "Custom Setting";
 }
 

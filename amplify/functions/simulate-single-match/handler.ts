@@ -438,6 +438,7 @@ interface MatchPlayerSnapshot {
   status: unknown;
   positionGroup: unknown;
   lineupSlot: unknown;
+  templatePosition: number | null;
   constitution: unknown;
   height: unknown;
   strength: unknown;
@@ -465,6 +466,8 @@ interface MatchPlayerSource {
   status?: unknown;
   positionGroup?: unknown;
   lineupSlot?: unknown;
+  templatePosition?: unknown;
+  templateApplied?: unknown;
   constitution?: unknown;
   height?: unknown;
   strength?: unknown;
@@ -528,6 +531,10 @@ function readPlayerSnapshot(player: MatchPlayerSource): MatchPlayerSnapshot {
     status: player.status,
     positionGroup: player.positionGroup,
     lineupSlot: player.lineupSlot,
+    templatePosition:
+      player.templateApplied !== false && typeof player.templatePosition === "number"
+        ? player.templatePosition
+        : null,
     constitution: player.constitution,
     height: player.height,
     strength: player.strength,
@@ -663,6 +670,9 @@ function placeRoster(
       positionGroup: String(player.positionGroup ?? ""),
       lineupSlot: slot,
       attributes: {
+        // Keep the original template with the player. Only the slot moves on
+        // substitution or replay. Calculate Quality on demand from both.
+        templatePosition: player.templatePosition,
         constitution: player.constitution,
         height: player.height,
         strength: player.strength,
@@ -787,6 +797,7 @@ async function settleChallengeRanking(match: Schema["Match"]["type"]) {
     const nowIso = new Date().toISOString();
     const actions: NonNullable<TransactWriteItemsCommandInput["TransactItems"]> = [];
 
+    let homeDelta = 0;
     if (challengerWon) {
       const [challenger, opponent] = await Promise.all([
         client.models.GlobalRanking.get({ id: challengerTeamId }),
@@ -816,6 +827,7 @@ async function settleChallengeRanking(match: Schema["Match"]["type"]) {
       // A legacy claim or a changed ranking must never move a winning
       // challenger down. Record the settlement even when no swap is due.
       if (isHigherRank(opponentRank, challengerRank)) {
+        homeDelta = (challengerTeamId === homeTeamId ? 1 : -1) * (challengerRank - opponentRank);
         actions.push(
           {
             Update: {
@@ -853,10 +865,13 @@ async function settleChallengeRanking(match: Schema["Match"]["type"]) {
       Update: {
         TableName: sessionTableName,
         Key: { id: { S: String(match.id) } },
-        UpdateExpression: "SET #settledAt = :settledAt",
+        UpdateExpression: "SET #settledAt = :settledAt, challengeHomeDelta = :homeDelta",
         ConditionExpression: "attribute_exists(id) AND attribute_not_exists(#settledAt)",
         ExpressionAttributeNames: { "#settledAt": "challengeRankingSettledAtIso" },
-        ExpressionAttributeValues: { ":settledAt": { S: nowIso } },
+        ExpressionAttributeValues: {
+          ":settledAt": { S: nowIso },
+          ":homeDelta": { N: String(homeDelta) },
+        },
       },
     });
 

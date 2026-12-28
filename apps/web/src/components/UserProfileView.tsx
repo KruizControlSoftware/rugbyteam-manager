@@ -1,3 +1,4 @@
+import { FloatingNotice } from "@/components/ui/notice";
 import { assertServiceResult } from "@/lib/manager-data";
 import type { DashboardDrafts } from "@/lib/dashboard-draft";
 import { useDashboardDraft } from "@/lib/use-dashboard-draft";
@@ -7,7 +8,7 @@ import { OfflineDraftReview } from "./OfflineDraftReview";
 import { aliasTakenMessage, clubFormSchema } from "@/lib/club-validation";
 import { ValidatedField } from "@/components/ui/validated-field";
 import { useLayoutEffect, useRef, useState } from "react";
-import { fetchAuthSession, getCurrentUser } from "aws-amplify/auth";
+import { fetchAuthSession, getCurrentUser, signOut } from "aws-amplify/auth";
 import { uploadData } from "aws-amplify/storage";
 import { z } from "zod";
 import { X } from "lucide-react";
@@ -398,12 +399,14 @@ export function UserProfileView({
         if (active()) {
           setConfirmation(undefined);
           onDeletionScheduled(String(data), confirmation.expectedRevision + 1);
-          if (mounted.current) {
-            onClose();
-          }
         }
       },
-      refresh: onRefresh,
+      // Only after acknowledgement. A failed sign-out can retry without
+      // submitting the deletion request again, even after switching panels.
+      async refresh() {
+        await signOut();
+        window.location.replace("/auth");
+      },
       failure(scheduleError) {
         setError(
           scheduleError instanceof Error
@@ -426,17 +429,13 @@ export function UserProfileView({
           User Profile
         </h2>
         <div className="flex flex-wrap items-center justify-end gap-2">
+          {ignored && <FloatingNotice message="Outdated draft skipped." />}
           <span role="status" className="text-xs text-slate-300">
-            {ignored
-              ? "Outdated draft skipped"
-              : pending
-                ? "Saving draft…"
-                : dirty
-                  ? "Draft saved"
-                  : ""}
+            {pending ? "Saving draft…" : dirty ? "Draft saved" : ""}
           </span>
           {dirty && (
             <Button
+              aria-description="Discard your unsaved changes and restore your last saved profile details."
               size="sm"
               type="button"
               variant="outline"
@@ -454,6 +453,7 @@ export function UserProfileView({
             </Button>
           )}
           <Button
+            aria-description="Save your profile changes and return to your club dashboard."
             type="button"
             variant="ghost"
             size="icon"
@@ -473,6 +473,7 @@ export function UserProfileView({
               <Label htmlFor="user-profile-alias">Alias</Label>
               <ValidatedField message={errorsByField?.alias?.[0] ?? aliasError} attempt={attempt}>
                 <Input
+                  aria-description="Choose a unique manager alias of 3–30 characters using letters, numbers, hyphens or underscores."
                   id="user-profile-alias"
                   maxLength={30}
                   value={alias}
@@ -488,6 +489,7 @@ export function UserProfileView({
               <Label htmlFor="user-profile-team">Team</Label>
               <ValidatedField message={errorsByField?.teamName?.[0]} attempt={attempt}>
                 <Input
+                  aria-description="Enter a team name of 3–32 characters using letters, numbers, spaces, hyphens or apostrophes."
                   id="user-profile-team"
                   maxLength={32}
                   value={teamName}
@@ -500,7 +502,11 @@ export function UserProfileView({
               <Label htmlFor="user-profile-nationality">Nationality</Label>
               <Select value={nationality} disabled={busy} onValueChange={setNationality}>
                 <ValidatedField message={errorsByField?.nationality?.[0]} attempt={attempt}>
-                  <SelectTrigger id="user-profile-nationality" className="w-full">
+                  <SelectTrigger
+                    aria-description="Select a country that you would like your club to represent."
+                    id="user-profile-nationality"
+                    className="w-full"
+                  >
                     <SelectValue />
                   </SelectTrigger>
                 </ValidatedField>
@@ -526,7 +532,11 @@ export function UserProfileView({
                 }}
               >
                 <ValidatedField message={errorsByField?.preferredLanguage?.[0]} attempt={attempt}>
-                  <SelectTrigger id="user-profile-language" className="w-full">
+                  <SelectTrigger
+                    aria-description="Select your preferred language for the game."
+                    id="user-profile-language"
+                    className="w-full"
+                  >
                     <SelectValue />
                   </SelectTrigger>
                 </ValidatedField>
@@ -572,6 +582,7 @@ export function UserProfileView({
                 <Label htmlFor="user-profile-avatar">Avatar</Label>
                 <ValidatedField message={avatarError} attempt={avatarAttempt}>
                   <Input
+                    aria-description="Choose an image to replace your avatar. It will be centrally cropped to 128 by 128 pixels and will be saved immediately."
                     ref={fileInputRef}
                     id="user-profile-avatar"
                     type="file"
@@ -590,6 +601,7 @@ export function UserProfileView({
 
           <div className="flex items-end justify-end lg:pl-8">
             <Button
+              aria-description="Review what happens when you delete your account. Deletion is only scheduled if you confirm."
               type="button"
               variant="destructive"
               disabled={busy || deletionPending}
@@ -606,13 +618,8 @@ export function UserProfileView({
             </Button>
           </div>
 
-          {error && (
-            <p
-              className="rounded-md border border-red-500/40 bg-red-950/40 p-3 text-sm text-red-200 lg:col-span-2"
-              role="alert"
-            >
-              {error}
-            </p>
+          {error && !confirmation && (
+            <FloatingNotice message={error} onDismiss={() => setError(null)} />
           )}
         </div>
       </div>
@@ -652,17 +659,15 @@ export function UserProfileView({
             </DialogDescription>
             <p className="text-xs text-slate-400">
               Your club, profile and login will be permanently deleted on the first day of the month
-              following the 32-day waiting period. You can undo this until deletion starts. To play
-              again after deletion, register a new account.
+              following the 32-day waiting period. You’ll be logged out immediately. Sign in again
+              to undo this before deletion starts. To play again after deletion, register a new
+              account.
             </p>
           </DialogHeader>
-          {error && (
-            <p className="text-sm text-red-300" role="alert">
-              {error}
-            </p>
-          )}
+          {error && <FloatingNotice message={error} onDismiss={() => setError(null)} />}
           <DialogFooter>
             <Button
+              aria-description="Close this dialog if you decided to keep your account active after all."
               type="button"
               variant="outline"
               autoFocus
@@ -672,6 +677,7 @@ export function UserProfileView({
               Don&apos;t Delete
             </Button>
             <Button
+              aria-description="Schedule your account for permanent deletion and log out immediately. You can sign in again to cancel before deletion starts."
               type="button"
               variant="destructive"
               disabled={isSchedulingDeletion}

@@ -1,12 +1,44 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vite-plus/test";
 import { AppMenu, AppMenuItem } from "../components/ui/app-menu";
+import { DashboardPlaceholder } from "../components/DashboardPlaceholder";
 import { Table } from "../components/ui/table";
+import { DEFAULT_TOOLTIP_DELAY } from "../components/ui/tooltip";
+import { CriticalNotice, FloatingNotice } from "../components/ui/notice";
 
 const views = import.meta.glob<string>(["../routes/**/*.tsx", "../components/**/*.tsx"], {
   query: "?raw",
   import: "default",
   eager: true,
+});
+
+test("hover hints use the shared delay and avoid browser-controlled title tooltips", () => {
+  expect(DEFAULT_TOOLTIP_DELAY).toBe(1200);
+  const overrides = Object.keys(views).filter((path) => /\bdelayDuration=\{\d/.test(views[path]));
+  expect(overrides).toEqual([]);
+  // Interactive previews use popovers and do not inherit TooltipProvider's delay.
+  const previews = views["../components/SquadPlayerAttributes.tsx"];
+  for (const handler of previews.matchAll(
+    /onPointer(?:Enter|Over)=\{\(event\) => \{([\s\S]*?)\}\}/g,
+  )) {
+    expect(handler[1]).toContain("DEFAULT_TOOLTIP_DELAY");
+  }
+  const nativeHints = Object.keys(views).filter((path) =>
+    /<(?:[a-z][\w-]*|Button|Link)\b[^>]*\stitle=/.test(views[path]),
+  );
+  expect(nativeHints).toEqual([]);
+});
+
+test("nonblocking warnings float without reflow and blocking errors stay prominent", () => {
+  const warning = renderToStaticMarkup(<FloatingNotice above message="Already assigned" />);
+  expect(warning).toContain('role="status"');
+  expect(warning).toContain("absolute");
+  expect(warning).toContain("text-amber-200");
+  expect(renderToStaticMarkup(<FloatingNotice message="Unavailable" />)).toContain("fixed");
+  const failure = renderToStaticMarkup(<CriticalNotice message="Could not load the match" />);
+  expect(failure).toContain('role="alert"');
+  expect(failure).toContain("border-red-400");
+  expect(failure).not.toContain("fixed");
 });
 
 test("app menus start collapsed and expose their state to keyboard users", () => {
@@ -20,6 +52,17 @@ test("app menus start collapsed and expose their state to keyboard users", () =>
   expect(html).toContain('aria-haspopup="menu"');
   expect(html).toContain('aria-expanded="false"');
   expect(html).not.toContain('role="menuitem"');
+});
+
+test.each([
+  ["account", "Account"],
+  ["messages", "Message Center"],
+  ["wiki", "Wiki"],
+  ["support", "Support"],
+] as const)("the %s placeholder has its own heading and no active form", (view, title) => {
+  const html = renderToStaticMarkup(<DashboardPlaceholder view={view} />);
+  expect(html).toContain(`>${title}</h1>`);
+  expect(html).not.toContain("<form");
 });
 
 test("routes use the shared dropdown behavior for action menus", () => {

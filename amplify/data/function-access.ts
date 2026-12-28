@@ -22,6 +22,9 @@ export const dataFields = {
   createInitialSquad: ["listProfileDeletionRunsByOwnerSub"],
   saveManagerLineup: ["listPlayersByManagerProfileId"],
   getManagerSeasonView: [
+    "getMatchSession",
+    "listMatchesBySeasonDivisionAndCompetition",
+    "listMatchesByCupLevelAndSeason",
     "getManagerProfile",
     "listArchivesByDivisionAndSeason",
     "listBotsBySeasonAndDivision",
@@ -35,6 +38,7 @@ export const dataFields = {
     "listMatchesByHomeTeamAndDate",
   ],
   getMatchMenuAvailability: [
+    "getGlobalRanking",
     "getManagerProfile",
     "listGlobalRankingsByGlobalRankingPartition",
     "listMatchesByAwayTeamAndDate",
@@ -52,6 +56,9 @@ export const dataFields = {
     "getGlobalRanking",
     "getManagerProfile",
     "listGlobalRankingsByGlobalRankingPartition",
+    "listMatchHistoryByManagerAndDate",
+    "listMatchesByAwayTeamAndDate",
+    "listMatchesByHomeTeamAndDate",
     "listMatchesByStatusAndDate",
     "listPlayersByManagerProfileId",
   ],

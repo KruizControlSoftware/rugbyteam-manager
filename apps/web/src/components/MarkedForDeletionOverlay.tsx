@@ -1,3 +1,4 @@
+import { FloatingNotice } from "@/components/ui/notice";
 import { assertServiceResult } from "@/lib/manager-data";
 import { localDateTime } from "@/lib/local-time";
 import { useState } from "react";
@@ -78,12 +79,9 @@ export function MarkedForDeletionOverlay({
           Your club and login will also be deleted. To play again after deletion, register a new
           account.
         </p>
-        {error && (
-          <p className="mt-3 text-sm text-red-300" role="alert">
-            {error}
-          </p>
-        )}
+        {error && <FloatingNotice message={error} onDismiss={() => setError(null)} />}
         <Button
+          aria-description="Cancel the scheduled deletion and keep your account, profile, team, players and any progress that you have made."
           className="mt-5"
           type="button"
           variant="outline"

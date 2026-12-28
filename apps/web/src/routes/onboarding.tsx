@@ -1,3 +1,4 @@
+import { CriticalNotice, FloatingNotice } from "@/components/ui/notice";
 import { assertServiceResult } from "@/lib/manager-data";
 import { useOnboardingGuard } from "@/lib/use-onboarding-guard";
 import { signedOutOrThrow } from "@/lib/auth-guard";
@@ -314,11 +315,11 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
   if (avatarWarning) {
     return (
       <div className="mx-auto max-w-md space-y-4 rounded-lg bg-card p-6 text-white">
-        <p role="alert">
-          Your club was saved. We could not confirm your avatar upload. You can check or replace it
-          in Profile after onboarding.
-        </p>
-        <Button onClick={() => void navigate({ replace: true, to: "/onboarding-squad" })}>
+        <CriticalNotice message="Your club was saved. We could not confirm your avatar upload. You can check or replace it in Profile after onboarding." />
+        <Button
+          aria-description="Establish your club and start the next onboarding phase: Create your players and build your squad. You can check or replace your avatar in User Profile via the user menu after the onboarding process has completed."
+          onClick={() => void navigate({ replace: true, to: "/onboarding-squad" })}
+        >
           Continue to Squad
         </Button>
       </div>
@@ -341,12 +342,7 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
 
         <CardContent className="px-4 sm:px-6">
           {serverError && (
-            <div
-              role="alert"
-              className="mb-4 rounded-md border border-red-500/40 bg-red-950/50 p-3 text-sm text-red-300"
-            >
-              {serverError}
-            </div>
+            <FloatingNotice message={serverError} onDismiss={() => setServerError(null)} />
           )}
 
           <form
@@ -378,6 +374,7 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
                       <Label htmlFor="avatar-upload">Manager Avatar (Optional, 128×128 JPG)</Label>
                       <ValidatedField message={avatarError} attempt={avatarAttempt}>
                         <Input
+                          aria-description="Choose an image for your avatar. It will be centrally cropped to 128 by 128 pixels and saved when you establish your club."
                           id="avatar-upload"
                           className="max-sm:px-2 max-sm:text-sm"
                           disabled={processingAvatar}
@@ -401,6 +398,7 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
                           attempt={attempt}
                         >
                           <Input
+                            aria-description="Choose a unique manager alias of 3–30 characters using letters, numbers, hyphens or underscores."
                             id="manager-alias"
                             maxLength={30}
                             placeholder="e.g., ScrumMaster_NL"
@@ -429,6 +427,7 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
                           attempt={attempt}
                         >
                           <Input
+                            aria-description="Enter a team name of 3–32 characters using letters, numbers, spaces, hyphens or apostrophes."
                             id="team-name"
                             maxLength={32}
                             placeholder="e.g., Haagsche Rugby Club"
@@ -454,7 +453,11 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
                             message={field.state.meta.errors[0]?.message}
                             attempt={attempt}
                           >
-                            <SelectTrigger id="nationality" className="w-full">
+                            <SelectTrigger
+                              aria-description="Select a country that you would like your club to represent."
+                              id="nationality"
+                              className="w-full"
+                            >
                               <SelectValue placeholder="Select a nation" />
                             </SelectTrigger>
                           </ValidatedField>
@@ -494,7 +497,11 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
                             message={field.state.meta.errors[0]?.message}
                             attempt={attempt}
                           >
-                            <SelectTrigger id="preferred-language" className="w-full">
+                            <SelectTrigger
+                              aria-description="Select your preferred language for the game."
+                              id="preferred-language"
+                              className="w-full"
+                            >
                               <SelectValue placeholder="Select language" />
                             </SelectTrigger>
                           </ValidatedField>
@@ -518,6 +525,7 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
                       </p>
                     </div>
                     <select
+                      aria-description="Choose your preferred kick-off time for home matches in your local time zone. You can change it later in Schedule."
                       id="preferredMatchTimeGmt"
                       aria-describedby="kickoff-help"
                       value={values.kickoff}
@@ -560,6 +568,7 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
                     </div>
                     <div className="grid gap-2 sm:grid-cols-2">
                       <Button
+                        aria-description="Establish your club and start the next onboarding phase: Create your players and build your squad."
                         type="submit"
                         className="h-auto min-h-11 whitespace-normal bg-blue-600 px-2 text-white hover:bg-blue-600"
                         disabled={processingAvatar || isSubmitting}
@@ -567,6 +576,7 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
                         Establish Club &amp; Build Squad
                       </Button>
                       <Button
+                        aria-description="Establish your club and automatically generate your entire squad. All players will have used up 90% of their available training points. After that you can review and edit each individual player before locking the initial values of their attributes."
                         type="button"
                         className="h-auto min-h-11 whitespace-normal bg-green-700 px-2 text-white hover:bg-green-700"
                         disabled={processingAvatar || isSubmitting}

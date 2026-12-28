@@ -154,6 +154,8 @@ type ProfileCondition = {
   owner?: { eq: string };
   createdAt?: { eq: string };
   isSquadInitialized?: { eq: boolean };
+  isPlayersLocked?: { eq: boolean };
+  onboardingPlayerDraft?: { eq: string };
   lineupRevision?: { eq?: number; attributeExists?: boolean; attributeType?: "_null" };
   deletionDate?: { attributeExists?: boolean };
   deletionStartedAt?: { attributeExists?: boolean };
@@ -190,6 +192,7 @@ async function saveDraft(
     expectedCreatedAt: string;
     nextDraft: string;
     expectedDraft?: string | null;
+    submittedSkills?: string;
   },
   profile: Pick<Schema["ManagerProfile"]["type"], "id" | DetailField | DraftColumn | "alias">,
   owner: string,
@@ -201,12 +204,18 @@ async function saveDraft(
   const conditions: Array<ProfileCondition> = [
     { owner: { eq: owner } },
     { createdAt: { eq: args.expectedCreatedAt } },
-    { isSquadInitialized: { eq: true } },
+    { isSquadInitialized: { eq: !args.submittedSkills } },
     { deletionDate: { attributeExists: false } },
     { deletionStartedAt: { attributeExists: false } },
     // Repeating the identical operation after a lost reply is harmless.
     { or: [fieldCondition(column, expected), fieldCondition(column, args.nextDraft)] },
   ];
+  if (args.submittedSkills) {
+    conditions.push(
+      { isPlayersLocked: { eq: true } },
+      { onboardingPlayerDraft: { eq: args.submittedSkills } },
+    );
+  }
   if ("value" in next) {
     if (field === "lineup") {
       const version = Number(next.base);
@@ -476,8 +485,20 @@ export const handler = (async (event: {
     throw new Error("A profile whose deletion has started cannot be updated.");
   }
   if (typeof event.arguments.nextDraft === "string" && typeof event.arguments.field === "string") {
+    let submittedSkills: string | undefined;
     if (!initialProfile.isSquadInitialized) {
-      throw new Error("Please reload to check the squad.");
+      const raw = initialProfile.onboardingPlayerDraft;
+      if (
+        event.arguments.field !== "lineup" ||
+        !initialProfile.isPlayersLocked ||
+        typeof raw !== "string" ||
+        !z
+          .object({ kind: z.literal("chemistry"), submitted: z.literal(true) })
+          .safeParse(JSON.parse(raw)).success
+      ) {
+        throw new Error("Please reload to check the squad.");
+      }
+      submittedSkills = raw;
     }
     const { expectedCreatedAt } = event.arguments;
     if (!expectedCreatedAt || expectedCreatedAt !== initialProfile.createdAt) {
@@ -486,6 +507,7 @@ export const handler = (async (event: {
     return saveDraft(
       {
         expectedCreatedAt,
+        submittedSkills,
         field: event.arguments.field,
         expectedDraft: z.string().max(16_384).nullish().parse(event.arguments.expectedDraft),
         nextDraft: event.arguments.nextDraft,

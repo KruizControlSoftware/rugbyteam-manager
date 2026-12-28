@@ -1,3 +1,4 @@
+import { FloatingNotice } from "@/components/ui/notice";
 import { clubScope } from "@/lib/manager-data";
 import { assertServiceResult } from "@/lib/manager-data";
 import { BackToTop } from "@/components/BackToTop";
@@ -9,16 +10,16 @@ import { RecoveryDialog } from "@/components/RecoveryDialog";
 import { squadRecovery } from "@/lib/squad-sync";
 import type { SquadRecovery } from "@/lib/squad-sync";
 import { createSquadDraftWriter, lockSquad, squadDraftSource } from "@/lib/squad-draft";
-import { byCreationOrder } from "@/lib/roster";
 import { OnboardingLogout } from "@/components/OnboardingLogout";
 import { OnboardingLockDialog } from "@/components/OnboardingLockDialog";
-import { SquadPlayerAttributes } from "@/components/SquadPlayerAttributes";
+import { PlayerTooltip } from "@/components/SquadPlayerAttributes";
+import { PlayerName, PlayerQuality } from "@/components/PlayerName";
 import { Pencil, X } from "lucide-react";
 import { z } from "zod";
 import { needsPlayerSaveConfirmation } from "@/lib/new-player";
 import { readDraft, saveDraft } from "@/lib/onboarding-draft";
 import { useEffect, useEffectEvent, useState, useRef, useMemo } from "react";
-import { generateSquad, loadSquadEditor } from "@/routes/-onboarding";
+import { generateSquad, loadSquadEditor, onboardingPlayers } from "@/routes/-onboarding";
 import { createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
 import {
   CreatePlayerInputSchema,
@@ -27,16 +28,14 @@ import {
   MAX_YOUTH_PLAYERS,
   PLAYER_ATTRIBUTE_RULES,
   PLAYER_STATUS_LABELS,
-  PositionGroupSchema,
   STARTING_POSITIONS,
   TOTAL_INITIAL_SQUAD_SIZE,
   TrainableAttributeKeySchema,
-  VirtualPlayerSchema,
-  INITIAL_PLAYER_MORALE,
   buildTemplateStats,
   generatePlayerName,
   getBaseStats,
   calculateInitialPointsSpent,
+  calculatePlayerQuality,
   generateRandomPlayerAge,
   getInitialTrainingPointsPool,
 } from "@rugbyteam-manager/schemas";
@@ -68,7 +67,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { TextHint, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+
+const heightHints = [
+  "Set this player’s height to Short. This costs no training points and refunds any points already spent on height. A short player costs less training points, but has some disadvantages in for example the line-out.",
+  "Set this player’s height to Medium. This costs 50 training points in total and refunds any points spent above that amount. A medium-height player has more reach in for instance the line-out than a short player.",
+  "Set this player’s height to Tall. This costs 100 training points in total and refunds any points spent above that amount. A tall player has more reach in for instance the line-out than a medium-height player.",
+  "Set this player’s height to Huge. This costs 150 training points in total and gives the player the greatest reach in for instance the line-out.",
+] as const;
 
 const saveButtonColors = "bg-blue-600 text-white hover:bg-blue-600";
 
@@ -103,39 +109,6 @@ export const Route = createFileRoute("/_authenticated/onboarding-squad")({
     staleReloadMode: "blocking",
     handler: async ({ context: { profile: rawProfile } }) => {
       const { players: clubPlayers, savedDraft } = await loadSquadEditor(rawProfile);
-      // Indexed reads have no guaranteed creation order. Keep review numbers stable.
-      clubPlayers.sort(byCreationOrder);
-      const players: Array<VirtualPlayer> = clubPlayers.map((p) => {
-        const parsedGroup = PositionGroupSchema.safeParse(p.positionGroup);
-        return VirtualPlayerSchema.parse({
-          id: String(p.id),
-          name: String(p.name),
-          status: p.status === "youth" ? "youth" : "active",
-          positionGroup: parsedGroup.success ? parsedGroup.data : "Front Row",
-          templateApplied: typeof p.templateApplied === "boolean" ? p.templateApplied : null,
-          templatePosition: typeof p.templatePosition === "number" ? p.templatePosition : null,
-          lineupSlot: typeof p.lineupSlot === "number" ? p.lineupSlot : null,
-          age: Number(p.age ?? 18),
-          constitution: Number(p.constitution ?? 60),
-          height: Number(p.height ?? 0),
-          strength: Number(p.strength ?? 40),
-          speed: Number(p.speed ?? 40),
-          agility: Number(p.agility ?? 40),
-          stamina: Number(p.stamina ?? 50),
-          handling: Number(p.handling ?? 30),
-          tackling: Number(p.tackling ?? 30),
-          rucking: Number(p.rucking ?? 30),
-          kicking: Number(p.kicking ?? 20),
-          vision: Number(p.vision ?? 20),
-          composure: Number(p.composure ?? 20),
-          discipline: Number(p.discipline ?? 20),
-          aggression: Number(p.aggression ?? 75),
-          energy: Number(p.energy ?? 100),
-          morale: Number(p.morale ?? INITIAL_PLAYER_MORALE),
-          availableTrainingPoints: Number(p.availableTrainingPoints ?? 0),
-        });
-      });
-
       return {
         profile: {
           id: String(rawProfile.id),
@@ -143,7 +116,7 @@ export const Route = createFileRoute("/_authenticated/onboarding-squad")({
           teamName: String(rawProfile.teamName),
           savedDraft,
         },
-        players,
+        players: onboardingPlayers(clubPlayers),
       };
     },
   },
@@ -387,6 +360,7 @@ function OnboardingSquadWizard() {
   const currentStatus: PlayerStatus = editingPlayer ? editingPlayer.status : nextStatus;
   const currentAge = editingPlayer ? editingPlayer.age : rolledAge;
   const draftTemplate = { templateApplied, templatePosition: selectedPositionNumber };
+  const draftQuality = calculatePlayerQuality({ ...stats, ...draftTemplate });
   const totalPool = getInitialTrainingPointsPool(currentStatus, currentAge);
   const pointsSpent = calculateInitialPointsSpent(stats);
   const remainingPoints = totalPool - pointsSpent;
@@ -807,22 +781,7 @@ function OnboardingSquadWizard() {
             }
           />
         )}
-        {errorMsg && (
-          <div
-            role="alert"
-            className="pointer-events-auto flex items-start gap-2 rounded-md border border-red-500 bg-red-950 p-3 text-sm text-red-100 shadow-lg"
-          >
-            <span className="min-w-0 flex-1 wrap-anywhere">{errorMsg}</span>
-            <button
-              type="button"
-              className="p-1"
-              aria-label="Dismiss error"
-              onClick={() => setErrorMsg(null)}
-            >
-              <X className="size-4" />
-            </button>
-          </div>
-        )}
+        {errorMsg && <FloatingNotice message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
       </div>
       <div className="mx-auto max-w-6xl space-y-3">
         <Card className="gap-3 border-slate-800 py-3">
@@ -844,6 +803,7 @@ function OnboardingSquadWizard() {
             <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-1.5 text-xs sm:gap-2 lg:w-auto">
               {players.length === 0 || generation ? (
                 <Button
+                  aria-description="Automatically generate your entire squad. All players will have used up 90% of their available training points. After that you can review and edit each individual player before locking the initial values of their attributes."
                   type="button"
                   size="sm"
                   className="h-10 min-w-0 shrink whitespace-normal bg-green-700 px-2 text-xs leading-tight text-white hover:bg-green-700 sm:h-9 sm:px-3 sm:text-sm"
@@ -860,6 +820,9 @@ function OnboardingSquadWizard() {
               ) : (
                 showEditorForm && (
                   <button
+                    aria-description={
+                      'Scroll down to "Squad Review" to see the players you’ve created so far.'
+                    }
                     type="button"
                     className="min-w-0 rounded-md px-1 py-2 text-xs sm:px-2 sm:text-sm font-semibold text-sky-300 underline underline-offset-4 hover:ring-2 hover:ring-sky-300"
                     onClick={() => focusSquadSection("squad-review")}
@@ -894,11 +857,18 @@ function OnboardingSquadWizard() {
                   tabIndex={-1}
                   className="scroll-mt-4 wrap-anywhere text-lg font-bold focus-visible:outline-sky-300"
                 >
-                  {editingPlayer
-                    ? `Editing: ${editingPlayer.name}`
-                    : currentStatus === "active"
-                      ? `Define Player #${activePlayers.length + 1} of ${MAX_ACTIVE_PLAYERS}`
-                      : `Define Youth Player #${youthPlayers.length + 1} of ${MAX_YOUTH_PLAYERS}`}
+                  {editingPlayer ? (
+                    <>
+                      Editing:{" "}
+                      <PlayerName
+                        player={{ name: editingPlayer.name, ...stats, ...draftTemplate }}
+                      />
+                    </>
+                  ) : currentStatus === "active" ? (
+                    `Define Player #${activePlayers.length + 1} of ${MAX_ACTIVE_PLAYERS}`
+                  ) : (
+                    `Define Youth Player #${youthPlayers.length + 1} of ${MAX_YOUTH_PLAYERS}`
+                  )}
                 </CardTitle>
                 <CardDescription className="text-slate-400">
                   Status:{" "}
@@ -938,6 +908,7 @@ function OnboardingSquadWizard() {
                         message={positionMissing ? "Choose a position to save changes." : undefined}
                       >
                         <SelectTrigger
+                          aria-description="Choose the position this player will specialise in. You can then apply the position’s template to assign 90% of the player's training points to attributes that matter for this position. After that you can still tweak the attributes yourself."
                           aria-label="Player position"
                           className="h-9 w-full min-w-0 border-slate-700 bg-slate-950 text-xs"
                         >
@@ -955,6 +926,7 @@ function OnboardingSquadWizard() {
                   </Select>
 
                   <Button
+                    aria-description="Replace the player’s current attribute settings with the selected position’s template. It allocates 90% of the player’s training points to the attributes that matter for this position. You can still adjust them afterwards."
                     type="button"
                     variant="secondary"
                     size="sm"
@@ -995,18 +967,32 @@ function OnboardingSquadWizard() {
                     <Label htmlFor="wizard-player-age" className="whitespace-nowrap">
                       Rolled Age
                     </Label>
-                    <ValidatedField message={nameError} errorId="wizard-name-error">
-                      <Input
-                        id="wizard-player-name"
-                        disabled={isSaving}
-                        minLength={3}
-                        maxLength={30}
-                        placeholder="Enter player name"
-                        value={playerName}
-                        className="select-text"
-                        onChange={(e) => setPlayerName(e.target.value)}
-                      />
-                    </ValidatedField>
+                    <div className="flex min-w-0 items-center">
+                      <div className="grid min-w-0 max-w-full grow shrink-0 grid-cols-[minmax(0,1fr)] *:col-start-1 *:row-start-1">
+                        {/* Measure the entered name with the input's font and padding. */}
+                        <span
+                          aria-hidden="true"
+                          className="invisible overflow-hidden border px-3 text-base whitespace-pre md:text-sm"
+                        >
+                          {playerName || "Enter player name"}
+                        </span>
+                        <ValidatedField message={nameError} errorId="wizard-name-error">
+                          <Input
+                            aria-description="Enter a name for this player using 3–30 characters or use the automatically generated name."
+                            id="wizard-player-name"
+                            size={1}
+                            disabled={isSaving}
+                            minLength={3}
+                            maxLength={30}
+                            placeholder="Enter player name"
+                            value={playerName}
+                            className="select-text"
+                            onChange={(e) => setPlayerName(e.target.value)}
+                          />
+                        </ValidatedField>
+                      </div>
+                      <PlayerQuality value={draftQuality} />
+                    </div>
                     <output
                       id="wizard-player-age"
                       className="flex h-9 items-center justify-center rounded-md border border-sky-400/40 bg-sky-400/10 text-lg font-bold tabular-nums text-sky-200"
@@ -1037,6 +1023,7 @@ function OnboardingSquadWizard() {
 
                         return (
                           <Button
+                            aria-description={heightHints[tier]}
                             key={tier}
                             type="button"
                             size="sm"
@@ -1108,6 +1095,7 @@ function OnboardingSquadWizard() {
 
                               <div className="flex items-center gap-1.5">
                                 <Button
+                                  aria-description="Decrease this attribute by 1 and refund the training points spent on that increase. The number of training points refunded is shown underneath the attribute name."
                                   type="button"
                                   variant="outline"
                                   size="sm"
@@ -1130,6 +1118,7 @@ function OnboardingSquadWizard() {
                                   className="w-8 text-center text-sm tabular-nums"
                                 />
                                 <Button
+                                  aria-description="Increase this attribute by 1 using the player’s available training points. The number of training points required is shown underneath the attribute name."
                                   type="button"
                                   variant="outline"
                                   size="sm"
@@ -1146,6 +1135,7 @@ function OnboardingSquadWizard() {
                                   +
                                 </Button>
                                 <Button
+                                  aria-description="Increase this attribute by 5 using the player’s available training points. The training point cost per attribute point increase is mentioned underneath the attribute name"
                                   type="button"
                                   variant="secondary"
                                   size="sm"
@@ -1172,6 +1162,7 @@ function OnboardingSquadWizard() {
                 {/* Form Action Buttons */}
                 <div className="flex flex-wrap items-center gap-2 border-t border-slate-800 pt-3 sm:gap-3 md:grid md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
                   <Button
+                    aria-description="Remove the applied template, reset all attributes to their starting values and refund all training points spent on this player."
                     type="button"
                     variant="outline"
                     className="justify-self-start px-2 text-xs sm:px-4 sm:text-sm"
@@ -1198,20 +1189,27 @@ function OnboardingSquadWizard() {
 
                   <div className="ml-auto flex items-center gap-1.5 sm:gap-3">
                     {editingPlayer && (
-                      <Button
-                        ref={cancelEditButtonRef}
-                        type="button"
-                        aria-keyshortcuts="Escape"
-                        title="Cancel edit (Esc)"
-                        className="bg-red-700 px-2 text-xs text-white hover:bg-red-700 sm:px-4 sm:text-sm"
-                        disabled={isSaving}
-                        onClick={finishEditingPlayer}
-                      >
-                        <X aria-hidden="true" className="hidden sm:block" />
-                        Cancel Edit
-                      </Button>
+                      <TextHint text="Cancel edit (Esc)">
+                        <Button
+                          ref={cancelEditButtonRef}
+                          type="button"
+                          aria-keyshortcuts="Escape"
+
+                          className="bg-red-700 px-2 text-xs text-white hover:bg-red-700 sm:px-4 sm:text-sm"
+                          disabled={isSaving}
+                          onClick={finishEditingPlayer}
+                        >
+                          <X aria-hidden="true" className="hidden sm:block" />
+                          Cancel Edit
+                        </Button>
+                      </TextHint>
                     )}
                     <Button
+                      aria-description={
+                        !editingPlayer && currentStatus !== "active"
+                          ? "Save the changes you’ve made to this youth player's attributes. You can still edit this player's attributes until you lock your squad: To edit, scroll down to the Squad Review, find this youth player's card and click on it."
+                          : "Save the changes you’ve made to this player's attributes. You can still edit this player's attributes until you lock your squad: To edit, scroll down to the Squad Review, find this player's card and click on it."
+                      }
                       ref={saveButtonRef}
                       type="submit"
                       aria-keyshortcuts="Enter"
@@ -1250,11 +1248,16 @@ function OnboardingSquadWizard() {
                   </DialogHeader>
                   <DialogFooter>
                     <DialogClose asChild>
-                      <Button type="button" variant="outline">
+                      <Button
+                        aria-description="Postpone saving this player to make further changes to this player's attributes or to be able to undo the unsaved changes you have made thus far."
+                        type="button"
+                        variant="outline"
+                      >
                         Cancel
                       </Button>
                     </DialogClose>
                     <Button
+                      aria-description="Save this player with the current attributes. You can spend any remaining training points on this player until you lock your squad. To select this player again for editing, scoll down to Squad Review, locate this player's card and click on it."
                       ref={confirmSaveButtonRef}
                       type="button"
                       className={saveButtonColors}
@@ -1297,6 +1300,16 @@ function OnboardingSquadWizard() {
 
             {isSquadFull && (
               <OnboardingLockDialog
+                hints={{
+                  trigger:
+                    "Opens the confirmation dialog that asks if you want to lock your squad and proceed to the next phase of the onboardig: Team Skills. In the confirmation dialog you can still cancel and return to the player editor to continue tweaking your players initial values. Important: Any unspent training points can be used to increase your team skills.",
+                  acknowledgement:
+                    'Tick this checkbox to enable the "Lock Permanently" button. This is a precaution, because after you have clicked on lock permanently, the initial attributes of your players will become locked for manual editing. After that only training drills or playing matches can improve a player\'s attributes.',
+                  cancel:
+                    "Close this dialog and return to the player editor without locking your squad. Your changes will stay in place so you can spend (more of) the remaining training points to improve one or more of your players. Scroll down to the Squad Review and watch for any points left underneath the players' names, then click on that player.",
+                  confirm:
+                    "Permanently lock your players’ initial attributes and proceed to the next onboarding phase: Team Skills. Any unspent trainings points can there be used to increase your team skills. You’ll no longer be able to edit any of your player's attributes manually.",
+                }}
                 triggerLabel={
                   isFinalizing ? "Locking Squad..." : "Lock 35 Players & Proceed to Team Skills"
                 }
@@ -1323,39 +1336,33 @@ function OnboardingSquadWizard() {
             ) : (
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {reviewRows.map(({ player: p, role, position, template }, idx) => (
-                  <Tooltip key={p.id}>
-                    <TooltipTrigger asChild>
-                      <button
-                        type="button"
-                        disabled={isSaving || isFinalizing}
-                        onClick={() => startEditingPlayer(p)}
-                        className="flex min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-700 bg-card-deep p-3 text-left text-xs transition-colors hover:border-sky-300 hover:bg-card-raised focus-visible:border-sky-300 focus-visible:outline-2 focus-visible:outline-sky-300 disabled:cursor-default disabled:opacity-50"
-                      >
-                        <span className="min-w-0 flex-1">
-                          <span
-                            className={`block wrap-anywhere font-semibold ${reviewColors[role]}`}
-                          >
-                            <span className="sr-only">Edit {role} </span>#{idx + 1} {p.name}
-                          </span>
-                          <span className="mt-0.5 block text-pretty leading-5 text-slate-300">
-                            {position} • {HEIGHT_LABELS[p.height]} •{" "}
-                            <span className="whitespace-nowrap">Age {p.age}</span> •{" "}
-                            <span className="whitespace-nowrap">
-                              {p.availableTrainingPoints} pts left
-                            </span>
+                  <PlayerTooltip
+                    hint="Click this card to edit this player’s name or attributes. Editing a player manually in this way remains possible until you lock your squad."
+                    key={p.id}
+                    player={{ ...p, ...template }}
+                  >
+                    <button
+                      type="button"
+                      disabled={isSaving || isFinalizing}
+                      onClick={() => startEditingPlayer(p)}
+                      className="flex min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-700 bg-card-deep p-3 text-left text-xs transition-colors hover:border-sky-300 hover:bg-card-raised focus-visible:border-sky-300 focus-visible:outline-2 focus-visible:outline-sky-300 disabled:cursor-default disabled:opacity-50"
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className={`block wrap-anywhere font-semibold ${reviewColors[role]}`}>
+                          <span className="sr-only">Edit {role} </span>#{idx + 1}{" "}
+                          <PlayerName player={{ ...p, ...template }} />
+                        </span>
+                        <span className="mt-0.5 block text-pretty leading-5 text-slate-300">
+                          {position} • {HEIGHT_LABELS[p.height]} •{" "}
+                          <span className="whitespace-nowrap">Age {p.age}</span> •{" "}
+                          <span className="whitespace-nowrap">
+                            {p.availableTrainingPoints} pts left
                           </span>
                         </span>
-                        <Pencil aria-hidden="true" className="size-4 shrink-0 text-sky-300" />
-                      </button>
-                    </TooltipTrigger>
-                    <TooltipContent
-                      sideOffset={6}
-                      collisionPadding={8}
-                      className="w-[min(18rem,calc(100vw-1rem))] select-none border border-slate-600 bg-slate-950 p-2.5 text-slate-100 shadow-xl"
-                    >
-                      <SquadPlayerAttributes player={{ ...p, ...template }} />
-                    </TooltipContent>
-                  </Tooltip>
+                      </span>
+                      <Pencil aria-hidden="true" className="size-4 shrink-0 text-sky-300" />
+                    </button>
+                  </PlayerTooltip>
                 ))}
               </div>
             )}

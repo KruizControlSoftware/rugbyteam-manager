@@ -1,6 +1,6 @@
 import { latestTactics, matchCommandsOpen } from "@rugbyteam-manager/schemas/match-tactics";
 import { expect, test } from "vite-plus/test";
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderWithTooltips } from "./render-with-tooltips";
 import {
   applyMatchEvent,
   initialProgress,
@@ -42,7 +42,7 @@ const session = {
 };
 
 function notice(offset: number, finished = false) {
-  return renderToStaticMarkup(
+  return renderWithTooltips(
     <MatchFlowNotification
       flow="cup"
       match={match}
@@ -57,6 +57,9 @@ test("cup notice appears five minutes before kick-off, unlocks Watch at ten seco
   expect(notice(-300_001)).toBe("");
   expect(notice(-300_000)).toContain("05:00");
   expect(notice(-10_001)).toContain('disabled=""');
+  for (const offset of [-10_001, -10_000, 0]) {
+    expect(notice(offset)).toContain("give tactical instructions to your own team");
+  }
   expect(notice(-10_000)).toContain("00:10");
   expect(notice(-10_000)).not.toContain('disabled=""');
   expect(notice(0)).toContain("Watch");
@@ -176,7 +179,7 @@ test("reopening restores explicit On and Off, ignores unknown settings and keeps
       ],
     }),
   );
-  expect(displayedTactics(tactics, {})).toEqual({
+  expect(displayedTactics(tactics)).toEqual({
     blitzDefense: false,
     territoryKick: false,
     wideTempo: true,
@@ -186,7 +189,7 @@ test("reopening restores explicit On and Off, ignores unknown settings and keeps
   });
   const legacy = readMatchSnapshot(session);
   expect(legacy.tactics).toEqual([]);
-  expect(displayedTactics(legacy.tactics, {}).territoryKick).toBe(true);
+  expect(displayedTactics(legacy.tactics).territoryKick).toBe(true);
 });
 
 function setting(ms: number, enabled: boolean) {
@@ -197,16 +200,15 @@ function setting(ms: number, enabled: boolean) {
   };
 }
 
-test("a pending switch overrides a stale read, then the receipt survives delayed snapshots and yields to a newer edit", () => {
+test("only saved switches appear, receipts survive delayed snapshots and yield to newer edits", () => {
   const earlier = setting(10, true);
   const request = { accepted: true, commandId: "save", tactic: setting(20, false) };
   const saved = readTacticReceipt(JSON.stringify(request), "save", "wideTempo");
-  const pending = { wideTempo: false };
-  expect(displayedTactics([earlier], pending).wideTempo).toBe(false);
+  expect(displayedTactics([earlier]).wideTempo).toBe(true);
   const confirmed = latestTactics([earlier], [saved]);
   const stale = latestTactics(confirmed, [earlier]);
-  expect(displayedTactics(stale, {}).wideTempo).toBe(false);
-  expect(displayedTactics(latestTactics(stale, [setting(30, true)]), {}).wideTempo).toBe(true);
+  expect(displayedTactics(stale).wideTempo).toBe(false);
+  expect(displayedTactics(latestTactics(stale, [setting(30, true)])).wideTempo).toBe(true);
   expect(() => readTacticReceipt(request, "other", "wideTempo")).toThrow();
   expect(() => readTacticReceipt(request, "save", "pickAndGo")).toThrow();
 });

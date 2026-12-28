@@ -1,3 +1,4 @@
+import { FloatingNotice } from "@/components/ui/notice";
 import { assertServiceResult } from "@/lib/manager-data";
 import { useDashboardSave } from "./DashboardRefresh";
 import { useRecovery } from "@/components/RecoveryProvider";
@@ -274,6 +275,7 @@ export function TrainingOptionManager({
 
         <div className="flex flex-wrap items-center gap-2">
           <Button
+            aria-description="Add any missing default drills to the catalog. Existing drills with the same name stay unchanged."
             type="button"
             variant="outline"
             size="sm"
@@ -285,6 +287,7 @@ export function TrainingOptionManager({
             {isSeeding ? "Seeding..." : "Seed Default Drills"}
           </Button>
           <Button
+            aria-description="Open the form to create a new training drill for the catalog."
             type="button"
             size="sm"
             disabled={busy}
@@ -298,9 +301,7 @@ export function TrainingOptionManager({
 
       <CardContent>
         {feedback && !isDialogOpen && (
-          <div className="mb-4 rounded-md border border-sky-500/40 bg-sky-950/50 p-3 text-xs text-sky-300">
-            {feedback}
-          </div>
+          <FloatingNotice message={feedback} onDismiss={() => setFeedback(null)} />
         )}
 
         {options.length === 0 ? (
@@ -395,6 +396,7 @@ export function TrainingOptionManager({
 
                   <div className="mt-4 flex justify-end border-t border-slate-800/80 pt-3">
                     <Button
+                      aria-description="Open the form to review or change this training drill’s settings."
                       type="button"
                       size="sm"
                       variant="outline"
@@ -431,11 +433,7 @@ export function TrainingOptionManager({
             </DialogDescription>
           </DialogHeader>
 
-          {feedback && (
-            <div className="rounded-md border border-red-500/40 bg-red-950/50 p-3 text-xs text-red-300">
-              {feedback}
-            </div>
-          )}
+          {feedback && <FloatingNotice message={feedback} onDismiss={() => setFeedback(null)} />}
 
           <form
             inert={busy}
@@ -451,6 +449,7 @@ export function TrainingOptionManager({
                 <Label htmlFor="drill-name">Drill Name (Max 30 chars)</Label>
                 <ValidatedField message={fieldError("name")} attempt={attempt}>
                   <Input
+                    aria-description="Enter a name of up to 30 characters to identify this drill in the catalog and training planner."
                     id="drill-name"
                     maxLength={30}
                     required
@@ -475,7 +474,10 @@ export function TrainingOptionManager({
                   }}
                 >
                   <ValidatedField message={fieldError("level")} attempt={attempt}>
-                    <SelectTrigger id="drill-level">
+                    <SelectTrigger
+                      aria-description="Choose whether this drill is for a team, a group or an individual. Selecting Individual sets the maximum number of participants to one."
+                      id="drill-level"
+                    >
                       <SelectValue />
                     </SelectTrigger>
                   </ValidatedField>
@@ -494,6 +496,7 @@ export function TrainingOptionManager({
               <Label htmlFor="drill-desc">Description</Label>
               <ValidatedField message={fieldError("description")} attempt={attempt}>
                 <Input
+                  aria-description="Describe what the drill involves and which skills or attributes it helps improve."
                   id="drill-desc"
                   required
                   value={description}
@@ -522,7 +525,10 @@ export function TrainingOptionManager({
                     message={fieldError("eligible") ?? fieldError("maxParticipants")}
                     attempt={attempt}
                   >
-                    <SelectTrigger id="drill-eligible">
+                    <SelectTrigger
+                      aria-description="Choose who can take part in this drill. Allow only A-side players (up to 25) or include Youth Academy players as well (up to 35 in total)."
+                      id="drill-eligible"
+                    >
                       <SelectValue />
                     </SelectTrigger>
                   </ValidatedField>
@@ -541,6 +547,7 @@ export function TrainingOptionManager({
                 <Label htmlFor="drill-days">Duration (1–5 days)</Label>
                 <ValidatedField message={fieldError("durationDays")} attempt={attempt}>
                   <Input
+                    aria-description="Enter how many consecutive weekdays this drill takes, from 1 to 5. The drill must fit within a single training week."
                     id="drill-days"
                     type="number"
                     min={1}
@@ -555,6 +562,7 @@ export function TrainingOptionManager({
                 <Label htmlFor="drill-lanes">Training Lanes (1–3)</Label>
                 <ValidatedField message={fieldError("trainingLanes")} attempt={attempt}>
                   <Input
+                    aria-description="Enter how many of the three training lanes this drill occupies each day. Any remaining lanes are available for other drills."
                     id="drill-lanes"
                     type="number"
                     min={1}
@@ -579,6 +587,7 @@ export function TrainingOptionManager({
                     </Label>
                     <ValidatedField message={fieldError(`teamBenefit.${key}`)} attempt={attempt}>
                       <Input
+                        aria-description={`Enter 1 to 10 points to increase the team’s ${key === "setPieceRoutines" ? "Set Piece Routines" : TEAM_SKILL_RULES[key].label}. Leave this field blank if the drill doesn’t improve this skill.`}
                         id={`teamBenefit-${key}`}
                         type="number"
                         min={0}
@@ -670,10 +679,19 @@ export function TrainingOptionManager({
             </div>
 
             <div className="flex justify-end gap-2 border-t border-slate-800 pt-3">
-              <Button type="button" variant="outline" onClick={() => setIsDialogOpen(false)}>
+              <Button
+                aria-description="Close the drill editor without saving your changes."
+                type="button"
+                variant="outline"
+                onClick={() => setIsDialogOpen(false)}
+              >
                 Cancel
               </Button>
-              <Button type="submit" disabled={busy}>
+              <Button
+                aria-description="Save this training drill and its settings in the catalog."
+                type="submit"
+                disabled={busy}
+              >
                 {isSaving ? "Saving..." : "Save Training Option"}
               </Button>
             </div>

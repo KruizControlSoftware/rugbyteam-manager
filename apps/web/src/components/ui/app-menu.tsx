@@ -1,6 +1,7 @@
 import { DropdownMenu } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
+import { TextHint, useTooltipDelay } from "./tooltip";
 
 export function AppMenu({
   trigger,
@@ -40,6 +41,12 @@ export function AppMenu({
           align={align}
           sideOffset={6}
           collisionPadding={8}
+          onKeyDown={(event) => {
+            // An open hint handles Escape first. Dismiss its menu in the same keystroke.
+            if (event.key === "Escape") {
+              setOpen(false);
+            }
+          }}
           className="z-[70] max-h-[var(--radix-dropdown-menu-content-available-height)] w-max max-w-[calc(100vw-1rem)] min-w-40 overflow-y-auto rounded-lg border border-slate-700 bg-slate-900 p-1.5 text-slate-100 shadow-xl"
         >
           {children}
@@ -49,13 +56,42 @@ export function AppMenu({
   );
 }
 
-export function AppMenuItem({ children }: { children: ReactElement }) {
+export function AppMenuSeparator() {
+  return <DropdownMenu.Separator className="my-1 h-px bg-slate-600" />;
+}
+
+export function AppMenuItem({ children, hint }: { children: ReactElement; hint?: string }) {
+  const [showHint, setShowHint] = useState(false);
+  const hover = useTooltipDelay(Boolean(hint));
+  const pointerFocus = useRef(false);
+  function hideHint() {
+    pointerFocus.current = false;
+    hover.cancel();
+    setShowHint(false);
+  }
+
   return (
-    <DropdownMenu.Item
-      asChild
-      className="flex min-h-11 w-full cursor-pointer items-center rounded-md px-3 py-2 text-left text-sm font-medium no-underline outline-none data-[highlighted]:bg-slate-700 aria-[current=page]:bg-sky-900 aria-[current=page]:text-sky-100"
-    >
-      {children}
-    </DropdownMenu.Item>
+    <TextHint text={hint} open={showHint} side="left">
+      <DropdownMenu.Item
+        asChild
+        onPointerMove={(event) => {
+          // Radix focuses the item during pointer movement, even without a click.
+          if (hint && event.pointerType !== "touch" && !showHint) {
+            pointerFocus.current = true;
+            hover.schedule(() => setShowHint(true));
+          }
+        }}
+        onPointerLeave={hideHint}
+        onBlur={hideHint}
+        onFocus={() => {
+          if (hint && !pointerFocus.current) {
+            setShowHint(true);
+          }
+        }}
+        className="flex min-h-11 w-full cursor-pointer items-center rounded-md px-3 py-2 text-left text-sm font-medium no-underline outline-none data-[highlighted]:bg-slate-700 aria-[current=page]:bg-sky-900 aria-[current=page]:text-sky-100"
+      >
+        {children}
+      </DropdownMenu.Item>
+    </TextHint>
   );
 }

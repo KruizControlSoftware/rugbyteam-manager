@@ -52,6 +52,11 @@ function KitColorControl({
           className="pointer-events-none block h-10 w-full p-1"
         />
         <button
+          aria-description={
+            name === "Jersey"
+              ? "Choose the colour of your team’s jerseys."
+              : "Choose the colour of your team’s shorts."
+          }
           id={id}
           type="button"
           disabled={disabled}

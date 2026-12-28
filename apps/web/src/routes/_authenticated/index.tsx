@@ -22,13 +22,16 @@ import {
   useSyncExternalStore,
 } from "react";
 import { z } from "zod";
-import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
+import { createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
 import {
   DashboardRefresh,
   useAnnouncedMatches,
+  useDashboardRead,
   useDashboardRevision,
   useFixtureRevision,
 } from "@/components/DashboardRefresh";
+import { HomeCards } from "@/components/HomeCards";
+import { useClubHealth } from "@/lib/club-health";
 import { useRecovery } from "@/components/RecoveryProvider";
 import { watchDashboardMatches } from "@/lib/dashboard-matches";
 import {
@@ -39,17 +42,16 @@ import {
   updateMatchDay,
 } from "@/lib/projection-matches";
 import type { MatchDay } from "@/lib/projection-matches";
-import { trainingWeekStatus } from "@/lib/dashboard-rollover";
+import { rolloverIssues, seasonChangePending, trainingWeekStatus } from "@/lib/dashboard-rollover";
 import type { RolloverReady } from "@/lib/dashboard-rollover";
 import { dashboardDrafts } from "@/lib/dashboard-draft";
-import { ViewTitle } from "@/components/ui/view-title";
 import Header from "@/components/Header";
-import { AppMenu, AppMenuItem } from "@/components/ui/app-menu";
+import { DashboardPlaceholder } from "@/components/DashboardPlaceholder";
 import { MarkedForDeletionOverlay } from "@/components/MarkedForDeletionOverlay";
 import type { checkManagerStep } from "@/routes/-onboarding";
 import { getUrl } from "aws-amplify/storage";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
 import { DEFAULT_AVATAR_128 } from "@/lib/avatar";
 import {
@@ -77,6 +79,7 @@ import type {
   TrainingOption,
   SupportedLanguage,
   TeamChemistryInput,
+  ClubStatus,
   VirtualPlayer,
   PlayerProjectionMetadata,
 } from "@rugbyteam-manager/schemas";
@@ -440,6 +443,8 @@ export const Route = createFileRoute("/_authenticated/")({
         "leaderboard",
         "account",
         "profile",
+        "wiki",
+        "support",
         "messages",
         "challenge",
         "friendly",
@@ -495,51 +500,90 @@ function useDashboardFixtures(
   gmtDate: string,
   initial: ReadonlyArray<SeasonMatchItem>,
   manualMatch: SeasonMatchItem | null,
+  report: ReturnType<typeof useClubHealth>["report"],
 ) {
   const revision = useDashboardRevision();
+  const beginRead = useDashboardRead();
   const [checked, setChecked] = useState<MatchDay>();
   const announcements = useAnnouncedMatches();
   const [loaded, setLoaded] = useState<{ gmtDate: string; rows: ReadonlyArray<SeasonMatchItem> }>();
   const onMatchesLoaded = useCallback(
     (rows: ReadonlyArray<SeasonMatchItem>) => {
       announcements.observed(rows);
-      setLoaded({ gmtDate, rows });
+      report("syncing", announcements.checking());
+      report("waiting", announcements.behind());
+      setLoaded((previous) => {
+        const next = new Map(rows.map((row) => [row.id, row]));
+        for (const row of previous?.rows ?? []) {
+          if (
+            row.seasonMonth === gmtDate.slice(0, 7) &&
+            row.status === "completed" &&
+            row.homeScore !== null &&
+            row.awayScore !== null &&
+            next.get(row.id)?.status !== "completed"
+          ) {
+            next.set(row.id, row);
+          }
+        }
+        return { gmtDate, rows: [...next.values()] };
+      });
       setChecked((previous) => rememberPlayedFixtures(previous, managerProfileId, gmtDate, rows));
     },
-    [announcements, managerProfileId, gmtDate],
+    [announcements, managerProfileId, gmtDate, report],
   );
   // Full time can reach the live viewer before the fixture indexes catch up.
   const recordCompletion = useCallback(
     (match: SeasonMatchItem) => {
       if (isClubMatchOn(match, managerProfileId, gmtDate)) {
         setChecked((previous) => updateMatchDay(previous, gmtDate, "completed"));
+        if (match.status === "completed" && match.homeScore !== null && match.awayScore !== null) {
+          setLoaded((previous) => ({
+            gmtDate,
+            rows: [...(previous?.rows ?? []).filter((row) => row.id !== match.id), match],
+          }));
+        }
       }
     },
     [managerProfileId, gmtDate],
   );
   useEffect(() => {
-    let current = true;
+    let active = true;
+    const current = beginRead();
     void loadAmplifyDataClient()
       .then((client) => client.queries.getTodayMatchState({ managerProfileId, gmtDate }))
       .then(({ data, errors }) => {
-        if (!current || errors?.length || data === null || data === undefined) {
+        if (!active || !current()) {
+          return;
+        }
+        if (errors?.length || data === null || data === undefined) {
+          report("projection", true);
           return;
         }
         const status = readDailyStatus(data);
+        report("projection", false);
         setChecked((previous) => updateMatchDay(previous, gmtDate, status));
       })
       .catch(() => {
-        // Keep the club's known fixtures and last successful read on a failed lookup.
+        if (active && current()) {
+          report("projection", true);
+        }
       });
     return () => {
-      current = false;
+      active = false;
     };
-  }, [gmtDate, managerProfileId, revision]);
-  const fixtures = loaded?.rows ?? initial;
+  }, [gmtDate, managerProfileId, revision, report, beginRead]);
+  const fixtures = loaded?.gmtDate.slice(0, 7) === gmtDate.slice(0, 7) ? loaded.rows : initial;
   const matchState = projectionMatches(managerProfileId, gmtDate, fixtures, manualMatch, checked);
   const matchDayKnown =
     matchState.length > 0 || checked?.gmtDate === gmtDate || loaded?.gmtDate === gmtDate;
-  return { fixtures, onMatchesLoaded, matchState, matchDayKnown, recordCompletion };
+  return {
+    fixtures,
+    fixturesLoaded: loaded?.gmtDate.slice(0, 7) === gmtDate.slice(0, 7),
+    onMatchesLoaded,
+    matchState,
+    matchDayKnown,
+    recordCompletion,
+  };
 }
 
 function ManagerDashboard({
@@ -550,6 +594,7 @@ function ManagerDashboard({
   requestRefresh: () => void;
 }) {
   const revision = useDashboardRevision();
+  const beginRead = useDashboardRead();
   const scope = clubScope(data.profile);
   const {
     profile,
@@ -617,13 +662,17 @@ function ManagerDashboard({
     [clock, data.loadedAt],
   );
   const gmtDate = now.toISOString().slice(0, 10);
+  const [lastStatus, setHomeStatus] = useState<ClubStatus>();
+  const homeStatus = lastStatus?.day === gmtDate ? lastStatus : undefined;
+  const { report, log } = useClubHealth(homeStatus, rolloverIssues(profile, now));
   const {
     fixtures: storedMatches,
+    fixturesLoaded,
     onMatchesLoaded,
     matchState,
     matchDayKnown,
     recordCompletion,
-  } = useDashboardFixtures(profile.id, gmtDate, seasonMatches, manualMatch);
+  } = useDashboardFixtures(profile.id, gmtDate, seasonMatches, manualMatch, report);
   const seasonViewMatches = useMemo(
     () =>
       storedMatches.map((match) =>
@@ -643,34 +692,47 @@ function ManagerDashboard({
   );
   const [seasonReviewMonth, setSeasonReviewMonth] = useState<string | null>(null);
   const [reviewFixturesMonth, setReviewFixturesMonth] = useState<string | null>(null);
-  const [leaderboardTab, setLeaderboardTab] = useState("standings");
+  const [leaderboardTab, setLeaderboardTab] = useState("results");
+  if (view !== "leaderboard" && leaderboardTab !== "results") {
+    setLeaderboardTab("results");
+  }
   // The match countdown is also present on screens without a calendar or standings.
   // Reuse visible season reads when possible to avoid a second copy of the same query.
   const showingFixtures =
-    view === "home" ||
     view === "schedule" ||
     (view === "leaderboard" && leaderboardTab === "standings") ||
     reviewFixturesMonth === seasonMonth;
   const recoverFixtures = useRecovery();
+  const purpose = view === "home" ? "home" : "fixtures";
+  const resultsOpen = view === "leaderboard" && leaderboardTab === "results";
   useEffect(() => {
     if (showingFixtures) {
       return;
     }
     let active = true;
-    async function readFixtures() {
+    async function readFixtures(retrying = false) {
+      const relevant = beginRead(() => active, retrying);
       try {
         const { readSeasonView, seasonFixtures } = await import("@/lib/season-view");
-        if (!active) {
+        if (!relevant()) {
           return;
         }
-        const record = await readSeasonView(profile.id, seasonMonth, currentDivision);
-        if (active) {
+        const record = await readSeasonView(profile.id, seasonMonth, currentDivision, purpose);
+        if (relevant()) {
           onMatchesLoaded(seasonFixtures(record));
+          if (purpose === "home") {
+            setHomeStatus(record.status ?? undefined);
+          }
+          report("fixtures", purpose === "home" && !record.status);
         }
       } catch (error) {
         // A failed catch-up must not leave the header stale until the next tab switch.
-        if (active && fixtureRevision > 0 && !document.hidden) {
-          recoverFixtures(error, readFixtures);
+        if (!relevant()) {
+          return;
+        }
+        report("fixtures", true);
+        if (fixtureRevision > 0 || purpose === "home" || resultsOpen) {
+          recoverFixtures(error, () => readFixtures(true));
         }
       }
     }
@@ -680,6 +742,10 @@ function ManagerDashboard({
     };
   }, [
     fixtureRevision,
+    beginRead,
+    report,
+    resultsOpen,
+    purpose,
     showingFixtures,
     profile.id,
     seasonMonth,
@@ -687,6 +753,19 @@ function ManagerDashboard({
     recoverFixtures,
     onMatchesLoaded,
   ]);
+  // Other clubs' scores are private. Refresh only the aggregate, through
+  // the existing write and visibility guards, when their results are due.
+  useEffect(() => {
+    if (view !== "home" || showingFixtures || !homeStatus) {
+      return;
+    }
+    if (!homeStatus.nextCheckAt) {
+      return;
+    }
+    const delay = Math.max(10_000, homeStatus.nextCheckAt - Date.now());
+    const timer = window.setTimeout(announcements.refresh, delay + Math.random() * 4000);
+    return () => window.clearTimeout(timer);
+  }, [homeStatus, view, showingFixtures, announcements, fixtureRevision]);
   const dismissedSeasonReviewMonth = useRef<string | null>(null);
   useEffect(() => {
     let interval: number | undefined;
@@ -779,32 +858,38 @@ function ManagerDashboard({
       return;
     }
     let active = true;
-    let latestRequest = 0;
+    const current = beginRead();
     async function refreshAvailability() {
-      const requestId = ++latestRequest;
       try {
         const client = await loadAmplifyDataClient();
         const { data, errors } = await client.queries.getMatchMenuAvailability({
           managerProfileId: profile.id,
         });
-        if (errors?.length || !data || !active || requestId !== latestRequest) {
+        if (!active || !current()) {
+          return;
+        }
+        if (errors?.length || !data) {
+          setLoadedMatchMenuAvailability(null);
+          report("menu", true);
           return;
         }
         const parsed = matchMenuAvailabilitySchema.safeParse(
           typeof data === "string" ? JSON.parse(data) : data,
         );
-        if (parsed.success) {
-          setLoadedMatchMenuAvailability({ gmtDate, value: parsed.data });
-        }
+        report("menu", !parsed.success);
+        setLoadedMatchMenuAvailability(parsed.success ? { gmtDate, value: parsed.data } : null);
       } catch {
-        // The dashboard will keep challenge options hidden until the server confirms availability.
+        if (active && current()) {
+          setLoadedMatchMenuAvailability(null);
+          report("menu", true);
+        }
       }
     }
     void refreshAvailability();
     return () => {
       active = false;
     };
-  }, [gmtDate, view, profile.id, revision]);
+  }, [gmtDate, view, profile.id, revision, report, beginRead]);
 
   const showChallenge =
     isSundayGmt &&
@@ -816,16 +901,21 @@ function ManagerDashboard({
   // A missed start can be a new fixture we don't know the ID of yet. Re-read
   // the club's saved data through the same guards as a returning private tab.
   useEffect(() => {
-    return watchDashboardMatches((event) => {
-      if (!event) {
-        refreshMatches("reconnected");
-      } else if (event.eventType === "completed") {
-        refreshAfterMatch({ id: event.matchId });
-      } else if (announcements.announce(event.matchId, "started")) {
-        refreshMatches("started");
-      }
-    }, recover);
-  }, [announcements, recover, refreshAfterMatch, refreshMatches]);
+    return watchDashboardMatches(
+      (event) => {
+        report("notifications", false);
+        if (!event) {
+          refreshMatches("reconnected");
+        } else if (event.eventType === "completed") {
+          refreshAfterMatch({ id: event.matchId });
+        } else if (announcements.announce(event.matchId, "started")) {
+          refreshMatches("started");
+        }
+      },
+      recover,
+      () => report("notifications", true),
+    );
+  }, [announcements, recover, refreshAfterMatch, refreshMatches, report]);
   const effectiveDailyState = useMemo(
     () =>
       projectDailyDisplay({
@@ -883,6 +973,8 @@ function ManagerDashboard({
           myTeamId={profile.id}
           matches={seasonViewMatches}
           manualMatch={manualMatch}
+          onPresenceIssue={(unconfirmed) => report("presence", unconfirmed)}
+          onInstructionIssue={(unconfirmed) => report("instruction", unconfirmed)}
           onManualMatchClosed={() => setManualMatch(null)}
           onMatchCompleted={(match) => {
             recordCompletion(match);
@@ -896,6 +988,7 @@ function ManagerDashboard({
             key={seasonReviewMonth}
             currentMonth={seasonReviewMonth}
             managerProfileId={profile.id}
+            currentDivision={currentDivision}
             previousDivision={profile.previousDivision}
             onEnterNewSeason={() => {
               dismissedSeasonReviewMonth.current = seasonReviewMonth;
@@ -946,81 +1039,29 @@ function ManagerDashboard({
       {view === "home" ? (
         <>
           <main className="mx-auto grid max-w-6xl gap-section p-4 sm:p-6">
-            {matchMenuAvailability?.hasOtherHumans &&
-              (showChallenge || matchMenuAvailability.friendlyMatchesRemaining > 0) && (
-                <Card className="sticky top-14 z-40 self-start border-slate-800">
-                  <CardHeader className="flex flex-row items-center justify-between gap-4">
-                    <div className="min-w-0">
-                      <CardTitle>Match options</CardTitle>
-                      <CardDescription className="mt-1 text-slate-400">
-                        Choose a match type to continue.
-                      </CardDescription>
-                    </div>
-                    <AppMenu
-                      trigger={
-                        <button
-                          type="button"
-                          className="min-h-11 shrink-0 cursor-pointer rounded-md border border-slate-700 px-4 py-2.5 text-sm font-medium hover:bg-slate-800"
-                        >
-                          New match <span aria-hidden="true">▾</span>
-                        </button>
-                      }
-                    >
-                      {showChallenge && (
-                        <AppMenuItem>
-                          <Link to="/" search={{ view: "challenge" }}>
-                            {matchMenuAvailability.hasChallengeClaimToday
-                              ? "Resume Challenge Match"
-                              : "Challenge Match"}
-                          </Link>
-                        </AppMenuItem>
-                      )}
-                      {matchMenuAvailability.friendlyMatchesRemaining > 0 && (
-                        <AppMenuItem>
-                          <Link to="/" search={{ view: "friendly" }}>
-                            Friendly Match {matchMenuAvailability.friendlyMatchesRemaining}
-                          </Link>
-                        </AppMenuItem>
-                      )}
-                    </AppMenu>
-                  </CardHeader>
-                </Card>
-              )}
-            <Card className="border-slate-800">
-              <CardHeader className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
-                <CardTitle className="min-w-0 wrap-anywhere text-xl">{profile.teamName}</CardTitle>
-                <CardDescription className="shrink-0 text-slate-400">
-                  {players.length} players · Division {profile.division}
-                </CardDescription>
-              </CardHeader>
-            </Card>
-            <Card className="border-slate-800">
-              <CardHeader>
-                <CardTitle>Club dashboard</CardTitle>
-                <CardDescription className="text-slate-400">
-                  Your team overview and current season progress.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="px-3 text-sm text-slate-300 sm:px-6">
-                <Suspense fallback={<SectionLoading label="Match results" />}>
-                  <SeasonScheduleView
-                    displayMode="home"
-                    myTeamId={profile.id}
-                    myAvatarUrl={profile.avatarUrl}
-                    currentDivision={currentDivision}
-                    seasonMonth={seasonMonth}
-                    matches={seasonMatches}
-                    archives={seasonArchives}
-                    onMatchesLoaded={onMatchesLoaded}
-                  />
-                </Suspense>
-              </CardContent>
-            </Card>
+            <HomeCards
+              status={homeStatus}
+              club={profile.id}
+              division={currentDivision}
+              players={players}
+              matches={seasonViewMatches}
+              projectedKickoffs={seasonViewMatches.filter((m, i) => m !== storedMatches[i])}
+              now={now}
+              log={
+                seasonChangePending(profile, seasonMonth, now)
+                  ? { ...log, seasonChange: { resolvedAt: null } }
+                  : log
+              }
+              refresh={requestRefresh}
+              canChallenge={Boolean(showChallenge)}
+              availability={matchMenuAvailability}
+              cupReserved={cupReserved}
+              openMatch={(view) => void navigate({ to: "/", search: { view } })}
+            />
           </main>
         </>
       ) : view === "squad" ? (
         <main className="mx-auto min-h-[calc(100vh-3.5rem)] max-w-7xl p-4 sm:p-6">
-          <ViewTitle>Squad</ViewTitle>
           <Suspense fallback={<SectionLoading label="Squad" />}>
             <SquadRosterTable
               players={displayPlayers}
@@ -1032,12 +1073,26 @@ function ManagerDashboard({
         </main>
       ) : view === "planning" ? (
         <main className="mx-auto min-h-[calc(100vh-3.5rem)] max-w-7xl p-4 sm:p-6">
-          <ViewTitle>Planning</ViewTitle>
           <Tabs defaultValue="lineup">
             <TabsList aria-label="Planning">
-              <TabsTrigger value="lineup">Lineup</TabsTrigger>
-              <TabsTrigger value="training">Training</TabsTrigger>
-              <TabsTrigger value="triggers">Triggers</TabsTrigger>
+              <TabsTrigger
+                aria-description="Choose your starting XV and manage your replacements for upcoming matches."
+                value="lineup"
+              >
+                Lineup
+              </TabsTrigger>
+              <TabsTrigger
+                aria-description="Plan your weekly training sessions, assign players to drills and review your team’s skills."
+                value="training"
+              >
+                Training
+              </TabsTrigger>
+              <TabsTrigger
+                aria-description="This is where you’ll be able to set automatically triggered behaviour for your players during non-attended matches."
+                value="triggers"
+              >
+                Triggers
+              </TabsTrigger>
             </TabsList>
             <TabsContent value="lineup">
               <Suspense fallback={<SectionLoading label="Matchday Lineup" />}>
@@ -1131,12 +1186,20 @@ function ManagerDashboard({
             <Suspense fallback={<SectionLoading label="Leaderboard" />}>
               <LeaderboardView
                 completedId={completedId}
+                myAvatarUrl={profile.avatarUrl}
+                resultsState={
+                  log.fixtures?.resolvedAt === null || log.waiting?.resolvedAt === null
+                    ? "stale"
+                    : fixturesLoaded
+                      ? "ready"
+                      : "loading"
+                }
                 tab={leaderboardTab}
                 setTab={setLeaderboardTab}
                 myTeamId={profile.id}
                 currentDivision={currentDivision}
                 seasonMonth={seasonMonth}
-                matches={seasonMatches}
+                matches={seasonViewMatches}
                 archives={seasonArchives}
                 onMatchesLoaded={onMatchesLoaded}
               />
@@ -1226,18 +1289,7 @@ function ManagerDashboard({
           />
         </Suspense>
       ) : (
-        <main className="mx-auto flex min-h-[calc(100vh-3.5rem)] max-w-7xl items-start p-4 sm:p-6">
-          <section className="w-full rounded-xl border border-slate-800 bg-card p-6">
-            <h1 className="text-2xl font-bold">
-              {view === "messages" ? "Message Center" : "Account"}
-            </h1>
-            <p className="mt-3 text-sm text-slate-400">
-              {view === "messages"
-                ? "Mail and message features are still to be discussed."
-                : "Account settings are still to be discussed."}
-            </p>
-          </section>
-        </main>
+        <DashboardPlaceholder view={view} />
       )}
     </div>
   );

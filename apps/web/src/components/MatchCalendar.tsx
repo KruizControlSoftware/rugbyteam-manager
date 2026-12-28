@@ -5,7 +5,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { localClock, matchInstant } from "@/lib/local-time";
 import { isElement } from "@/lib/utils";
 import { competitions, cupPhase, MatchTooltip, MatchTypeIcon } from "./MatchIcons";
-import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
+import { TextHint, Tooltip, TooltipContent, TooltipTrigger, useTooltipDelay } from "./ui/tooltip";
 import type { SeasonMatchItem } from "./SeasonScheduleView";
 
 const weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -99,12 +99,14 @@ function CalendarTeamName({ name, mine, bot }: { name: string; mine: boolean; bo
     );
   }
   return (
-    <span
-      className={mine ? "font-bold text-yellow-300" : undefined}
-      title={shortened ? name : undefined}
-    >
-      {label}
-    </span>
+    <TextHint text={shortened ? name : undefined}>
+      <span
+        className={mine ? "font-bold text-yellow-300" : undefined}
+        aria-label={shortened ? name : undefined}
+      >
+        {label}
+      </span>
+    </TextHint>
   );
 }
 
@@ -211,6 +213,11 @@ function CalendarDay({
   const [showList, setShowList] = useState(false);
   const current = selected < fixtures.length ? selected : 0;
   const multiple = fixtures.length > 1;
+  const hover = useTooltipDelay(multiple && !showList);
+  function changeList(open: boolean) {
+    hover.cancel();
+    setShowList(open);
+  }
   return (
     <div
       className="@container relative h-[var(--day-height)] overflow-y-auto"
@@ -222,22 +229,29 @@ function CalendarDay({
                 return;
               }
               // The match type and team names have their own tooltips.
-              setShowList(!target.closest("article button, [title]"));
+              if (target.closest("article button, article [data-slot=tooltip-trigger]")) {
+                changeList(false);
+              } else {
+                hover.schedule(() => setShowList(true));
+              }
             }
           : undefined
       }
-      onPointerLeave={multiple ? () => setShowList(false) : undefined}
+      onPointerLeave={multiple ? () => changeList(false) : undefined}
     >
       <div className="absolute top-0 left-2 flex h-8 items-center gap-1 text-[11px] font-medium text-slate-400 tabular-nums">
         {label}
         {multiple && (
-          <Tooltip open={showList} onOpenChange={setShowList} disableHoverableContent>
+          <Tooltip open={showList} onOpenChange={changeList} disableHoverableContent>
             <TooltipTrigger asChild>
               <button
                 type="button"
                 aria-label={`Match ${current + 1} of ${fixtures.length}. Show next match`}
                 className={`flex w-max items-center rounded border border-sky-700 whitespace-nowrap bg-sky-950 pl-1 text-sky-100 hover:border-sky-300 ${fixtures.some(({ match }) => match.competitionType === "cup") ? "absolute top-7 -left-1 h-5" : "h-6"}`}
-                onClick={() => setSelected((current + 1) % fixtures.length)}
+                onClick={() => {
+                  changeList(false);
+                  setSelected((current + 1) % fixtures.length);
+                }}
               >
                 {current + 1}/{fixtures.length}
                 <ChevronRight size={12} aria-hidden="true" />
@@ -325,6 +339,7 @@ export function MatchCalendar({
       {paged && (
         <div className="mb-2 flex items-center justify-between gap-1 text-sky-100">
           <button
+            aria-description="Show earlier days of this season in the calendar"
             type="button"
             className="grid size-10 shrink-0 place-items-center rounded-md border border-blue-500 bg-blue-950 hover:border-sky-300 disabled:opacity-30"
             aria-label="Previous days"
@@ -343,6 +358,7 @@ export function MatchCalendar({
             </p>
           </div>
           <button
+            aria-description="Show later days of this season in the calendar"
             type="button"
             className="grid size-10 shrink-0 place-items-center rounded-md border border-blue-500 bg-blue-950 hover:border-sky-300 disabled:opacity-30"
             aria-label="Next days"

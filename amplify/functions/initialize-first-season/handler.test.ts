@@ -36,8 +36,23 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+const initialOrder = Array.from({ length: 25 }, (_, i) => "test" + i);
+function lineupDraft(ids: Array<string | null>) {
+  return JSON.stringify({
+    base: "0",
+    revision: "lineup-1",
+    value: JSON.stringify({
+      starters: Object.fromEntries(ids.slice(0, 15).map((id, i) => [i + 1, id])),
+      replacementIds: ids.slice(15),
+    }),
+  });
+}
 const event = {
-  arguments: { managerProfileId: "club", submittedRevision: "saved" },
+  arguments: {
+    managerProfileId: "club",
+    submittedRevision: "saved",
+    expectedLineupDraft: lineupDraft(initialOrder),
+  },
   identity: { sub: "owner" },
 };
 
@@ -59,6 +74,7 @@ function setup() {
     teamName: { S: profile.teamName },
     preferredMatchTimeGmt: { S: profile.preferredMatchTimeGmt },
     isPlayersLocked: { BOOL: true },
+    lineupEditDraft: { S: event.arguments.expectedLineupDraft },
     isSquadInitialized: { BOOL: false },
     ...Object.fromEntries(TeamSkillKeySchema.options.map((k) => [k, { N: "45" }])),
     onboardingPlayerDraft: {
@@ -176,8 +192,13 @@ test("resumes a league-only registration without replacing bots, fixtures, resul
   });
   expect(store.commit).toHaveBeenCalledTimes(2);
   const final = store.commit.mock.calls[1][0];
-  expect(final.filter((t) => t.ConditionCheck?.TableName === "Player")).toHaveLength(10);
-  expect(final.filter((t) => t.Update?.TableName === "Player")).toHaveLength(25);
+  expect(final.filter((t) => t.Update?.TableName === "Player")).toHaveLength(35);
+  expect(final.at(-1)?.Update?.ConditionExpression).toContain("lineupEditDraft = :lineup");
+  expect(final.at(-1)?.Update?.ExpressionAttributeValues).toMatchObject({
+    ":lineup": { S: event.arguments.expectedLineupDraft },
+    ":first": { N: "1" },
+    ":marker": { S: '{"revision":"lineup-1"}' },
+  });
   expect(final.at(-1)?.Update?.ExpressionAttributeNames).toMatchObject({ "#division": "division" });
   expect(final.at(-1)?.Update?.UpdateExpression).toContain("#division = :level");
   expect(final.at(-1)?.Update?.ExpressionAttributeValues).toMatchObject({
@@ -251,6 +272,7 @@ test.each(["manual", "Generate All"])(
       };
     });
     const now = new Date().toISOString();
+    stored.lineupEditDraft = { S: lineupDraft(players.slice(0, 25).map((p) => p.id)) };
     const writes = prepareSquad(stored, "saved", players, now);
     expect(writes).toHaveLength(35);
     for (const [index, { Update }] of writes.entries()) {
@@ -262,6 +284,7 @@ test.each(["manual", "Generate All"])(
         ]),
       );
       const teammates = players.filter((p) => p.id !== players[index].id);
+      expect(fields.lineupSlot?.N).toBe(index < 25 ? String(index + 1) : undefined);
       expect(fields.playerSynergies.M).toEqual(
         Object.fromEntries(teammates.map(({ id }) => [id, { N: "50" }])),
       );
@@ -283,8 +306,16 @@ test("an entire previously initialized roster is verified without rewriting trai
   }
   await handler(event);
   const items = store.commit.mock.calls[0][0];
-  expect(items.filter((item) => item.ConditionCheck?.TableName === "Player")).toHaveLength(35);
-  expect(items.some((item) => item.Update?.TableName === "Player")).toBe(false);
+  expect(items.filter((item) => item.ConditionCheck?.TableName === "Player")).toHaveLength(10);
+  const writes = items.filter((item) => item.Update?.TableName === "Player");
+  expect(writes).toHaveLength(25);
+  for (const { Update } of writes) {
+    expect(Object.values(Update!.ExpressionAttributeNames!).sort()).toEqual([
+      "lineupSlot",
+      "owner",
+      "updatedAt",
+    ]);
+  }
 });
 
 test("incomplete or foreign rosters and stale submissions are rejected before creating fixtures", async () => {
@@ -843,3 +874,24 @@ test.each(["final", "scheduled next round"])(
     expect(store.commit).not.toHaveBeenCalled();
   },
 );
+
+test.each(["unknown", "test25", "test1", null])(
+  "refuses a bad initial starter %s before touching the season",
+  async (bad) => {
+    const { stored, models } = setup();
+    const expectedLineupDraft = lineupDraft([bad, ...initialOrder.slice(1)]);
+    stored.lineupEditDraft = { S: expectedLineupDraft };
+    await expect(
+      handler({ ...event, arguments: { ...event.arguments, expectedLineupDraft } }),
+    ).rejects.toThrow();
+    expect(models.Match.create).not.toHaveBeenCalled();
+    expect(store.commit).not.toHaveBeenCalled();
+  },
+);
+
+test("a stale finish cannot publish another tab's replacement lineup", async () => {
+  const { stored } = setup();
+  stored.lineupEditDraft = { S: lineupDraft([...initialOrder].reverse()) };
+  await expect(handler(event)).rejects.toThrow("updated elsewhere");
+  expect(store.commit).not.toHaveBeenCalled();
+});

@@ -456,3 +456,24 @@ test.each([undefined, "2025-01-01T10:00:00.000Z"])(
     expect(mock.graphql).not.toHaveBeenCalled();
   },
 );
+
+test("only the lineup draft is writable after the skills lock and before admission", async () => {
+  const nextDraft = JSON.stringify({ revision: "dismissed" });
+  Object.assign(profile, {
+    isSquadInitialized: false,
+    isPlayersLocked: true,
+    onboardingPlayerDraft: JSON.stringify({ kind: "chemistry", submitted: false }),
+  });
+  await expect(edit({ field: "lineup", nextDraft })).rejects.toThrow("reload");
+  const frozen = JSON.stringify({ kind: "chemistry", submitted: true, revision: "locked" });
+  Object.assign(profile, { onboardingPlayerDraft: frozen });
+  await expect(edit({ field: "teamName", nextDraft })).rejects.toThrow("reload");
+  await expect(edit({ field: "lineup", nextDraft })).resolves.toBe(true);
+  expect(mock.graphql.mock.calls[0][0].variables.condition.and).toEqual(
+    expect.arrayContaining([
+      { isSquadInitialized: { eq: false } },
+      { isPlayersLocked: { eq: true } },
+      { onboardingPlayerDraft: { eq: frozen } },
+    ]),
+  );
+});
