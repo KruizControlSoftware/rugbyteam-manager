@@ -1,6 +1,6 @@
 import { expect, test } from "vite-plus/test";
 import { VirtualPlayerSchema } from "@rugbyteam-manager/schemas";
-import { autoAssignAction, autoAssignLineup, orderedRoster } from "../roster";
+import { autoAssignAction, autoAssignLineup, autoAssignMessage, orderedRoster } from "../roster";
 
 function player(id: string, templatePosition: number | null, lineupSlot: number | null = null) {
   return VirtualPlayerSchema.parse({
@@ -28,6 +28,7 @@ test("the first auto-assignment can proceed and an identical draft needs no new 
     replacementIds: [...startingXV, ...replacements].map((p) => p.id),
   };
   expect(autoAssignAction(structuredClone(empty), empty, generated)).toBe("assign");
+  expect(autoAssignMessage(empty, generated)).toBe("Auto-filled 15 starting positions.");
   expect(autoAssignAction(structuredClone(generated), empty, generated)).toBe("unchanged");
   expect(autoAssignAction(generated, generated, generated)).toBe("unchanged");
   const partial = {
@@ -35,6 +36,17 @@ test("the first auto-assignment can proceed and an identical draft needs no new 
     replacementIds: empty.replacementIds.slice(1),
   };
   expect(autoAssignAction(partial, empty, generated)).toBe("confirm");
+  expect(autoAssignMessage(partial, generated)).toBe("Auto-filled 14 starting positions.");
+});
+
+test("restoring a single starter counts only the changed position, not the bench swap", () => {
+  const published = autoAssignLineup([...startingXV, ...replacements]);
+  const draft = structuredClone(published);
+  draft.replacementIds.push(draft.starters[3]!);
+  draft.starters[3] = null;
+  expect(autoAssignMessage(draft, published)).toBe("Auto-filled 1 starting position.");
+  draft.starters[3] = draft.replacementIds.shift()!;
+  expect(autoAssignMessage(draft, published)).toBe("Updated 1 starting position.");
 });
 
 test("auto-assignment protects changes to either starters or bench even when it would clear the draft", () => {
@@ -42,6 +54,8 @@ test("auto-assignment protects changes to either starters or bench even when it 
   const edited = structuredClone(published);
   [edited.starters[1], edited.starters[2]] = [edited.starters[2], edited.starters[1]];
   const reordered = { ...published, replacementIds: [...published.replacementIds].reverse() };
+  expect(autoAssignMessage(edited, published)).toBe("Updated 2 starting positions.");
+  expect(autoAssignMessage(reordered, published)).toBe("Updated the replacements.");
   expect(autoAssignAction(edited, published, published)).toBe("confirm");
   expect(autoAssignAction(reordered, published, published)).toBe("confirm");
   expect(autoAssignAction(edited, published, reordered)).toBe("confirm");

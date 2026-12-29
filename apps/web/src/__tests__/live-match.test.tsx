@@ -102,6 +102,14 @@ test("clock switches from scheduled countdown to the actual start and handles de
   });
 });
 
+test("the live viewer accepts the manager's vacancy warning only until full time", () => {
+  expect(readMatchSnapshot(session).lineupWarning).toBe(false);
+  expect(readMatchSnapshot({ ...session, lineupWarning: true }).lineupWarning).toBe(true);
+  expect(
+    readMatchSnapshot({ ...session, status: "completed", lineupWarning: true }).lineupWarning,
+  ).toBe(false);
+});
+
 test("the clock can start before instructions are enabled by the worker", () => {
   const waiting = readMatchSnapshot({ ...session, status: "starting", eventSequence: 0 }).progress;
   expect(waiting).toMatchObject({ started, sequence: -1 });

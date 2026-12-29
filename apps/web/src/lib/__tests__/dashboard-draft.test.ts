@@ -445,6 +445,21 @@ test("a newly published value becomes the base for an explicitly restored profil
   expect(editor.saved()).toBe(theirs);
 });
 
+test("reordered replacements alone require no choice and do not overwrite the current draft", async () => {
+  lineup().stage(partial);
+  const assigned = DraftLineupSchema.parse(JSON.parse(partial));
+  assigned.replacementIds.reverse();
+  const current = JSON.stringify(assigned);
+  server.set("lineup", JSON.stringify({ revision: "later", base: "0", value: current }));
+  const editor = lineup();
+  editor.prune();
+  expect(editor.review()).toBeUndefined();
+  expect(editor.current()).toBe(current);
+  expect(local.size).toBe(0);
+  await editor.flush();
+  expect(save).not.toHaveBeenCalled();
+});
+
 test("an offline lineup with retired players is reviewable but cannot be restored", async () => {
   await offlineConflict("lineup");
   const smaller = slots(players.slice(1));

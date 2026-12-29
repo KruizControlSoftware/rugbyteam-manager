@@ -25,13 +25,16 @@ import {
   POST_MATCH_RETRY_ERROR,
 } from "../shared/match-settlement";
 import { readPublishedLineup } from "../shared/lineup-snapshot";
+import { attendedAtKickoff } from "../shared/match-attendance";
 import { read } from "../shared/onboarding-store";
 import { lineupPlayer } from "../shared/lineup-player";
 import { listAllPages } from "../shared/list-all-pages";
 import {
   effectiveMatchLineup,
+  hasStartingXV,
   matchKit,
   MAX_ACTIVE_PLAYERS,
+  STARTING_POSITIONS,
   getGmtWeekStartDate,
 } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/simulate-single-match";
@@ -155,6 +158,8 @@ function deterministicTryWinners(matchId: string, homeTeamId: string, awayTeamId
 function evaluateTriggersPlaceholder() {
   // TODO, engine step 12: evaluate this team's configured triggers against the
   // authoritative field/player state and apply resulting tactics/positions.
+  // Run configured triggers for both attended and unattended teams. Opening
+  // or closing a viewer must never suspend triggers or clear managerStrategy.
   // Trigger storage and command authorization exist; trigger semantics do not.
 }
 
@@ -334,6 +339,7 @@ interface MatchPlayerState {
 }
 
 interface MatchTeamState {
+  vacanciesAtKickoff?: boolean;
   teamId: string;
   teamName: string;
   isBot: boolean;
@@ -579,18 +585,23 @@ async function loadBotRoster(teamId: string): Promise<Array<MatchPlayerSnapshot>
   });
 }
 
-function placePlayer(slot: number | null, homeSide: boolean) {
-  if (slot !== null && slot >= 1 && slot <= 15) {
+function placePlayer(slot: number, homeSide: boolean) {
+  if (slot >= 1 && slot <= 15) {
     const [homeX, y] = STARTER_COORDINATES[slot - 1] ?? [50, 35];
     // Mirroring the centre spot would put both scrum-halves on the ball.
     const x = homeX === 50 ? 49 : homeX;
     return { x: homeSide ? x : 100 - x, y, onField: true };
   }
-  const benchIndex = Math.max(0, (slot ?? 16) - 16);
-  return { x: homeSide ? 3 : 97, y: 15 + benchIndex * 4, onField: false };
+  // An attended, incomplete side may have more than ten off-field players.
+  const benchIndex = slot - 16;
+  return {
+    x: homeSide ? 3 : 97,
+    y: 15 + (benchIndex % 10) * 4 + Math.floor(benchIndex / 10),
+    onField: false,
+  };
 }
 
-async function listHumanPlayers(managerProfileId: string) {
+async function listHumanPlayers(managerProfileId: string, match: IdentifiedMatch, isBot: boolean) {
   const { players } = await readPublishedLineup(managerProfileId, () =>
     listAllPages(
       (nextToken) =>
@@ -602,19 +613,39 @@ async function listHumanPlayers(managerProfileId: string) {
       "Could not load the complete match roster.",
     ),
   );
-  // Resolve only when creating the session. A retry resumes its saved positions.
-  return effectiveMatchLineup(players.map(lineupPlayer)).map(({ player, lineupSlot }) => ({
+  // Only scheduled games have a pre-kick-off Watch window. An instant
+  // challenge or friendly starts before its viewer can open the window.
+  const eligible = players.map(lineupPlayer).filter((player) => player.status === "active");
+  const leaveVacancies =
+    !isBot &&
+    !hasStartingXV(eligible) &&
+    (match.competitionType === "league" || match.competitionType === "cup") &&
+    (await attendedAtKickoff(match, managerProfileId, String(match.liveStartedAtIso ?? "")));
+  if (leaveVacancies) {
+    return { roster: eligible.map((player) => readPlayerSnapshot(player.row)), leaveVacancies };
+  }
+  // Only the session owns temporary replacements. Recovery reuses this snapshot.
+  const roster = effectiveMatchLineup(eligible).map(({ player, lineupSlot }) => ({
     ...readPlayerSnapshot(player.row),
     lineupSlot,
   }));
+  return { roster, leaveVacancies };
 }
 
 async function loadTeamSnapshot(
   { id: teamId, name: teamName, profile, isBot, rosterSource }: Participant,
   homeSide: boolean,
+  match: IdentifiedMatch,
 ): Promise<MatchTeamState> {
-  const roster = profile ? await listHumanPlayers(teamId) : await loadBotRoster(teamId);
+  const { roster, leaveVacancies } = profile
+    ? await listHumanPlayers(teamId, match, isBot)
+    : { roster: await loadBotRoster(teamId), leaveVacancies: false };
   return {
+    // A late viewer also needs the warning if there were too few eligible players.
+    ...(!isBot &&
+      (leaveVacancies || roster.length < STARTING_POSITIONS.length) && {
+        vacanciesAtKickoff: true,
+      }),
     teamId,
     teamName,
     rosterSource,
@@ -642,8 +673,11 @@ function placeRoster(
   roster: Array<MatchPlayerSnapshot>,
   homeSide: boolean,
 ): Array<MatchPlayerState> {
+  // Extra seats affect rendering only. Unassigned players keep their null slot.
+  let nextSeat = MAX_ACTIVE_PLAYERS + 1;
   return roster.map((player) => {
     const slot = typeof player.lineupSlot === "number" ? player.lineupSlot : null;
+    const position = placePlayer(slot ?? nextSeat++, homeSide);
     return {
       playerId: String(player.id ?? ""),
       name: String(player.name ?? "Player"),
@@ -673,7 +707,7 @@ function placeRoster(
         managerAttunement: player.managerAttunement,
         playerSynergies: parseStoredJson(player.playerSynergies),
       },
-      position: placePlayer(slot, homeSide),
+      position,
     };
   });
 }
@@ -1210,7 +1244,10 @@ async function prepareMatch(matchId: string, finalizeOnly = false) {
     ball: { x: 50, y: 35, carrierTeamId: null },
     clockSeconds: 240,
     appliedCommandIds: [] as Array<string>,
-    teams: [await loadTeamSnapshot(sides[0], true), await loadTeamSnapshot(sides[1], false)],
+    teams: [
+      await loadTeamSnapshot(sides[0], true, match),
+      await loadTeamSnapshot(sides[1], false, match),
+    ],
   });
   const startIso = String(match.liveStartedAtIso ?? new Date().toISOString());
   const plannedWinners = deterministicTryWinners(matchId, homeTeamId, awayTeamId);

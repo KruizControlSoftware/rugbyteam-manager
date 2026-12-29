@@ -44,6 +44,14 @@ export function rosterPositionLabel(player: PlayerTemplateSelection) {
   return rosterTemplate(player)?.label ?? "Custom Setting";
 }
 
+export function rosterPositionCode(player: PlayerTemplateSelection) {
+  return rosterTemplate(player)?.code;
+}
+
+export function qualityStars(value: number) {
+  return Math.max(1, Math.ceil(value / 20));
+}
+
 export function playerAttributePriority(player: PlayerTemplateSelection, key: PlayerRatingKey) {
   // Undefined keeps the standard rating palette. Custom players get one star.
   if (key === "constitution" || key === "aggression" || key === "energy" || key === "morale") {
@@ -144,6 +152,23 @@ export function autoAssignAction(current: DraftLineup, saved: DraftLineup, propo
     return "unchanged";
   }
   return sameLineup(current, saved) ? "assign" : "confirm";
+}
+
+export function changedStartingPositions(current: DraftLineup, proposed: DraftLineup) {
+  return numberedPositions.filter(
+    ({ number }) => current.starters[number] !== proposed.starters[number],
+  );
+}
+
+export function autoAssignMessage(current: DraftLineup, proposed: DraftLineup) {
+  const changed = changedStartingPositions(current, proposed);
+  if (!changed.length) {
+    return "Updated the replacements.";
+  }
+  const action = changed.every(({ number }) => !current.starters[number])
+    ? "Auto-filled"
+    : "Updated";
+  return `${action} ${changed.length} starting position${changed.length === 1 ? "" : "s"}.`;
 }
 
 // Preserve creation order within ties. Custom players follow numbered templates.

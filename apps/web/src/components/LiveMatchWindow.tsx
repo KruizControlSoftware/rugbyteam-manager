@@ -27,6 +27,7 @@ import {
 } from "@/lib/live-match";
 import type { CSSProperties, ReactNode } from "react";
 import { DEFAULT_KIT_COLOR, normalizeKitColor, matchKit } from "@rugbyteam-manager/schemas";
+import { trackViewer } from "@/lib/viewer-attendance";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { MatchFlowNotification } from "@/components/MatchFlowNotification";
 import type { MatchFlowKind } from "@/components/MatchFlowNotification";
@@ -166,6 +167,7 @@ function MatchKitSwatches({
 
 export interface LiveMatchWindowProps {
   myTeamId: string;
+  incompleteLineup?: boolean;
   matches: ReadonlyArray<SeasonMatchItem>;
   manualMatch?: SeasonMatchItem | null;
   onManualMatchClosed?: () => void;
@@ -205,10 +207,9 @@ function getMatchFlowKind(
   return "championship";
 }
 
-const PRESENCE_HEARTBEAT_INTERVAL_MS = 90 * 1000;
-
 export function LiveMatchWindow({
   myTeamId,
+  incompleteLineup = false,
   matches,
   manualMatch = null,
   onManualMatchClosed,
@@ -265,102 +266,6 @@ export function LiveMatchWindow({
     };
   }, [nextKickoff, active?.id]);
 
-  const presenceWindowEndsAtMs = useMemo(() => {
-    const currentMs = nowMs;
-    let latestEndMs: number | undefined;
-    for (const match of matches) {
-      if (match.homeTeamId !== myTeamId && match.awayTeamId !== myTeamId) {
-        continue;
-      }
-      const kickoffMs = parseMatchKickoffMs(match);
-      const endMs = kickoffMs + LIVE_MATCH_WINDOW_MS;
-      const startMs = kickoffMs - COUNTDOWN_WINDOW_MS;
-      if (
-        (match.status === "scheduled" || match.status === "live") &&
-        currentMs >= startMs &&
-        currentMs <= endMs
-      ) {
-        latestEndMs = Math.max(latestEndMs ?? endMs, endMs);
-      }
-    }
-    return latestEndMs;
-  }, [matches, myTeamId, nowMs]);
-
-  const reportPresence = useEffectEvent((unconfirmed: boolean) => onPresenceIssue?.(unconfirmed));
-  // Presence only matters to the hourly dispatcher around an actual match.
-  useEffect(() => {
-    if (presenceWindowEndsAtMs === undefined) {
-      return;
-    }
-
-    let inFlight = false;
-    let disposed = false;
-    let heartbeat: number | undefined;
-    const presenceDeadline = window.setTimeout(
-      () => {
-        disposed = true;
-        if (heartbeat !== undefined) {
-          window.clearInterval(heartbeat);
-          heartbeat = undefined;
-        }
-      },
-      Math.max(0, presenceWindowEndsAtMs - Date.now()),
-    );
-
-    const sendHeartbeat = async () => {
-      if (
-        inFlight ||
-        disposed ||
-        Date.now() >= presenceWindowEndsAtMs ||
-        document.visibilityState !== "visible"
-      ) {
-        return;
-      }
-      inFlight = true;
-      try {
-        const client = await loadAmplifyDataClient();
-        const result = await client.mutations.recordManagerHeartbeat({
-          managerProfileId: myTeamId,
-        });
-        if (!disposed) {
-          reportPresence(Boolean(result.errors?.length));
-        }
-      } catch {
-        if (!disposed) {
-          reportPresence(true);
-        }
-      } finally {
-        inFlight = false;
-      }
-    };
-
-    const startVisibleHeartbeat = () => {
-      if (document.visibilityState !== "visible" || Date.now() >= presenceWindowEndsAtMs) {
-        if (heartbeat !== undefined) {
-          window.clearInterval(heartbeat);
-          heartbeat = undefined;
-        }
-        return;
-      }
-
-      if (heartbeat === undefined) {
-        void sendHeartbeat();
-        heartbeat = window.setInterval(() => void sendHeartbeat(), PRESENCE_HEARTBEAT_INTERVAL_MS);
-      }
-    };
-
-    startVisibleHeartbeat();
-    document.addEventListener("visibilitychange", startVisibleHeartbeat);
-    return () => {
-      disposed = true;
-      window.clearTimeout(presenceDeadline);
-      document.removeEventListener("visibilitychange", startVisibleHeartbeat);
-      if (heartbeat !== undefined) {
-        window.clearInterval(heartbeat);
-      }
-    };
-  }, [myTeamId, presenceWindowEndsAtMs]);
-
   if (!candidate) {
     return null;
   }
@@ -370,6 +275,8 @@ export function LiveMatchWindow({
       key={JSON.stringify([candidate.id, myTeamId])}
       candidateMatch={candidate}
       myTeamId={myTeamId}
+      incompleteLineup={incompleteLineup}
+      onPresenceIssue={onPresenceIssue}
       manual={manual}
       onActive={() => setActive(candidate)}
       onInstructionIssue={onInstructionIssue}
@@ -394,6 +301,8 @@ export function LiveMatchWindow({
 function MatchSession({
   candidateMatch,
   myTeamId,
+  incompleteLineup,
+  onPresenceIssue,
   manual,
   onActive,
   onCompleted,
@@ -402,6 +311,8 @@ function MatchSession({
 }: {
   candidateMatch: SeasonMatchItem;
   myTeamId: string;
+  incompleteLineup: boolean;
+  onPresenceIssue?: LiveMatchWindowProps["onPresenceIssue"];
   manual: boolean;
   onActive: () => void;
   onCompleted: (homeScore: number, awayScore: number) => void;
@@ -413,6 +324,8 @@ function MatchSession({
   const revision = useDashboardRevision();
   const beginWrite = useDashboardWrite();
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [lineupWarning, setLineupWarning] = useState(false);
+
   const [progress, setProgress] = useState(() => ({
     ...initialProgress(candidateMatch.liveStartedAtIso),
     sequence: -1,
@@ -502,6 +415,47 @@ function MatchSession({
   // Subscribe when Watch becomes available, before scheduled kick-off.
   const observe = clock.canWatch || (due && !isMatchFinished);
   const readSession = useRef<(() => void) | null>(null);
+  function watch() {
+    setIsModalOpen(true);
+    if (due) {
+      readSession.current?.();
+    }
+    if (started === null && candidateMatch.status === "scheduled" && incompleteLineup) {
+      setLineupWarning(true);
+    }
+  }
+
+  // Following the score in the header does not count as attending. The
+  // window can open before kick-off, mid-match or again after a close.
+  const viewerOpen = useEffectEvent(() => isModalOpen);
+  const viewerFinished = useEffectEvent(
+    () => isMatchFinished || (started !== null && Date.now() >= started + LIVE_MATCH_WINDOW_MS),
+  );
+  const reportPresence = useEffectEvent((unconfirmed: boolean) => onPresenceIssue?.(unconfirmed));
+  const attending =
+    isModalOpen && !isMatchFinished && (started === null || nowMs < started + LIVE_MATCH_WINDOW_MS);
+  useEffect(() => {
+    if (!attending) {
+      return;
+    }
+    return trackViewer(
+      window,
+      async ({ commandId, payload }) => {
+        const client = await loadAmplifyDataClient();
+        const result = await client.mutations.submitMatchCommand({
+          matchId,
+          managerProfileId: myTeamId,
+          commandId,
+          commandType: "watch",
+          payload,
+        });
+        assertServiceResult(result.errors, "Could not confirm attendance.", !!result.data);
+      },
+      reportPresence,
+      viewerFinished,
+    );
+  }, [attending, matchId, myTeamId]);
+
   const reportInstruction = useEffectEvent((unavailable: boolean) =>
     onInstructionIssue?.(unavailable),
   );
@@ -561,8 +515,12 @@ function MatchSession({
             tactics,
             tacticsAvailable,
             canManage,
+            lineupWarning: warn,
             instructionAt,
           } = readMatchSnapshot(data);
+          if (warn || saved.sequence >= 0) {
+            setLineupWarning(warn);
+          }
           setCooldownUntil((current) => Math.max(current, instructionAt + INSTRUCTION_COOLDOWN_MS));
           setSettings((current) => latestTactics(current, tactics));
           setTacticsReady(tacticsAvailable && canManage);
@@ -596,6 +554,9 @@ function MatchSession({
         next: (event) => {
           if (disposed || event.matchId !== matchId) {
             return;
+          }
+          if (event.eventType === "started" && viewerOpen()) {
+            void refresh();
           }
           setProgress((current) =>
             applyMatchEvent(
@@ -696,9 +657,13 @@ function MatchSession({
 
     window.addEventListener("pointermove", handlePointerMove);
     window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerUp);
+    window.addEventListener("blur", handlePointerUp);
     return () => {
       window.removeEventListener("pointermove", handlePointerMove);
       window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointercancel", handlePointerUp);
+      window.removeEventListener("blur", handlePointerUp);
     };
   }, []);
 
@@ -767,12 +732,7 @@ function MatchSession({
         match={candidateMatch}
         score={displayHomeScore + " - " + displayAwayScore}
         clock={clock}
-        onWatch={() => {
-          setIsModalOpen(true);
-          if (due) {
-            readSession.current?.();
-          }
-        }}
+        onWatch={watch}
       />
       {isModalOpen &&
         createPortal(
@@ -801,6 +761,12 @@ function MatchSession({
                 </button>
               </div>
 
+              {lineupWarning && !isMatchFinished && (
+                <FloatingNotice
+                  durationMs={2000}
+                  message="Your published starting XV is incomplete. Check your vacant positions."
+                />
+              )}
               {commandError && (
                 <FloatingNotice message={commandError} onDismiss={() => setCommandError(null)} />
               )}
@@ -958,6 +924,7 @@ function MatchSession({
                     aria-description="Drag this divider up or down to give more space to the pitch or the tactical panel."
                     role="separator"
                     aria-orientation="horizontal"
+                    data-drag-handle=""
                     onPointerDown={() => {
                       draggingAxisRef.current = "vertical";
                     }}
@@ -1038,6 +1005,7 @@ function MatchSession({
                   aria-description="Drag this divider left or right to give more space to the pitch and tactical panel or to the match commentary."
                   role="separator"
                   aria-orientation="vertical"
+                  data-drag-handle=""
                   onPointerDown={() => {
                     draggingAxisRef.current = "horizontal";
                   }}

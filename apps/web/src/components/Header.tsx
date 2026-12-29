@@ -24,7 +24,7 @@ const navigation = [
   {
     label: "Planning",
     view: "planning",
-    hint: "Choose your matchday lineup, plan your weekly training & review your team’s skills and set triggers for automated behaviour during unattended matches.",
+    hint: "Choose your matchday lineup, plan your weekly training & review your team’s skills and set triggers for automated behaviour during attended and unattended matches.",
   },
   {
     label: "Leaderboard",

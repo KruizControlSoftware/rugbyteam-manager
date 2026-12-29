@@ -2,13 +2,13 @@ import {
   DEFAULT_TACTICS,
   SavedTacticSchema,
   LIVE_MATCH_WINDOW_MS,
+  WATCH_WINDOW_MS,
 } from "@rugbyteam-manager/schemas/match-tactics";
 import type { SavedTactic, TacticId } from "@rugbyteam-manager/schemas/match-tactics";
 import { z } from "zod";
 
 export const COUNTDOWN_WINDOW_MS = 300_000;
 export { LIVE_MATCH_WINDOW_MS };
-const WATCH_WINDOW_MS = 10_000;
 
 export function matchClock(
   now: number,
@@ -81,6 +81,7 @@ const snapshotSchema = z.object({
   managerStrategy: z.array(z.unknown()).optional(),
   tacticsAvailable: z.boolean().optional(),
   canManage: z.boolean().optional(),
+  lineupWarning: z.boolean().optional(),
   instructionAt: z.iso.datetime().nullish(),
   match: z.object({
     homeTeamId: z.string(),
@@ -109,6 +110,7 @@ export function readMatchSnapshot(raw: unknown) {
     managerStrategy,
     tacticsAvailable,
     canManage,
+    lineupWarning,
     instructionAt,
   } = snapshotSchema.parse(fromJson.parse(raw));
   const progress = initialProgress(startedAtIso);
@@ -153,6 +155,7 @@ export function readMatchSnapshot(raw: unknown) {
     tactics,
     tacticsAvailable: tacticsAvailable !== false,
     canManage: canManage === true,
+    lineupWarning: lineupWarning === true && !progress.finished,
     instructionAt: instructionAt ? Date.parse(instructionAt) : 0,
   };
 }

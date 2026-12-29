@@ -150,13 +150,17 @@ function RosterName({ player }: { player: VirtualPlayer }) {
   return (
     <Tooltip onOpenChange={setOpen}>
       <TooltipTrigger asChild>
-        <button ref={trigger} type="button" className="min-w-0 text-left no-underline">
+        <button
+          ref={trigger}
+          type="button"
+          className="min-w-0 cursor-default text-left no-underline"
+        >
           <PlayerName player={player} compact />
         </button>
       </TooltipTrigger>
       <TooltipContent className="flex items-center gap-1.5 bg-slate-950 text-slate-100">
         {rosterPositionLabel(player)}
-        {showTooltipStars && <PlayerQuality value={calculatePlayerQuality(player)} inTooltip />}
+        {showTooltipStars && <PlayerQuality value={calculatePlayerQuality(player)} alwaysVisible />}
       </TooltipContent>
     </Tooltip>
   );

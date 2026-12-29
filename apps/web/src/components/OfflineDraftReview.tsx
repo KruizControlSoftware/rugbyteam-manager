@@ -1,7 +1,6 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { DraftLineupSchema } from "@rugbyteam-manager/schemas/dashboard-drafts";
-import { STARTING_POSITIONS } from "@rugbyteam-manager/schemas";
+import { lineupDifferences } from "@/lib/lineup-differences";
 import type { VirtualPlayer } from "@rugbyteam-manager/schemas";
 import { PlayerName } from "./PlayerName";
 import type { DraftChoice, DraftReview } from "@/lib/dashboard-draft";
@@ -16,43 +15,26 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 
-const positions = [...STARTING_POSITIONS].sort((a, b) => a.number - b.number);
-
-function lineupSlots(raw: string) {
-  const { starters, replacementIds } = DraftLineupSchema.parse(JSON.parse(raw));
-  return [
-    ...positions.map(({ number, label }) => ({
-      label: number + ". " + label,
-      id: starters[number],
-      lineupSlot: number,
-    })),
-    ...replacementIds.map((id, index) => ({ label: "Bench " + (index + 1), id, lineupSlot: null })),
-  ];
-}
-
 export function LineupDifferences({
   review,
   players,
+  choices,
 }: {
   review: DraftReview;
   players: ReadonlyMap<string, VirtualPlayer>;
+  choices?: ReactNode;
 }) {
-  const current = lineupSlots(review.current);
-  const offline = lineupSlots(review.offline);
-  function name(slot: (typeof current)[number] | undefined) {
-    if (!slot?.id) {
+  const changes = lineupDifferences(review.current, review.offline);
+  function name(id: string | null, lineupSlot: number | null) {
+    if (!id) {
       return "Empty";
     }
-    const player = players.get(slot.id);
-    return player ? (
-      <PlayerName player={{ ...player, lineupSlot: slot.lineupSlot }} />
-    ) : (
-      "Unavailable"
-    );
+    const player = players.get(id);
+    return player ? <PlayerName player={{ ...player, lineupSlot }} /> : "Unavailable";
   }
   return (
     <table className="w-full table-fixed text-left text-xs [overflow-wrap:anywhere] sm:text-sm">
-      <caption className="sr-only">Changed positions and bench order</caption>
+      <caption className="sr-only">Changed positions and squad membership</caption>
       <thead className="sticky top-0 bg-slate-800">
         <tr>
           <th className="p-2">Position</th>
@@ -61,18 +43,27 @@ export function LineupDifferences({
         </tr>
       </thead>
       <tbody>
-        {Array.from({ length: Math.max(current.length, offline.length) }, (_, index) => {
-          const a = current[index];
-          const b = offline[index];
-          return a?.id === b?.id ? null : (
-            <tr key={index} className="border-b border-slate-700">
-              <th className="p-2 font-medium text-slate-300">{a?.label ?? b?.label}</th>
-              <td className="p-2">{name(a)}</td>
-              <td className="p-2">{name(b)}</td>
-            </tr>
-          );
-        })}
+        {changes.map(({ label, lineupSlot, current, offline }) => (
+          <tr
+            key={lineupSlot ?? "replacement-" + (current ?? offline)}
+            className="border-b border-slate-700"
+          >
+            <th className="p-2 font-medium text-slate-300">{label}</th>
+            <td className="p-2">{name(current, lineupSlot)}</td>
+            <td className="p-2">{name(offline, lineupSlot)}</td>
+          </tr>
+        ))}
       </tbody>
+      {choices && (
+        <tfoot className="sticky bottom-0 bg-slate-900">
+          <tr>
+            <th scope="row" className="text-left font-medium">
+              <span className="sr-only">Choose a version</span>
+            </th>
+            {choices}
+          </tr>
+        </tfoot>
+      )}
     </table>
   );
 }
@@ -84,24 +75,67 @@ export function OfflineDraftReview({
   review,
   resolve,
   children,
+  players,
 }: {
   title: string;
   review: DraftReview;
   resolve: (choice: DraftChoice) => void;
-  children: ReactNode;
-}) {
+} & (
+  | { players: ReadonlyMap<string, VirtualPlayer>; children?: never }
+  | { players?: never; children: ReactNode }
+)) {
   const recoveryPending = useRecoveryPending();
+  const dialog = useRef<HTMLDivElement>(null);
   const [selection, select] = useState<{ review: DraftReview; choice: DraftChoice }>();
   const choice = selection?.review === review ? selection.choice : undefined;
   if (recoveryPending) {
     return null;
   }
+  const choices =
+    review.compatible &&
+    (["current", "offline"] as const).map((option) => {
+      const control = (
+        <label
+          key={option}
+          className={`flex cursor-pointer items-center rounded-md border border-slate-600 py-2 has-checked:border-sky-300 has-checked:bg-sky-950 ${players ? "h-full min-h-11 w-full flex-col justify-center gap-1 px-1 text-center text-xs sm:flex-row sm:gap-2 sm:px-2 sm:text-sm" : "gap-2 px-3 text-sm"}`}
+        >
+          <input
+            aria-description={
+              option === "current"
+                ? "In order to solve a synchronisation mismatch, select the visible data as your current version and discard the conflicting offline edit in memory on this device. You’ll still need to click Apply Choice to discard the edit in memory."
+                : "To resolve the synchronisation mismatch, select the offline edit stored on this device as your current version and discard the version currently shown. You’ll still need to enforce this change by saving your data after clicking Apply Choice."
+            }
+            type="radio"
+            name="draft-choice"
+            className="shrink-0 accent-sky-400"
+            checked={choice === option}
+            onChange={() => select({ review, choice: option })}
+          />
+          {option === "current" ? "Keep current version" : "Use offline edit"}
+        </label>
+      );
+      return players ? (
+        <td key={option} className="h-px pt-2 align-top">
+          {control}
+        </td>
+      ) : (
+        control
+      );
+    });
   return (
     <Dialog open>
       <DialogContent
+        ref={dialog}
         overlayClassName="z-[180]"
         showCloseButton={false}
         className="z-[181] flex max-h-[92dvh] flex-col overflow-y-auto border-slate-700 bg-slate-900 p-4 text-slate-100 sm:max-w-xl sm:p-5"
+        onOpenAutoFocus={(event) => {
+          if (review.compatible) {
+            // Keep focus inside the modal without highlighting either version.
+            event.preventDefault();
+            dialog.current?.focus({ preventScroll: true });
+          }
+        }}
         onEscapeKeyDown={(event) => event.preventDefault()}
         onInteractOutside={(event) => event.preventDefault()}
       >
@@ -114,31 +148,20 @@ export function OfflineDraftReview({
           </DialogDescription>
         </DialogHeader>
         <h3 className="font-semibold">{title}</h3>
-        <div className="min-h-20 overflow-y-auto overscroll-contain">{children}</div>
-        {review.compatible && (
-          <fieldset className="grid gap-2 sm:grid-cols-2">
-            <legend className="sr-only">Choose a version</legend>
-            {(["current", "offline"] as const).map((option) => (
-              <label
-                key={option}
-                className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-600 px-3 py-2 text-sm has-checked:border-sky-300 has-checked:bg-sky-950"
-              >
-                <input
-                  aria-description={
-                    option === "current"
-                      ? "In order to solve a synchronisation mismatch, select the visible data as your current version and discard the conflicting offline edit in memory on this device. You’ll still need to click Apply Choice to discard the edit in memory."
-                      : "To resolve the synchronisation mismatch, select the offline edit stored on this device as your current version. You’ll still need to save it after clicking Apply Choice."
-                  }
-                  type="radio"
-                  name="draft-choice"
-                  className="accent-sky-400"
-                  checked={choice === option}
-                  onChange={() => select({ review, choice: option })}
-                />
-                {option === "current" ? "Keep current version" : "Use offline edit"}
-              </label>
-            ))}
-          </fieldset>
+        {players ? (
+          <div className="min-h-40 overflow-y-auto overscroll-contain sm:min-h-32">
+            <LineupDifferences review={review} players={players} choices={choices} />
+          </div>
+        ) : (
+          <>
+            <div className="min-h-20 overflow-y-auto overscroll-contain">{children}</div>
+            {choices && (
+              <fieldset className="grid gap-2 sm:grid-cols-2">
+                <legend className="sr-only">Choose a version</legend>
+                {choices}
+              </fieldset>
+            )}
+          </>
         )}
         <DialogFooter>
           <Button

@@ -1,5 +1,10 @@
 import { expect, test } from "vite-plus/test";
-import { autoAssignLineup, effectiveMatchLineup, matchDayPlayerIds } from "../src/match-lineup.ts";
+import {
+  autoAssignLineup,
+  effectiveMatchLineup,
+  matchDayPlayerIds,
+  starterIds,
+} from "../src/match-lineup.ts";
 
 const positions = [
   1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 2, 3, 4, 7, 9, 10, 11, 13, 15,
@@ -14,6 +19,48 @@ const squad = positions.map((templatePosition, index) => ({
 }));
 const youth = { ...squad[0], id: "youth", status: "youth" };
 const ids = squad.map((p) => p.id);
+
+test("Auto-Assign and kick-off keep out-of-position saved starters and fill only vacancies", () => {
+  const rows = squad.map((p) => ({
+    ...p,
+    lineupSlot:
+      p.lineupSlot === 1
+        ? 2
+        : p.lineupSlot === 2
+          ? 1
+          : p.lineupSlot === 3 || p.lineupSlot === 10
+            ? null
+            : p.lineupSlot,
+  }));
+  const before = structuredClone(rows);
+  const proposal = autoAssignLineup([...rows, youth]);
+  const match = effectiveMatchLineup([...rows, youth]);
+  const savedStarters = starterIds(rows);
+  expect(savedStarters.size).toBe(13);
+  expect(savedStarters.has("club-3")).toBe(false);
+  for (const row of rows) {
+    if (row.lineupSlot === null || row.lineupSlot > 15) {
+      continue;
+    }
+    expect(proposal.starters[row.lineupSlot]).toBe(row.id);
+    expect(match[row.lineupSlot - 1].player.id).toBe(row.id);
+  }
+  expect(new Set([...Object.values(proposal.starters), ...proposal.replacementIds])).toEqual(
+    new Set(ids),
+  );
+  expect(new Set(match.map((entry) => entry.player.id))).toEqual(new Set(ids));
+  expect(rows).toEqual(before);
+});
+
+test("a complete saved XV with non-specialists is unchanged even with exact specialists on the bench", () => {
+  const swapped = squad.map((p) => ({
+    ...p,
+    lineupSlot: p.lineupSlot === 1 ? 2 : p.lineupSlot === 2 ? 1 : p.lineupSlot,
+  }));
+  expect(autoAssignLineup(swapped).starters).toEqual(
+    Object.fromEntries(swapped.slice(0, 15).map((p) => [p.lineupSlot, p.id])),
+  );
+});
 
 test("published XV and bench take precedence over specialists, even after bench retirements", () => {
   const saved = squad.slice(0, 17).map((player, i) => ({ ...player, lineupSlot: 17 - i }));
@@ -41,7 +88,7 @@ test("incomplete or conflicting slots preserve exact specialist assignments with
   expect(source).toEqual(before);
 });
 
-test("only explicit Auto-Assign uses overlap for a gap until the manager publishes", () => {
+test("temporary kick-off selection uses the same overlap matrix as explicit Auto-Assign", () => {
   const rows = [
     ...squad.slice(0, 15).filter((player) => player.templatePosition !== 8),
     { ...squad[15], templatePosition: 7 },
@@ -54,7 +101,7 @@ test("only explicit Auto-Assign uses overlap for a gap until the manager publish
   expect(proposal.starters[8]).toBe("club-17");
   expect(proposal.starters[12]).toBe("club-12");
   expect(proposal.replacementIds).toEqual(["club-16", "club-18"]);
-  expect(effectiveMatchLineup(rows)[7].player.id).toBe("club-16");
+  expect(effectiveMatchLineup(rows)[7].player.id).toBe("club-17");
   expect(rows).toEqual(before);
 });
 

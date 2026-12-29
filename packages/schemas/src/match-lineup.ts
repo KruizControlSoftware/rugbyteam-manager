@@ -33,19 +33,24 @@ export function starterIds(players: ReadonlyArray<LineupPlayer>) {
       p.lineupSlot >= 1 &&
       p.lineupSlot <= STARTING_POSITIONS.length,
   );
-  const provisional = active
-    .filter((p) => p.lineupSlot === null || p.lineupSlot === undefined)
-    .slice(0, Math.max(0, STARTING_POSITIONS.length - starters.length));
-  return new Set([...starters, ...provisional].map((p) => p.id));
+  // Only an untouched squad uses provisional starters. A saved vacancy can
+  // leave more reserves than there are numbered bench slots.
+  const selected = active.some((p) => p.lineupSlot)
+    ? starters
+    : active.slice(0, STARTING_POSITIONS.length);
+  return new Set(selected.map((p) => p.id));
+}
+
+export function hasStartingXV(players: ReadonlyArray<Pick<LineupPlayer, "status" | "lineupSlot">>) {
+  const slots = new Set(
+    players.flatMap((player) => (player.status === "active" ? [player.lineupSlot] : [])),
+  );
+  return STARTING_POSITIONS.every(({ number }) => slots.has(number));
 }
 
 // Use the original roster here. The display list groups duplicate templates
 // together, and STARTING_POSITIONS is arranged by pitch coordinates.
 export function autoAssignLineup(players: ReadonlyArray<LineupPlayer>) {
-  return proposeLineup(players, "auto-assign");
-}
-
-function proposeLineup(players: ReadonlyArray<LineupPlayer>, mode: "auto-assign" | "temporary") {
   const numberedPositions = [...STARTING_POSITIONS].sort((a, b) => a.number - b.number);
   const preferred = starterIds(players);
   let available = players
@@ -68,40 +73,29 @@ function proposeLineup(players: ReadonlyArray<LineupPlayer>, mode: "auto-assign"
     }
   }
 
-  // Reserve every exact match before using any specialist to cover a gap.
+  // Prefer the specialist if legacy rows claim the same jersey, then protect
+  // every other saved starter before considering anyone for a vacancy.
   fill(
     (player, position) =>
       player.lineupSlot === position.number && templatePosition(player) === position.number,
   );
-  if (mode === "auto-assign") {
-    const vacancies = numberedPositions.filter(({ number }) => !starters[number]);
-    const assignments = matchReplacementPositions(
-      vacancies.map(({ number }) => number),
-      available.map(templatePosition),
-    );
-    for (const [slot, index] of assignments) {
-      starters[slot] = available[index].id;
-    }
-    const selected = new Set(assignments.values());
-    available = available.filter((_, index) => !selected.has(index));
-  } else {
-    fill((player, position) => templatePosition(player) === position.number);
-  }
   fill((player, position) => player.lineupSlot === position.number);
-  if (mode === "temporary") {
-    fill(
-      (player, position) =>
-        STARTING_POSITIONS.find((item) => item.number === templatePosition(player))?.unit ===
-        position.unit,
-    );
+  const vacancies = numberedPositions.filter(({ number }) => !starters[number]);
+  const assignments = matchReplacementPositions(
+    vacancies.map(({ number }) => number),
+    available.map(templatePosition),
+  );
+  for (const [slot, index] of assignments) {
+    starters[slot] = available[index].id;
   }
+  const selected = new Set(assignments.values());
+  available = available.filter((_, index) => !selected.has(index));
   fill(() => true);
 
   return { starters, replacementIds: available.map((player) => player.id) };
 }
 
-// A saved lineup can have a short bench after retirements. Only a complete
-// assignment takes precedence over Auto-Assign. Never modify the supplied rows.
+// Complete lineups need no temporary selections. Never modify the supplied rows.
 export function effectiveMatchLineup<T extends LineupPlayer>(players: ReadonlyArray<T>) {
   const active = players.filter((player) => player.status === "active" && player.id);
   const byId = new Map(active.map((player) => [player.id, player]));
@@ -114,9 +108,7 @@ export function effectiveMatchLineup<T extends LineupPlayer>(players: ReadonlyAr
     return ordered.map((player, index) => ({ player, lineupSlot: index + 1 }));
   }
 
-  // The overlap policy is opt-in via the editor. Keep the existing temporary
-  // kick-off, preview and rest calculations until the manager publishes.
-  const { starters, replacementIds } = proposeLineup(ordered.sort(byCreationOrder), "temporary");
+  const { starters, replacementIds } = autoAssignLineup(ordered.sort(byCreationOrder));
   // Retain holes in a short-handed XV, so a specialist still plays in their own position.
   const slots = Array.from({ length: STARTING_POSITIONS.length }, (_, i) => starters[i + 1]);
   return [...slots, ...replacementIds].slice(0, MAX_ACTIVE_PLAYERS).flatMap((id, index) => {

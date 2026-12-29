@@ -10,6 +10,7 @@ import {
 } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import type { DashboardField, DraftColumn } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import { readDraft, saveDraft } from "./onboarding-draft";
+import { lineupDifferences } from "./lineup-differences";
 import { loadAmplifyDataClient } from "./load-amplify-data-client";
 import { assertServiceResult, clubScope } from "./manager-data";
 import type { Schema } from "../../../../amplify/data/resource";
@@ -166,6 +167,9 @@ export function dashboardEditor(
     }
     const current = value ?? saved;
     if (copy.value === current || copy.revision === parseCopy(field, remote)?.revision) {
+      return;
+    }
+    if (field === "lineup" && !lineupDifferences(current, copy.value).length) {
       return;
     }
     return {

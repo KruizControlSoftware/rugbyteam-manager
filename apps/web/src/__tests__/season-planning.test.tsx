@@ -141,7 +141,11 @@ test("the roster has a help control, loyalty label and accessible synergy button
   const html = renderWithTooltips(
     <TooltipProvider>
       <SquadRosterTable
-        players={[player("Test", 1), player("Bench", 2, "active", 16), player("Youth", 1, "youth")]}
+        players={[
+          player("Test", 1, "active", 1),
+          player("Bench", 2, "active", 16),
+          player("Youth", 1, "youth"),
+        ]}
       />
     </TooltipProvider>,
   );

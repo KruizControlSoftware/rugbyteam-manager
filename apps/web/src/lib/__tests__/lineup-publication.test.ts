@@ -46,6 +46,19 @@ test("a missing published bench slot is a change even if the displayed order mat
   });
 });
 
+test.each([1, 3, 15])("moving starter %i to the bench must disable publication", (slot) => {
+  const { players, lineup } = publishedSide();
+  expect(
+    lineupToPublish(
+      {
+        starters: { ...lineup.starters, [slot]: null },
+        replacementIds: [...lineup.replacementIds, lineup.starters[slot]],
+      },
+      players,
+    ),
+  ).toBeNull();
+});
+
 test("incomplete or stale drafts cannot be published", () => {
   const { players, lineup } = publishedSide();
   const { starters, replacementIds } = lineup;

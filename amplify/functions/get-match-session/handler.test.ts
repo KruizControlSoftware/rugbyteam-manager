@@ -102,6 +102,137 @@ test.each([
   expect(db.submit).not.toHaveBeenCalled();
   expect(db.commands).not.toHaveBeenCalled();
 });
+const watchKickoff = Date.parse("2026-12-29T19:00:00Z");
+const watchFixture = {
+  ...game,
+  id: "fixture",
+  status: "live",
+  matchDateGmt: "2026-12-29",
+  matchTimeGmt: "19:00",
+  liveStartedAtIso: new Date(watchKickoff).toISOString(),
+};
+
+function watch(commandId: string, open: boolean, sequence: number) {
+  const input = request("home", "home");
+  input.arguments = {
+    ...input.arguments,
+    commandType: "watch",
+    commandId,
+    payload: JSON.stringify({ open, sequence }),
+  };
+  return input;
+}
+
+function rememberVisits() {
+  let row: ReturnType<typeof attributes> | undefined;
+  db.previousCommand.mockImplementation(async () => row);
+  db.submit.mockImplementation(async ([item]) => {
+    row = item.Put?.Item;
+  });
+}
+
+test("Watch requires ownership and a scheduled or live match within the viewing window", async () => {
+  const input = watch("window-1", true, 1);
+  db.match.mockResolvedValue({ data: { ...watchFixture, status: "scheduled" } });
+  const clock = vi.spyOn(Date, "now").mockReturnValue(watchKickoff - 10_001);
+  try {
+    await expect(send(input)).rejects.toThrow("not available");
+    clock.mockReturnValue(watchKickoff - 10_000);
+    await expect(send({ ...input, identity: { sub: "other" } })).rejects.toThrow("Not authorized");
+    await expect(send(watch("window-1", true, -1))).rejects.toThrow();
+    expect(db.submit).not.toHaveBeenCalled();
+    await expect(send(input)).resolves.toMatchObject({ accepted: true, attending: true });
+    const items = db.submit.mock.calls[0][0];
+    expect(items).toHaveLength(1);
+    expect(items[0].Put?.ConditionExpression).toBe("attribute_not_exists(id)");
+    expect(items[0].Put?.Item).toEqual({
+      id: { S: "watch:" + JSON.stringify(["fixture", "home", watchKickoff]) },
+      watchRevision: { N: "1" },
+      visits: { S: expect.any(String) },
+      expiresAt: { N: expect.any(String) },
+    });
+    db.match.mockResolvedValue({ data: watchFixture });
+    clock.mockReturnValue(watchKickoff + 240_000);
+    await expect(send(input)).rejects.toThrow("not available");
+    db.match.mockResolvedValue({ data: { ...watchFixture, status: "completed" } });
+    await expect(send(input)).rejects.toThrow("cannot issue");
+    expect(db.submit).toHaveBeenCalledTimes(1);
+    expect(db.notify).not.toHaveBeenCalled();
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("late entry, two tabs, a delayed heartbeat and re-entry do not alter tactics or start cooldown", async () => {
+  db.match.mockResolvedValue({ data: watchFixture });
+  const clock = vi.spyOn(Date, "now").mockReturnValue(watchKickoff + 65_000);
+  rememberVisits();
+  try {
+    const saved = stored("prior", true, "home", 55);
+    db.commands.mockResolvedValue({ data: [saved] });
+    const before = await read(request("home", "home"));
+    expect(before.managerStrategy).toHaveLength(1);
+    await expect(send(watch("window-1", true, 1))).resolves.toMatchObject({ attending: true });
+    db.submit.mockRejectedValueOnce(
+      Object.assign(new Error("conflict"), { name: "TransactionCanceledException" }),
+    );
+    await expect(send(watch("window-2", true, 1))).resolves.toMatchObject({ attending: true });
+    clock.mockReturnValue(watchKickoff + 70_000);
+    await expect(send(watch("window-1", false, 3))).resolves.toMatchObject({ attending: true });
+    await expect(send(watch("window-2", false, 2))).resolves.toMatchObject({ attending: false });
+    await expect(send(watch("window-1", true, 2))).resolves.toMatchObject({ attending: false });
+    await expect(send(watch("window-3", true, 1))).resolves.toMatchObject({ attending: true });
+    const after = await read(request("home", "home"));
+    expect(after.managerStrategy).toEqual(before.managerStrategy);
+    expect(after.instructionAt).toEqual(before.instructionAt);
+    for (const [items] of db.submit.mock.calls) {
+      expect(items).toHaveLength(1);
+      expect(items[0].Put?.TableName).toBe("MatchCommand");
+      expect(items[0].Put?.Item).not.toHaveProperty("matchId");
+    }
+    expect(db.notify).not.toHaveBeenCalled();
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("a missed close expires unless the viewer renews, and an out-of-order opening cannot undo a close", async () => {
+  db.match.mockResolvedValue({ data: watchFixture });
+  const clock = vi.spyOn(Date, "now").mockReturnValue(watchKickoff);
+  rememberVisits();
+  try {
+    await send(watch("window-1", false, 2));
+    await expect(send(watch("window-1", true, 1))).resolves.toMatchObject({ attending: false });
+    await send(watch("window-2", true, 1));
+    clock.mockReturnValue(watchKickoff + 30_000);
+    await send(watch("window-2", true, 2));
+    clock.mockReturnValue(watchKickoff + 46_000);
+    await expect(send(watch("window-1", false, 2))).resolves.toMatchObject({ attending: true });
+    clock.mockReturnValue(watchKickoff + 75_000);
+    await expect(send(watch("window-1", false, 2))).resolves.toMatchObject({ attending: false });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test.each(["attendedWithVacancies", "vacanciesAtKickoff"])(
+  "only the affected manager sees the vacancy warning for %s",
+  async (flag) => {
+    db.session.mockResolvedValue({
+      data: {
+        ...session,
+        initialStateJson: JSON.stringify({
+          teams: [{ teamId: "home", [flag]: true }, { teamId: "away" }],
+        }),
+      },
+    });
+    expect((await read(request("home", "home"))).lineupWarning).toBe(true);
+    expect((await read(request("away", "away"))).lineupWarning).toBe(false);
+    db.match.mockResolvedValue({ data: { ...game, status: "completed" } });
+    expect((await read(request("home", "home"))).lineupWarning).toBe(false);
+  },
+);
+
 test("admission without a worker session keeps the clock and reports starting", async () => {
   db.session.mockResolvedValueOnce({ data: null });
   const result = await read(request("home", "home"));

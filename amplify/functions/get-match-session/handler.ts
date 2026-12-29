@@ -20,6 +20,8 @@ const kitSnapshotSchema = z.object({
     .array(
       z.object({
         teamId: z.string(),
+        vacanciesAtKickoff: z.boolean().optional(),
+        attendedWithVacancies: z.boolean().optional(), // legacy snapshots
         jerseyColor: z.unknown().optional(),
         shortsColor: z.unknown().optional(),
       }),
@@ -27,9 +29,8 @@ const kitSnapshotSchema = z.object({
     .optional(),
 });
 
-function readKitSnapshot(
-  value: unknown,
-): Map<string, { jerseyColor: string; shortsColor: string }> {
+type KickoffDetails = { jerseyColor: string; shortsColor: string; vacanciesAtKickoff?: boolean };
+function readKickoffDetails(value: unknown): Map<string, KickoffDetails> {
   let parsed = value;
   if (typeof parsed === "string") {
     try {
@@ -42,9 +43,10 @@ function readKitSnapshot(
   if (!result.success || !result.data.teams) {
     return new Map();
   }
-  const kitByTeamId = new Map<string, { jerseyColor: string; shortsColor: string }>();
+  const kitByTeamId = new Map<string, KickoffDetails>();
   for (const team of result.data.teams) {
     kitByTeamId.set(team.teamId, {
+      vacanciesAtKickoff: team.vacanciesAtKickoff ?? team.attendedWithVacancies,
       jerseyColor: normalizeKitColor(team.jerseyColor),
       shortsColor: normalizeKitColor(team.shortsColor),
     });
@@ -194,7 +196,7 @@ export async function handler(event: {
       tacticsAvailable = false;
     }
   }
-  const snapshottedKits = readKitSnapshot(session?.initialStateJson);
+  const snapshottedKits = readKickoffDetails(session?.initialStateJson);
   let homeKit = snapshottedKits.get(String(match.homeTeamId));
   let awayKit = snapshottedKits.get(String(match.awayTeamId));
   if (!homeKit || !awayKit) {
@@ -242,6 +244,10 @@ export async function handler(event: {
     managerStrategy,
     tacticsAvailable,
     canManage,
+    lineupWarning:
+      canManage &&
+      match.status === "live" &&
+      snapshottedKits.get(managerProfileId)?.vacanciesAtKickoff === true,
     instructionAt: canManage
       ? ((match.homeTeamId === managerProfileId
           ? session?.homeInstructionAt

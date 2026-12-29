@@ -377,6 +377,46 @@ button[aria-description]:disabled {
     @apply border-border outline-ring/50;
   }
 
+  /* Keep this default below component cursors, including drag and resize handles. */
+  :where(
+    a[href],
+    button,
+    summary,
+    select,
+    option,
+    label[for],
+    label:has(> :is(input, select):enabled),
+    input:is(
+      [type="button"],
+      [type="submit"],
+      [type="reset"],
+      [type="image"],
+      [type="checkbox"],
+      [type="radio"],
+      [type="color"],
+      [type="file"]
+    ),
+    [role="button"],
+    [role="link"],
+    [role="tab"],
+    [role="switch"],
+    [role="checkbox"],
+    [role="radio"],
+    [role="menuitem"],
+    [role="menuitemcheckbox"],
+    [role="menuitemradio"],
+    [role="option"],
+    [role="combobox"]:not(input)
+  ):where(
+    :not(:disabled, [aria-disabled="true"], [data-disabled], [inert], [contenteditable="true"])
+  ) {
+    cursor: pointer;
+  }
+
+  :where(input[type="file"]:enabled)::file-selector-button {
+    cursor: inherit;
+  }
+
   /* A second 80% layer would hide almost all of the stadium behind the card. */
   :is(.bg-card, .bg-card-deep, .bg-card-raised) > * {
     --card-opacity: var(--inner-card-opacity);
@@ -426,6 +466,22 @@ button[aria-description]:disabled {
   [contenteditable]:not([contenteditable="false"]) {
     @apply select-text;
   }
+}
+
+/* Pointer capture and the element under the mouse can be different. Keep
+   the cursor consistent across both, including nested buttons and icons. */
+:root:has([data-drag-cursor="grabbing"], [data-drag-handle]:active) {
+  cursor: grabbing;
+}
+
+:root:has([data-drag-cursor="drop"]) {
+  cursor:
+    url("./assets/drop-cursor.svg") 12 22,
+    s-resize;
+}
+
+:root:has([data-drag-cursor], [data-drag-handle]:active) * {
+  cursor: inherit !important;
 }
 
 /* A static silver finish keeps small names legible without animated glare. */

@@ -6,6 +6,7 @@ const NOTICE_DURATION = 4000;
 
 type NoticeProps = {
   message: string;
+  durationMs?: number;
   onDismiss?: () => void;
   above?: boolean;
   success?: boolean;
@@ -49,16 +50,22 @@ function TimedHint({ message, children }: { message: string; children: ReactNode
   );
 }
 
-function TimedNotice({ message, onDismiss, above, success }: NoticeProps) {
+function TimedNotice({
+  message,
+  onDismiss,
+  above,
+  success,
+  durationMs = NOTICE_DURATION,
+}: NoticeProps) {
   const [visible, setVisible] = useState(true);
   const expire = useEffectEvent(() => {
     setVisible(false);
     onDismiss?.();
   });
   useEffect(() => {
-    const timer = window.setTimeout(expire, NOTICE_DURATION);
+    const timer = window.setTimeout(expire, durationMs);
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [durationMs]);
   if (!visible) {
     return null;
   }

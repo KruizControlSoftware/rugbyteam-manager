@@ -43,28 +43,82 @@ test.each([true, false])("offline lineup comparison, compatible squad %s", (comp
     ["player-b", VirtualPlayerSchema.parse({ id: "player-b", name: "Blake" })],
   ]);
   const html = renderToStaticMarkup(
-    <OfflineDraftReview title="Matchday Lineup" review={review} resolve={vi.fn()}>
-      <LineupDifferences review={review} players={players} />
-    </OfflineDraftReview>,
+    <OfflineDraftReview
+      title="Matchday Lineup"
+      review={review}
+      resolve={vi.fn()}
+      players={players}
+    />,
   );
   expect(html).toContain("Review Offline Changes");
   expect(html).toContain("Loosehead Prop");
-  expect(html).toContain("Bench 1");
+  expect(html).not.toContain("Bench 1");
   expect(html).toContain("Aria");
   expect(html).toContain("Blake");
   expect(html).not.toContain("Hooker");
   expect(html).not.toContain("player-");
   if (compatible) {
+    const footer = html.split("<tfoot")[1].split("</tfoot>")[0];
+    const columns = footer.split("<td ");
+    expect(columns).toHaveLength(3);
+    expect(columns[1]).toContain("Keep current version");
+    expect(columns[2]).toContain("Use offline edit");
+    expect(html).not.toContain("Replacement");
     expect(html).toContain("Keep current version");
     expect(html).toContain("Use offline edit");
     expect(html).toContain("Apply Choice");
     expect(html).toContain('disabled=""');
     expect(html).not.toContain('checked=""');
   } else {
+    expect(html).not.toContain("<tfoot");
+    expect(html).toContain("Replacement");
     expect(html).toContain("Unavailable");
     expect(html).toContain("Keep Current Lineup");
     expect(html).not.toContain("Use offline edit");
   }
+});
+
+test("profile choices keep their fieldset outside the comparison", () => {
+  const review = { current: "Current club", offline: "Offline club", compatible: true };
+  const html = renderToStaticMarkup(
+    <OfflineDraftReview title="Team" review={review} resolve={vi.fn()}>
+      <dl>
+        <dt>Current</dt>
+        <dd>{review.current}</dd>
+      </dl>
+    </OfflineDraftReview>,
+  );
+  expect(html).toContain("<fieldset");
+  expect(html).not.toContain("<tfoot");
+  expect(html.match(/type="radio"/g)).toHaveLength(2);
+});
+
+test("changing #3 shows only the two props even when every bench index shifts", () => {
+  const reserves = Array.from({ length: 9 }, (_, i) => "reserve-" + i);
+  const starters = Object.fromEntries(
+    Array.from({ length: 15 }, (_, i) => [i + 1, "starter-" + i]),
+  );
+  const review = {
+    current: JSON.stringify({
+      starters: { ...starters, 3: "a" },
+      replacementIds: ["b", ...reserves],
+    }),
+    offline: JSON.stringify({
+      starters: { ...starters, 3: "b" },
+      replacementIds: [...reserves, "a"],
+    }),
+    compatible: true,
+  };
+  const players = new Map([
+    ["a", VirtualPlayerSchema.parse({ id: "a", name: "Aria" })],
+    ["b", VirtualPlayerSchema.parse({ id: "b", name: "Blake" })],
+  ]);
+  const html = renderToStaticMarkup(<LineupDifferences review={review} players={players} />);
+  expect(html.match(/<td /g)).toHaveLength(2);
+  expect(html).toContain("3. Tighthead Prop");
+  expect(html).toContain("Aria");
+  expect(html).toContain("Blake");
+  expect(html.indexOf("Aria")).toBeLessThan(html.indexOf("Blake"));
 });
 
 test.each(["conflict", "reload", "connection"] as const)("one recovery action for %s", (sync) => {

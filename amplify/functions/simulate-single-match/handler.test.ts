@@ -181,6 +181,7 @@ beforeEach(() => {
   vi.setSystemTime(new Date("2026-12-28T00:05:00Z"));
   db.subscribe.mockReturnValue({ unsubscribe: db.unsubscribe });
   db.commands.mockResolvedValue({ data: [] });
+  db.batch.mockResolvedValue({ Responses: { instructions: [] } });
   db.match.mockResolvedValue({ data: fixture });
   vi.stubEnv("MATCH_SESSION_TABLE_NAME", "sessions");
   vi.stubEnv("ONBOARDING_MatchSession", "sessions");
@@ -1379,6 +1380,7 @@ const savedPlayers = z.object({
   teams: z.array(
     z.object({
       teamId: z.string(),
+      vacanciesAtKickoff: z.boolean().optional(),
       players: z.array(
         z.object({
           playerId: z.string(),
@@ -1513,6 +1515,66 @@ test.each([
     expect(player.lineupSlot).toBe(published.get(player.playerId));
   }
 });
+
+test.each(["before", "after", "absent", "closed before", "closed after", "reopened after"])(
+  "Watch %s kick-off affects only the matching side with a saved vacancy",
+  async (when) => {
+    const game = { ...fixture, competitionType: "league" };
+    const start = Date.parse(game.liveStartedAtIso);
+    db.match.mockResolvedValue({ data: game });
+    db.players.mockImplementation(({ managerProfileId }: { managerProfileId: string }) => ({
+      data: humanRoster(managerProfileId),
+    }));
+    db.lineup.mockImplementation(async (keys) => {
+      const slots = new Map(keys.slice(1, 26).map((id, i) => [id, i === 2 ? null : i + 1]));
+      return lineupRead(keys, slots);
+    });
+    db.batch.mockImplementation(async ({ input }) => {
+      const id = input.RequestItems?.instructions.Keys?.[0]?.id.S;
+      const present =
+        id === "watch:" + JSON.stringify([game.id, "home", start]) && when !== "absent";
+      const visit = {
+        windowId: "window-1",
+        sequence: 2,
+        from: start - 5000,
+        until: when === "closed after" ? start + 1 : start - 1,
+        closed: true,
+      };
+      const receipt =
+        when === "before" || when === "after"
+          ? { openedAt: { N: String(start + (when === "before" ? -1 : 1)) } }
+          : {
+              visits: {
+                S: JSON.stringify(
+                  when === "reopened after"
+                    ? [
+                        visit,
+                        {
+                          ...visit,
+                          windowId: "window-2",
+                          from: start + 5,
+                          until: start + 45_005,
+                          closed: false,
+                        },
+                      ]
+                    : [visit],
+                ),
+              },
+            };
+      return { Responses: { instructions: present ? [{ id: { S: id }, ...receipt }] : [] } };
+    });
+    await expect(handler(event)).resolves.toMatchObject({ status: "completed" });
+    const [home, away] = readPlayers(db.create.mock.calls[0][0].initialStateJson).teams;
+    const attending = when === "before" || when === "closed after";
+    expect(Boolean(home.vacanciesAtKickoff)).toBe(attending);
+    expect(home.players.filter((p) => p.position.onField)).toHaveLength(attending ? 14 : 15);
+    expect(home.players.some((p) => p.lineupSlot === 3)).toBe(!attending);
+    expect(home.players).toHaveLength(25);
+    expect(away.players.filter((p) => p.position.onField)).toHaveLength(15);
+    expect(db.batch).toHaveBeenCalledTimes(2);
+    expect(db.batch.mock.calls[0][0].input.RequestItems?.instructions.ConsistentRead).toBe(true);
+  },
+);
 
 test("a conflicting read retries the complete roster before the session is created", async () => {
   botFixture(false);
@@ -1684,6 +1746,7 @@ test("a short-handed side plays its Cup match with vacant positions and no youth
     Array.from({ length: 14 }, (_, i) => i + 2),
   );
   expect(away.players.every((p) => p.position.onField)).toBe(true);
+  expect(away).toMatchObject({ vacanciesAtKickoff: true });
 });
 
 test("a failed roster page cannot create a partial temporary lineup", async () => {

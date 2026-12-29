@@ -1,4 +1,5 @@
 import { recordCommand } from "./record";
+import { recordAttendance } from "../shared/match-attendance";
 import { instructionVersion, parseTactic, savedTactic } from "../shared/match-tactics";
 import { matchSubject, ownsTeam } from "../shared/match-identity";
 import { Amplify } from "aws-amplify";
@@ -24,7 +25,10 @@ export async function handler(event: {
     !matchId ||
     !managerProfileId ||
     !/^[\w-]{8,100}$/.test(commandId) ||
-    (commandType !== "strategy" && commandType !== "replacement" && commandType !== "trigger")
+    (commandType !== "strategy" &&
+      commandType !== "replacement" &&
+      commandType !== "trigger" &&
+      commandType !== "watch")
   ) {
     throw new Error("A valid match command is required.");
   }
@@ -52,7 +56,7 @@ export async function handler(event: {
   }
   if (
     !match ||
-    match.status !== "live" ||
+    (match.status !== "live" && !(commandType === "watch" && match.status === "scheduled")) ||
     (match.homeTeamId !== managerProfileId && match.awayTeamId !== managerProfileId) ||
     (match.homeTeamId === managerProfileId && match.homeIsBot) ||
     (match.awayTeamId === managerProfileId && match.awayIsBot) ||
@@ -60,6 +64,16 @@ export async function handler(event: {
     profile.deletionDate
   ) {
     throw new Error("This team cannot issue commands for the active match.");
+  }
+
+  if (commandType === "watch") {
+    const attending = await recordAttendance(
+      match,
+      managerProfileId,
+      commandId,
+      event.arguments.payload,
+    );
+    return { accepted: true, commandId, attending, engineApplied: false };
   }
 
   const id = `${matchId}-${managerProfileId}-${commandId}`;

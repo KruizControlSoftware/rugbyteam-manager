@@ -34,7 +34,7 @@ export function RecoveryDialog({
           <DialogDescription className="whitespace-pre-line leading-relaxed text-slate-300">
             {message ??
               (sync === "conflict"
-                ? "Your window showed incorrect data, because some values had already been updated elsewhere.\n\nBefore making any changes, please refresh the data in this window with the button underneath first."
+                ? "Your window showed incorrect data, because some values already have been updated elsewhere.\n\nBefore making any changes, please refresh the data in this window with the button reload button first."
                 : sync === "reload"
                   ? "We couldn’t verify the latest data.\n\nCheck your connection and reload this window to see the latest saved data before continuing."
                   : "Due to a problem with the internet connection, it was not possible to save your data.\n\nPlease retry after the connection appears to be restored by clicking on the button underneath.")}

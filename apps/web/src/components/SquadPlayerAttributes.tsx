@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { isElement } from "@/lib/utils";
 import type { ReactElement } from "react";
 import { Popover } from "radix-ui";
@@ -68,15 +68,23 @@ const iconColors = {
 };
 
 // Allow the pointer to cross the gap between a card and its floating panel.
-function useHoverPanel() {
+function useHoverPanel(suspended = false) {
   const [open, setOpen] = useState(false);
   const timer = useRef<number | undefined>(undefined);
   function cancel() {
     window.clearTimeout(timer.current);
   }
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+  // A native drag can send late hover events to either card. Cancel timers
+  // at both boundaries and never carry an open preview across the move.
+  useLayoutEffect(() => () => window.clearTimeout(timer.current), [suspended]);
+  if (suspended && open) {
+    setOpen(false);
+  }
   function show(value: boolean, delay = 0) {
     cancel();
+    if (suspended) {
+      return;
+    }
     if (delay) {
       timer.current = window.setTimeout(() => setOpen(value), delay);
     } else {
@@ -337,16 +345,16 @@ export function SquadPlayerAttributes({ player, trainingBars }: PlayerPreviewPro
 export function PlayerTooltip({
   player,
   children,
+  suspended,
   trainingBars,
   hint,
-  hintClassName,
 }: Partial<PlayerPreviewProps> & {
   children: ReactElement;
-  hint?: string;
-  hintClassName?: string;
+  suspended?: boolean;
+  hint?: string | ReactElement;
 }) {
   const id = useId();
-  const panel = useHoverPanel();
+  const panel = useHoverPanel(suspended);
   const pointerChoice = useRef(false);
   const hasContent = !!player || !!hint;
   const action = 'button[aria-description]:not([role="combobox"])';
@@ -400,6 +408,7 @@ export function PlayerTooltip({
         }}
         onBlur={panel.leave}
         onPointerDown={player && "ratings" in player ? undefined : dismiss}
+        onPointerCancel={dismiss}
         onClick={player && "ratings" in player ? () => panel.show(true) : undefined}
         onDragStart={dismiss}
       >
@@ -409,7 +418,13 @@ export function PlayerTooltip({
         <Popover.Portal>
           <Popover.Content
             id={id}
-            aria-label={player ? player.name + " — position and attributes" : hint}
+            aria-label={
+              player
+                ? player.name + " — position and attributes"
+                : typeof hint === "string"
+                  ? hint
+                  : undefined
+            }
             side="top"
             sideOffset={6}
             collisionPadding={8}
@@ -433,11 +448,7 @@ export function PlayerTooltip({
             className="z-[110] max-h-[var(--radix-popover-content-available-height)] w-[min(18rem,calc(100vw-1rem))] overflow-y-auto rounded-md border border-slate-600 bg-slate-950 p-2.5 text-left text-xs text-slate-100 shadow-xl select-none"
           >
             {hint && (
-              <p
-                className={`${player ? "mb-2 border-b border-slate-700 pb-2" : ""} ${hintClassName ?? ""}`}
-              >
-                {hint}
-              </p>
+              <p className={player ? "mb-2 border-b border-slate-700 pb-2" : undefined}>{hint}</p>
             )}
             {player && <SquadPlayerAttributes player={player} trainingBars={trainingBars} />}
           </Popover.Content>

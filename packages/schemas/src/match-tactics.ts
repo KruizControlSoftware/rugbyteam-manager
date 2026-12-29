@@ -2,6 +2,9 @@ import { z } from "zod";
 
 // The placeholder engine runs four minutes from the actual server start.
 export const LIVE_MATCH_WINDOW_MS = 240_000;
+export const WATCH_WINDOW_MS = 10_000;
+export const WATCH_RENEWAL_MS = 15_000;
+export const WATCH_LEASE_MS = 3 * WATCH_RENEWAL_MS;
 export const INSTRUCTION_COOLDOWN_MS = 15_000;
 
 export function instructionSecondsLeft(until: number, now: number) {

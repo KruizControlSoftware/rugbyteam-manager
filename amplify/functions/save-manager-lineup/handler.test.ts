@@ -223,6 +223,23 @@ test("after a lost acknowledgement every requested slot is verified without anot
   await expect(save()).rejects.toThrow("updated elsewhere");
 });
 
+test("even with the full roster, a client cannot publish a vacant jersey or an extra bench slot", async () => {
+  for (const slot of [null, 26, 16]) {
+    const rows = assignments.map((row, i) => (i === 2 ? { ...row, lineupSlot: slot } : row));
+    await expect(
+      handler({
+        identity: { sub: "owner" },
+        arguments: {
+          managerProfileId: "club",
+          expectedRevision: 0,
+          assignments: JSON.stringify(rows),
+        },
+      }),
+    ).rejects.toThrow();
+  }
+  expect(store.commit).not.toHaveBeenCalled();
+});
+
 test("rejects incomplete, repeated, youth and stale assignments before writing", async () => {
   await expect(save(assignments.slice(0, 24))).rejects.toThrow();
   await expect(save([...assignments.slice(1), assignments[1]])).rejects.toThrow();

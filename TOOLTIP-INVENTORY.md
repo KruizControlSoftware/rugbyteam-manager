@@ -18,12 +18,12 @@ Use the shared 1.2-second hover delay. Preserve existing player details, legends
       Approved — This button saves the new lineup for your future matches.
 - [x] 004 **Discard Draft** — Button
       Approved — This button will undo the changes to your lineup and restores it to your previous lineup.
-- [x] 005 **Auto-Assign 1–25** — Button · retain the explanation when disabled
-      Approved — This button automatically selects the most suitable starting XV for your lineup, without acually saving it. You will still need to use the save button to make these changes to your lineup definite.
+- [x] 005 **Auto-Assign** — Button · retain the explanation when disabled
+      Keeps your saved starters and fills vacant positions with available A-side players. Save the lineup to make the changes permanent.
 - [x] 006 **Replace Draft** — Confirmation button
-      Approved — Use this button to confirm that you want to replace the lineup. These changes are not permanent until saved afterwards.
+      Approved — Use to confirm that you want to replace the lineup. These changes are not permanent until saved afterwards.
 - [x] 007 **Cancel** — Auto-Assign confirmation button
-      Approved — Use this button to close this dialog and keep your current lineout, including any manual edits.
+      Approved — Use to close this dialog and keep your current lineout, including any manual edits.
 - [x] 008 **Player for position** — Select · all 15 positions. Instructions are shown only for empty positions.
       Approved — This dropdown lets you choose a player for this position, thereby removing any player currently in that position, or select “Unassigned” to clear this position.
 - [x] 009 **Remove player from position** — × button on each occupied pitch card
@@ -44,7 +44,7 @@ Use the shared 1.2-second hover delay. Preserve existing player details, legends
 - [x] 014 **Training** — Tab
       Approved — Plan your weekly training sessions, assign players to drills and review your team’s skills.
 - [x] 015 **Triggers** — Tab
-      Approved — This is where you’ll be able to set automatically triggered behaviour for your players during non-attended matches.
+      Approved — This is where you’ll be able to set automatically triggered behaviour for your players during attended and unattended matches.
 
 ## Weekly Training Planner
 
@@ -120,7 +120,7 @@ Use the shared 1.2-second hover delay. Preserve existing player details, legends
 - [x] 042 **Squad** — Desktop and mobile navigation
       Approved — View your club roster, compare player attributes and see how well each player works with his club-mates.
 - [x] 043 **Planning** — Desktop and mobile navigation
-      Approved — Choose your matchday lineup, plan your weekly training & review your team’s skills and set triggers for automated behaviour during unattended matches.
+      Approved — Choose your matchday lineup, plan your weekly training & review your team’s skills and set triggers for automated behaviour during attended and unattended matches.
 - [x] 044 **Leaderboard** — Desktop and mobile navigation
       Approved — View your match results, check the Championship standings and see where your club ranks globally.
 - [x] 045 **Open user menu** — Avatar button

@@ -57,6 +57,7 @@ import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/ca
 import { DEFAULT_AVATAR_128 } from "@/lib/avatar";
 import {
   TrainingScheduleEntrySchema,
+  hasStartingXV,
   BUILTIN_TRAINING_OPTIONS,
   PlayerTrainingBenefitSchema,
   TeamTrainingBenefitSchema,
@@ -986,6 +987,7 @@ function ManagerDashboard({
       <Header avatarUrl={profile.avatarUrl}>
         <LiveMatchWindow
           myTeamId={profile.id}
+          incompleteLineup={!hasStartingXV(players)}
           matches={seasonViewMatches}
           manualMatch={manualMatch}
           onPresenceIssue={(unconfirmed) => report("presence", unconfirmed)}
@@ -1103,7 +1105,7 @@ function ManagerDashboard({
                 Training
               </TabsTrigger>
               <TabsTrigger
-                aria-description="This is where you’ll be able to set automatically triggered behaviour for your players during non-attended matches."
+                aria-description="This is where you’ll be able to set automatically triggered behaviour for your players during attended and unattended matches."
                 value="triggers"
               >
                 Triggers
