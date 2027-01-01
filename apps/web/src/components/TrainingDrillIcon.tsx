@@ -274,7 +274,7 @@ export function TrainingDrillIcon({ name, level, className = "h-9 w-9" }: Traini
         strokeWidth="1.8"
         strokeLinecap="round"
       />
-      <text x="24" y="42" textAnchor="middle" className="fill-slate-400 text-[7px] font-bold">
+      <text x="24" y="42" textAnchor="middle" fontSize="7" className="fill-slate-400 font-bold">
         {level.toUpperCase()}
       </text>
     </svg>

@@ -91,7 +91,7 @@ export function DashboardMatchResult({
   return (
     <tr ref={row} className="border-t border-slate-700 text-slate-100">
       <td className="text-left text-slate-300 tabular-nums">
-        <TextHint text={date + " " + time}>
+        <TextHint functional text={date + " " + time}>
           <time dateTime={kickoff.toISOString()}>
             <span className="hidden @sm:inline">{date}</span>
             <span className="@sm:hidden">

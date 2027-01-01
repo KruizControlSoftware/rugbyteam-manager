@@ -415,7 +415,7 @@ async function deleteProfileRows(managerProfileId: string): Promise<void> {
       (nextToken) =>
         client.models.DailySettlement.listDailySettlementsByManagerAndStatus({
           managerProfileId,
-          status,
+          status: { eq: status },
           nextToken,
         }),
       (rows) =>
@@ -430,7 +430,7 @@ async function deleteProfileRows(managerProfileId: string): Promise<void> {
       (nextToken) =>
         client.models.WeeklyCycleRun.listWeeklyCycleRunsByManagerAndStatus({
           managerProfileId,
-          status,
+          status: { eq: status },
           nextToken,
         }),
       (rows) =>

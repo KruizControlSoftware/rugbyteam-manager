@@ -1,5 +1,5 @@
 import { TextHint } from "@/components/ui/tooltip";
-import silverRobot from "@/assets/bot-team.svg?raw";
+import silverRobot from "#/assets/images/bot-team.svg?raw";
 
 export const BOT_AVATAR = `data:image/svg+xml;utf8,${encodeURIComponent(silverRobot)}`;
 

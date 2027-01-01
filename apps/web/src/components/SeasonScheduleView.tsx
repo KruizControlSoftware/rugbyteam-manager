@@ -58,6 +58,39 @@ export interface SeasonScheduleViewProps {
   completedId?: string;
 }
 
+function StandingsHeader() {
+  return (
+    <thead className="bg-slate-950 text-[length:calc(1em+var(--table-size-increase))] text-slate-400">
+      <tr>
+        <th scope="col" className="font-name px-3 py-1 font-medium">
+          #
+        </th>
+        <th scope="col" className="font-name px-3 py-1 font-medium">
+          Club
+        </th>
+        <th scope="col" className="font-name px-2 py-1 text-right font-medium">
+          P
+        </th>
+        <th scope="col" className="font-name px-2 py-1 text-right font-medium">
+          W
+        </th>
+        <th scope="col" className="font-name px-2 py-1 text-right font-medium">
+          D
+        </th>
+        <th scope="col" className="font-name px-2 py-1 text-right font-medium">
+          L
+        </th>
+        <th scope="col" className="font-name px-2 py-1 text-right font-medium">
+          PD
+        </th>
+        <th scope="col" className="font-name px-3 py-1 text-right font-medium">
+          Pts
+        </th>
+      </tr>
+    </thead>
+  );
+}
+
 export function SeasonScheduleView({
   displayMode,
   myTeamId,
@@ -88,8 +121,8 @@ export function SeasonScheduleView({
   const viewLoaded = loadedQueryKey === queryKey;
   const [kickoffError, setKickoffError] = useState<string | null>(null);
   const kickoff = useDashboardSave("kickoff");
-  const savingTime = kickoff.pending;
-  const isSavingTime = savingTime !== null;
+  const savingTime = kickoff.preview?.time;
+  const isSavingTime = savingTime !== undefined;
   const persistedPreferredTime =
     pendingPreferredMatchTimeGmt || preferredMatchTimeGmt || DEFAULT_MATCH_TIME_GMT;
   const selectedTimeGmt = savingTime ?? persistedPreferredTime;
@@ -231,6 +264,7 @@ export function SeasonScheduleView({
     };
     return kickoff.run({
       key: nextTime,
+      preview: { time: nextTime },
       policy: "retry",
       async write(active) {
         const client = await loadAmplifyDataClient();
@@ -284,15 +318,15 @@ export function SeasonScheduleView({
     displayMode === "leaderboard" && viewLoaded
       ? [...viewStandings].sort((a, b) => a.rank - b.rank)
       : [];
-  const feedback = viewError ? (
-    false
-  ) : !viewLoaded ? (
-    <p className="rounded-lg border border-slate-800 bg-card-deep p-4 text-xs text-slate-400">
-      {viewLoading
-        ? "Loading your fixtures and division results…"
-        : "Loading current month results…"}
-    </p>
-  ) : null;
+  const feedback =
+    !viewError &&
+    (!viewLoaded ? (
+      <p className="rounded-lg border border-slate-800 bg-card-deep p-4 text-xs text-slate-400">
+        {viewLoading
+          ? "Loading your fixtures and division results…"
+          : "Loading current month results…"}
+      </p>
+    ) : null);
   return (
     <section className="min-w-0 rounded-xl border border-slate-800 bg-card p-4 sm:p-6">
       {viewError && <CriticalNotice message={viewError} />}
@@ -301,7 +335,7 @@ export function SeasonScheduleView({
       )}
       <div className="mb-section flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-white">
+          <h2 className="font-heading text-lg font-semibold text-white">
             {displayMode === "schedule" ? "Match Schedule" : "Leaderboard"}
           </h2>
           <p className="text-xs text-slate-400">
@@ -319,7 +353,7 @@ export function SeasonScheduleView({
               aria-description="Choose your preferred kick-off time for home matches in your local time zone. Changes take effect on the date shown below."
               id="reviewKickoffTimeGmt"
               value={selectedTimeGmt}
-              disabled={isSavingTime}
+              disabled={kickoff.pending !== null}
               onChange={(event) => void handleKickoffTimeChange(event.target.value)}
               className="min-h-10 rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none disabled:opacity-50"
             >
@@ -330,7 +364,7 @@ export function SeasonScheduleView({
               ))}
             </select>
             <span
-              className={`max-w-64 text-right text-[11px] ${pendingDate && !isSavingTime ? "text-amber-300" : "text-slate-400"}`}
+              className={`max-w-64 text-right text-2xs ${pendingDate && !isSavingTime ? "text-amber-300" : "text-slate-400"}`}
             >
               {isSavingTime
                 ? "Saving kickoff preference…"
@@ -346,7 +380,11 @@ export function SeasonScheduleView({
           <MatchCalendar seasonMonth={seasonMonth} fixtures={myFixtures} myTeamId={myTeamId} />
         ))
       ) : (
-        <Tabs defaultValue="current" onValueChange={() => void loadSeasonView()}>
+        <Tabs
+          key={viewArchives.length ? "available" : "current"}
+          defaultValue="current"
+          onValueChange={() => void loadSeasonView()}
+        >
           <TabsList aria-label="Standings by season">
             <TabsTrigger
               aria-description="View the current standings in your Championship division."
@@ -354,12 +392,14 @@ export function SeasonScheduleView({
             >
               Current Season
             </TabsTrigger>
-            <TabsTrigger
-              aria-description="Review the final standings in your Championship division for the past two seasons."
-              value="archives"
-            >
-              Past Seasons ({viewArchives.length})
-            </TabsTrigger>
+            {viewArchives.length > 0 && (
+              <TabsTrigger
+                aria-description="Review the final standings in your Championship division for the past two seasons."
+                value="archives"
+              >
+                Past Seasons ({viewArchives.length})
+              </TabsTrigger>
+            )}
           </TabsList>
           <TabsContent value="current">
             {feedback ?? (
@@ -375,19 +415,8 @@ export function SeasonScheduleView({
                   <>
                     <TableContainer className="hidden rounded-lg border border-slate-800 lg:block">
                       <table className="w-full text-left text-xs">
-                        <thead className="bg-slate-950 text-slate-400">
-                          <tr>
-                            <th className="px-3 py-2 font-medium">#</th>
-                            <th className="px-3 py-2 font-medium">Club</th>
-                            <th className="px-2 py-2 text-right font-medium">P</th>
-                            <th className="px-2 py-2 text-right font-medium">W</th>
-                            <th className="px-2 py-2 text-right font-medium">D</th>
-                            <th className="px-2 py-2 text-right font-medium">L</th>
-                            <th className="px-2 py-2 text-right font-medium">PD</th>
-                            <th className="px-3 py-2 text-right font-medium">Pts</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800/80 bg-card-deep">
+                        <StandingsHeader />
+                        <tbody className="font-list standings-rows striped-rows divide-y divide-slate-800/80 bg-card-deep">
                           {liveStandings.map((row, idx) => {
                             const rank = idx + 1;
                             const isMe = row.teamId === myTeamId;
@@ -400,11 +429,11 @@ export function SeasonScheduleView({
                                 key={row.teamId}
                                 className={
                                   isMe
-                                    ? "bg-emerald-500/10 font-semibold text-emerald-300"
+                                    ? "bg-emerald-500/10 font-semibold text-emerald-300 even:bg-emerald-500/20"
                                     : "text-slate-200"
                                 }
                               >
-                                <td className="px-3 py-2 font-mono">
+                                <td className="px-3 py-1 font-mono">
                                   <span
                                     className={
                                       isPromoZone
@@ -417,18 +446,18 @@ export function SeasonScheduleView({
                                     {rank}
                                   </span>
                                 </td>
-                                <td className="px-3 py-2">
+                                <td className="px-3 py-1">
                                   <TeamName name={row.teamName} bot={row.isBot} />
                                   {row.isBot && <BotAvatar />}
                                 </td>
-                                <td className="px-2 py-2 text-right font-mono">{row.played}</td>
-                                <td className="px-2 py-2 text-right font-mono">{row.won}</td>
-                                <td className="px-2 py-2 text-right font-mono">{row.drawn}</td>
-                                <td className="px-2 py-2 text-right font-mono">{row.lost}</td>
-                                <td className="px-2 py-2 text-right font-mono">
+                                <td className="px-2 py-1 text-right font-mono">{row.played}</td>
+                                <td className="px-2 py-1 text-right font-mono">{row.won}</td>
+                                <td className="px-2 py-1 text-right font-mono">{row.drawn}</td>
+                                <td className="px-2 py-1 text-right font-mono">{row.lost}</td>
+                                <td className="px-2 py-1 text-right font-mono">
                                   {pointsDiff > 0 ? `+${pointsDiff}` : pointsDiff}
                                 </td>
-                                <td className="px-3 py-2 text-right font-mono font-semibold">
+                                <td className="px-3 py-1 text-right font-mono font-semibold">
                                   {row.tablePoints}
                                 </td>
                               </tr>
@@ -437,7 +466,7 @@ export function SeasonScheduleView({
                         </tbody>
                       </table>
                     </TableContainer>
-                    <div className="space-y-2 lg:hidden">
+                    <div className="font-list standings-rows striped-rows space-y-1 lg:hidden">
                       {liveStandings.map((row, index) => {
                         const rank = index + 1;
                         const pointsDiff = row.pointsFor - row.pointsAgainst;
@@ -445,10 +474,10 @@ export function SeasonScheduleView({
                         return (
                           <article
                             key={row.teamId}
-                            className={`rounded-lg border border-slate-800 p-3 text-xs ${isMe ? "bg-emerald-500/10 text-emerald-200" : "bg-card-deep text-slate-200"}`}
+                            className={`rounded-lg border border-slate-800 px-3 py-1.5 ${isMe ? "bg-emerald-500/10 text-emerald-200 even:bg-emerald-500/20" : "text-slate-200"}`}
                           >
                             <div className="flex items-center justify-between gap-3">
-                              <div className="min-w-0">
+                              <div className="min-w-0 wrap-anywhere">
                                 <span className="mr-2 font-mono text-slate-400">#{rank}</span>
                                 <span className="font-semibold">
                                   <TeamName name={row.teamName} bot={row.isBot} />
@@ -456,11 +485,13 @@ export function SeasonScheduleView({
                                 {row.isBot && <BotAvatar />}
                               </div>
                               <span className="shrink-0 font-mono font-semibold">
-                                {row.tablePoints} pts
+                                {row.tablePoints} <span className="font-name">pts</span>
                               </span>
                             </div>
-                            <div className="mt-2 flex items-center justify-between text-slate-400">
-                              <span>Played: {row.played}</span>
+                            <div className="mt-0.5 flex items-center justify-between text-slate-400">
+                              <span>
+                                <span className="font-name">Played:</span> {row.played}
+                              </span>
                               <Tooltip>
                                 <TooltipTrigger asChild>
                                   <button
@@ -497,7 +528,7 @@ export function SeasonScheduleView({
                   <div className="flex items-center gap-3">
                     <label
                       htmlFor="archiveSeasonSelect"
-                      className="text-xs font-medium text-slate-300"
+                      className="font-name text-xs font-medium text-slate-300"
                     >
                       Archived Division:
                     </label>
@@ -520,37 +551,26 @@ export function SeasonScheduleView({
                     <>
                       <TableContainer className="hidden rounded-lg border border-slate-800 lg:block">
                         <table className="w-full text-left text-xs">
-                          <thead className="bg-slate-950 text-slate-400">
-                            <tr>
-                              <th className="px-3 py-2 font-medium">#</th>
-                              <th className="px-3 py-2 font-medium">Club</th>
-                              <th className="px-2 py-2 text-right font-medium">P</th>
-                              <th className="px-2 py-2 text-right font-medium">W</th>
-                              <th className="px-2 py-2 text-right font-medium">D</th>
-                              <th className="px-2 py-2 text-right font-medium">L</th>
-                              <th className="px-2 py-2 text-right font-medium">PD</th>
-                              <th className="px-3 py-2 text-right font-medium">Pts</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-800/80 bg-card-deep">
+                          <StandingsHeader />
+                          <tbody className="font-list standings-rows striped-rows divide-y divide-slate-800/80 bg-card-deep">
                             {selectedArchive.standings.map((row) => {
                               const pointsDiff = row.pointsFor - row.pointsAgainst;
 
                               return (
                                 <tr key={row.teamId} className="text-slate-200">
-                                  <td className="px-3 py-2 font-mono text-slate-400">{row.rank}</td>
-                                  <td className="px-3 py-2">
+                                  <td className="px-3 py-1 font-mono text-slate-400">{row.rank}</td>
+                                  <td className="px-3 py-1">
                                     <TeamName name={row.teamName} bot={row.isBot} />
                                     {row.isBot && <BotAvatar />}
                                   </td>
-                                  <td className="px-2 py-2 text-right font-mono">{row.played}</td>
-                                  <td className="px-2 py-2 text-right font-mono">{row.won}</td>
-                                  <td className="px-2 py-2 text-right font-mono">{row.drawn}</td>
-                                  <td className="px-2 py-2 text-right font-mono">{row.lost}</td>
-                                  <td className="px-2 py-2 text-right font-mono">
+                                  <td className="px-2 py-1 text-right font-mono">{row.played}</td>
+                                  <td className="px-2 py-1 text-right font-mono">{row.won}</td>
+                                  <td className="px-2 py-1 text-right font-mono">{row.drawn}</td>
+                                  <td className="px-2 py-1 text-right font-mono">{row.lost}</td>
+                                  <td className="px-2 py-1 text-right font-mono">
                                     {pointsDiff > 0 ? `+${pointsDiff}` : pointsDiff}
                                   </td>
-                                  <td className="px-3 py-2 text-right font-mono font-semibold">
+                                  <td className="px-3 py-1 text-right font-mono font-semibold">
                                     {row.tablePoints}
                                   </td>
                                 </tr>
@@ -559,13 +579,13 @@ export function SeasonScheduleView({
                           </tbody>
                         </table>
                       </TableContainer>
-                      <div className="space-y-2 lg:hidden">
+                      <div className="font-list standings-rows striped-rows space-y-1 lg:hidden">
                         {selectedArchive.standings.map((row) => {
                           const pointsDiff = row.pointsFor - row.pointsAgainst;
                           return (
                             <article
                               key={row.teamId}
-                              className="rounded-lg border border-slate-800 bg-card-deep p-3 text-xs text-slate-200"
+                              className="rounded-lg border border-slate-800 px-3 py-1.5 text-slate-200"
                             >
                               <div className="flex items-center justify-between gap-3">
                                 <span className="min-w-0 wrap-anywhere">
@@ -576,11 +596,13 @@ export function SeasonScheduleView({
                                   {row.isBot && <BotAvatar />}
                                 </span>
                                 <span className="shrink-0 font-mono font-semibold">
-                                  {row.tablePoints} pts
+                                  {row.tablePoints} <span className="font-name">pts</span>
                                 </span>
                               </div>
-                              <div className="mt-2 flex items-center justify-between text-slate-400">
-                                <span>Played: {row.played}</span>
+                              <div className="mt-0.5 flex items-center justify-between text-slate-400">
+                                <span>
+                                  <span className="font-name">Played:</span> {row.played}
+                                </span>
                                 <Tooltip>
                                   <TooltipTrigger asChild>
                                     <button

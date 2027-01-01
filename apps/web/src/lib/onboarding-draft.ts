@@ -9,7 +9,7 @@ export function readDraft<T>(
   storage: DraftStorage = "localStorage",
 ) {
   try {
-    const raw = globalThis[storage].getItem(key);
+    const raw = globalThis.window?.[storage]?.getItem(key);
     if (!raw) {
       return;
     }
@@ -21,10 +21,14 @@ export function readDraft<T>(
 
 export function saveDraft(key: string, value: unknown, storage: DraftStorage = "localStorage") {
   try {
+    const target = globalThis.window?.[storage];
+    if (!target) {
+      return;
+    }
     if (value === null) {
-      globalThis[storage].removeItem(key);
+      target.removeItem(key);
     } else {
-      globalThis[storage].setItem(key, JSON.stringify(value));
+      target.setItem(key, JSON.stringify(value));
     }
   } catch {
     // When browser storage is disabled the server still tracks completed steps.

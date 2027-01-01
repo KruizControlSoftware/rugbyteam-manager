@@ -226,6 +226,7 @@ export function UserProfileView({
     try {
       await account.run({
         key: "avatar",
+        confirmation: "Saving avatar",
         policy: "reload",
         async write(active) {
           const user = await getCurrentUser();
@@ -316,6 +317,7 @@ export function UserProfileView({
     let versions: Record<string, string | null> | undefined;
     return account.run({
       key: "details",
+      confirmation: hasChanges ? "Saving profile" : undefined,
       policy: "retry",
       async write(active) {
         if (!versions) {
@@ -384,6 +386,7 @@ export function UserProfileView({
     setError(null);
     return account.run({
       key: "delete",
+      confirmation: "Scheduling account deletion",
       policy: "reload",
       async write(active) {
         const client = await loadAmplifyDataClient();
@@ -419,13 +422,11 @@ export function UserProfileView({
 
   return (
     <section
-      className="fixed inset-0 z-[80] flex h-[100dvh] flex-col bg-slate-950/70 text-slate-100"
-      role="dialog"
-      aria-modal="true"
+      className="min-w-0 rounded-xl border border-slate-800 bg-card text-slate-100"
       aria-labelledby="user-profile-title"
     >
-      <header className="flex shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900 px-4 py-3 sm:px-6">
-        <h2 id="user-profile-title" className="text-lg font-semibold sm:text-xl">
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3 sm:px-6">
+        <h2 id="user-profile-title" className="font-heading text-lg font-semibold sm:text-xl">
           User Profile
         </h2>
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -466,7 +467,7 @@ export function UserProfileView({
         </div>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-w-0">
         <div className="mx-auto grid w-full max-w-5xl gap-6 px-4 pt-section pb-10 sm:px-8 lg:grid-cols-[minmax(0,1fr)_auto]">
           <div className="grid content-start gap-5 sm:grid-cols-2">
             <div className="space-y-2">
@@ -592,8 +593,10 @@ export function UserProfileView({
                     onChange={(event) => void chooseAvatar(event.currentTarget.files?.[0])}
                   />
                 </ValidatedField>
-                <p className="text-xs text-slate-400">
-                  Images are cropped to a square and saved as a small JPEG.
+                <p className="text-xs text-slate-400" role="status">
+                  {account.pending === "avatar"
+                    ? "Saving avatar…"
+                    : "Images are cropped to a square and saved as a small JPEG."}
                 </p>
               </div>
             </div>

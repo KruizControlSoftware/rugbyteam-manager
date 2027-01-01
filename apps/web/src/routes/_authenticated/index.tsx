@@ -44,9 +44,11 @@ import {
 } from "@/lib/projection-matches";
 import type { MatchDay } from "@/lib/projection-matches";
 import { rolloverIssues, seasonChangePending, trainingWeekStatus } from "@/lib/dashboard-rollover";
+import { useDayStart } from "@/lib/use-day-start";
 import type { RolloverReady } from "@/lib/dashboard-rollover";
 import { dashboardDrafts } from "@/lib/dashboard-draft";
 import Header from "@/components/Header";
+import { TrainingExpansionNotice } from "@/components/TrainingExpansionNotice";
 import { DashboardPlaceholder } from "@/components/DashboardPlaceholder";
 import { MarkedForDeletionOverlay } from "@/components/MarkedForDeletionOverlay";
 import type { checkManagerStep } from "@/routes/-onboarding";
@@ -57,8 +59,10 @@ import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/ca
 import { DEFAULT_AVATAR_128 } from "@/lib/avatar";
 import {
   TrainingScheduleEntrySchema,
+  AppliedTeamGainsSchema,
   hasStartingXV,
   BUILTIN_TRAINING_OPTIONS,
+  reviewedSeed,
   PlayerTrainingBenefitSchema,
   TeamTrainingBenefitSchema,
   TrainingOptionSchema,
@@ -72,6 +76,7 @@ import {
   normalizeAttunementScore,
   normalizePlayerSynergyMap,
   projectDailyDisplay,
+  projectPartialTraining,
   SUNDAY_CUP_BUFFER_MS,
 } from "@rugbyteam-manager/schemas";
 import type {
@@ -171,6 +176,14 @@ function useChallengePlayedToday(storageKey: string): boolean {
   );
 }
 
+function parseAward(raw: unknown) {
+  try {
+    return AppliedTeamGainsSchema.safeParse(typeof raw === "string" ? JSON.parse(raw) : raw).data;
+  } catch {
+    return undefined;
+  }
+}
+
 function parseTeamBenefit(raw: unknown): TeamTrainingBenefit {
   if (typeof raw === "string") {
     try {
@@ -205,6 +218,8 @@ function dashboardProgress(profile: DashboardProfile) {
     currentWeek: Number(profile.currentWeek ?? 1),
     lastTrainingWeekStart:
       typeof profile.lastTrainingWeekStart === "string" ? profile.lastTrainingWeekStart : undefined,
+    lastDecayCheckedGmtDate:
+      typeof profile.lastDecayCheckedGmtDate === "string" ? profile.lastDecayCheckedGmtDate : null,
     lastProcessedGmtDate:
       typeof profile.lastProcessedGmtDate === "string" ? profile.lastProcessedGmtDate : undefined,
     lastMonthlyRolloverMonth:
@@ -343,6 +358,9 @@ export async function loadDashboardData(rawProfile: DashboardProfile, loadedAt =
       description: String(item.description),
       level: item.level,
       eligible: item.eligible,
+      tacticalUnits:
+        item.tacticalUnits ??
+        BUILTIN_TRAINING_OPTIONS.find((drill) => drill.name === item.name)?.tacticalUnits,
       maxParticipants: Number(item.maxParticipants ?? 1),
       durationDays: Number(item.durationDays ?? 1),
       trainingLanes: Number(item.trainingLanes ?? 1),
@@ -351,7 +369,14 @@ export async function loadDashboardData(rawProfile: DashboardProfile, loadedAt =
       isActive: item.isActive ?? true,
     });
 
-    return parsedOption.success ? [parsedOption.data] : [];
+    if (!parsedOption.success) {
+      return [];
+    }
+    const option = parsedOption.data;
+    const seed = reviewedSeed({ ...option, createdAt: item.createdAt, updatedAt: item.updatedAt });
+    return [
+      seed ? { ...option, level: seed.level, maxParticipants: seed.maxParticipants } : option,
+    ];
   });
 
   const storedNames = new Set(trainingOptions.map((option) => option.name));
@@ -374,9 +399,13 @@ export async function loadDashboardData(rawProfile: DashboardProfile, loadedAt =
       startDay: Number(item.startDay ?? 1),
       laneIndex: Number(item.laneIndex ?? 0),
       durationDays: Number(item.durationDays ?? 1),
+      laneMasks: item.laneMasks ?? undefined,
+      originalStartDay: item.originalStartDay ?? undefined,
+      originalDurationDays: item.originalDurationDays ?? undefined,
       trainingLanes: Number(item.trainingLanes ?? 1),
       participantIds: parseParticipantIds(item.participantIds),
       daysCompleted: Number(item.daysCompleted ?? 0),
+      appliedTeamGains: parseAward(item.appliedTeamGains),
       status: item.status ?? "scheduled",
     });
     return parsed.success ? [parsed.data] : [];
@@ -399,6 +428,12 @@ export async function loadDashboardData(rawProfile: DashboardProfile, loadedAt =
       editDrafts: dashboardDrafts({ ...rawProfile, lineupEditDraft: lineup.draft }),
       kickoffRevision: Number(rawProfile.kickoffRevision ?? 0),
       trainingRevision: String(rawProfile.trainingRevision ?? "initial"),
+      pendingTrainingCredits:
+        typeof rawProfile.pendingTrainingCredits === "string"
+          ? rawProfile.pendingTrainingCredits
+          : undefined,
+      nextTrainingPlan:
+        typeof rawProfile.nextTrainingPlan === "string" ? rawProfile.nextTrainingPlan : undefined,
       alias: String(rawProfile.alias),
       teamName: String(rawProfile.teamName),
       canManageTraining: Array.isArray(groups) && groups.includes("Admin"),
@@ -445,6 +480,7 @@ export const Route = createFileRoute("/_authenticated/")({
         "leaderboard",
         "account",
         "profile",
+        "preferences",
         "wiki",
         "support",
         "messages",
@@ -663,6 +699,29 @@ function ManagerDashboard({
     () => new Date(Math.max(clock.getTime(), data.loadedAt)),
     [clock, data.loadedAt],
   );
+  // Refresh the planner at the cutoff without waiting for the ordinary clock tick.
+  useEffect(() => {
+    if (view !== "planning" || now.getUTCHours() >= 16) {
+      return;
+    }
+    const at = new Date(now);
+    at.setUTCHours(16, 0, 0, 0);
+    const timer = window.setTimeout(
+      () => setNow(new Date()),
+      Math.max(0, at.getTime() - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [now, view]);
+  // Close the dated training editor at midnight without waiting for a
+  // dashboard read or synchronising all clubs' regular clock ticks.
+  const trainingMidnight = useDayStart("GMT", view === "planning");
+  const trainingNow = trainingMidnight > now.getTime() ? new Date(trainingMidnight) : now;
+  // An open Sunday's snapshot must not turn into an editable Monday while
+  // the dashboard waits for the weekly transaction and a fresh schedule.
+  const trainingWeek =
+    data.trainingWeek === "ready"
+      ? trainingWeekStatus(profile, trainingNow.getTime(), scheduleEntries)
+      : data.trainingWeek;
   const gmtDate = now.toISOString().slice(0, 10);
   const [lastStatus, setHomeStatus] = useState<ClubStatus>();
   const homeStatus = lastStatus?.day === gmtDate ? lastStatus : undefined;
@@ -932,12 +991,24 @@ function ManagerDashboard({
       () => report("notifications", true),
     );
   }, [announcements, recover, refreshAfterMatch, refreshMatches, report]);
+  // The planner already accounts for scheduled earlier drills. Add only
+  // stopped drills that no longer appear on the calendar.
+  const plannerPlayers = useMemo(() => {
+    if (!profile.pendingTrainingCredits || profile.pendingTrainingCredits === "[]") {
+      return players;
+    }
+    const roster = new Map(players.map((player) => [player.id, player]));
+    return projectPartialTraining(roster, profile.pendingTrainingCredits, plannerOptions, now)
+      ? [...roster.values()]
+      : players;
+  }, [players, profile.pendingTrainingCredits, plannerOptions, now]);
   const effectiveDailyState = useMemo(
     () =>
       projectDailyDisplay({
         players,
         playerMetadata: playerProjectionMetadata,
         teamSkills,
+        pendingTrainingCredits: profile.pendingTrainingCredits,
         lastTrainedSkills: profile.lastTrainedSkills,
         lastProcessedGmtDate: profile.lastProcessedGmtDate,
         currentWeek,
@@ -953,6 +1024,7 @@ function ManagerDashboard({
       players,
       profile.lastProcessedGmtDate,
       profile.lastTrainedSkills,
+      profile.pendingTrainingCredits,
       scheduleEntries,
       teamSkills,
       matchState,
@@ -960,7 +1032,7 @@ function ManagerDashboard({
     ],
   );
   // Missing fixtures or an unconfirmed training schedule cannot establish a rest day.
-  const projectPlayers = matchDayKnown && data.trainingWeek === "ready";
+  const projectPlayers = matchDayKnown && trainingWeek === "ready";
   const displayPlayers = projectPlayers ? effectiveDailyState.players : players;
   const projectionAsOfDescription = effectiveDailyState.isProjected
     ? `Projected at ${localDateTime(effectiveDailyState.gmtDate, effectiveDailyState.gmtTime)}. ${effectiveDailyState.effectsNote}`
@@ -999,6 +1071,14 @@ function ManagerDashboard({
           }}
         />
       </Header>
+      {trainingWeek === "ready" && profile.nextTrainingPlan && (
+        <TrainingExpansionNotice
+          now={now}
+          processedDate={profile.lastProcessedGmtDate}
+          entries={scheduleEntries}
+          plan={profile.nextTrainingPlan}
+        />
+      )}
       {seasonReviewMonth && (!profile.joinedMonth || profile.joinedMonth < seasonReviewMonth) && (
         <Suspense fallback={null}>
           <SeasonReviewModal
@@ -1079,18 +1159,46 @@ function ManagerDashboard({
         </>
       ) : view === "squad" ? (
         <main className="mx-auto min-h-[calc(100vh-3.5rem)] max-w-7xl p-4 sm:p-6">
-          <Suspense fallback={<SectionLoading label="Squad" />}>
-            <SquadRosterTable
-              players={displayPlayers}
-              possibleBoundaryHits={
-                projectPlayers ? effectiveDailyState.possibleBoundaryHits : undefined
-              }
-            />
-          </Suspense>
+          <Tabs key="squad" defaultValue="players">
+            <TabsList aria-label="Squad">
+              <TabsTrigger
+                value="players"
+                aria-description="View your club roster, player attributes and teammate synergy."
+              >
+                Players
+              </TabsTrigger>
+              <TabsTrigger
+                value="team"
+                aria-description="Review your team’s chemistry and tactical mastery."
+              >
+                Team
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value="players">
+              <Suspense fallback={<SectionLoading label="Squad" />}>
+                <SquadRosterTable
+                  players={displayPlayers}
+                  possibleBoundaryHits={
+                    projectPlayers ? effectiveDailyState.possibleBoundaryHits : undefined
+                  }
+                />
+              </Suspense>
+            </TabsContent>
+            <TabsContent value="team">
+              <TeamChemistryCard
+                skills={trainingWeek === "ready" ? effectiveDailyState.teamSkills : teamSkills}
+                asOfDescription={
+                  trainingWeek === "ready"
+                    ? projectionAsOfDescription
+                    : "Showing saved team skills until the training schedule is ready."
+                }
+              />
+            </TabsContent>
+          </Tabs>
         </main>
       ) : view === "planning" ? (
         <main className="mx-auto min-h-[calc(100vh-3.5rem)] max-w-7xl p-4 sm:p-6">
-          <Tabs defaultValue="lineup">
+          <Tabs key="planning" defaultValue="lineup">
             <TabsList aria-label="Planning">
               <TabsTrigger
                 aria-description="Choose your starting XV and manage your replacements for upcoming matches."
@@ -1099,7 +1207,7 @@ function ManagerDashboard({
                 Lineup
               </TabsTrigger>
               <TabsTrigger
-                aria-description="Plan your weekly training sessions, assign players to drills and review your team’s skills."
+                aria-description="Plan your weekly training sessions and assign players to drills."
                 value="training"
               >
                 Training
@@ -1124,14 +1232,19 @@ function ManagerDashboard({
             </TabsContent>
             <TabsContent value="training" className="grid gap-6">
               <Suspense fallback={<SectionLoading label="Training" />}>
-                {data.trainingWeek === "ready" ? (
+                {trainingWeek === "ready" ? (
                   <WeeklyTrainingScheduler
                     key={currentWeek}
                     trainingRevision={profile.trainingRevision}
+                    nextTrainingPlan={profile.nextTrainingPlan}
+                    processedDate={profile.lastProcessedGmtDate}
+                    requestRefresh={requestRefresh}
+                    now={trainingNow}
                     managerProfileId={profile.id}
                     currentWeek={currentWeek}
                     displayWeek={seasonWeek(new Date(data.loadedAt))}
-                    players={players}
+                    players={plannerPlayers}
+                    teamSkills={effectiveDailyState.teamSkills}
                     trainingOptions={plannerOptions}
                     scheduleEntries={scheduleEntries}
                     onRefresh={() => router.invalidate()}
@@ -1141,23 +1254,13 @@ function ManagerDashboard({
                     <CardHeader>
                       <CardTitle>Weekly Training Planner</CardTitle>
                       <CardDescription>
-                        {data.trainingWeek === "pending"
+                        {trainingWeek === "pending"
                           ? "Preparing this week’s training schedule. It will appear automatically."
                           : "This week’s training schedule is delayed. Return to this tab later to check again."}
                       </CardDescription>
                     </CardHeader>
                   </Card>
                 )}
-                <TeamChemistryCard
-                  skills={
-                    data.trainingWeek === "ready" ? effectiveDailyState.teamSkills : teamSkills
-                  }
-                  asOfDescription={
-                    data.trainingWeek === "ready"
-                      ? projectionAsOfDescription
-                      : "Showing saved team skills until the training schedule is ready."
-                  }
-                />
                 {profile.canManageTraining && (
                   <TrainingOptionManager
                     managerProfileId={profile.id}
@@ -1169,7 +1272,7 @@ function ManagerDashboard({
             </TabsContent>
             <TabsContent value="triggers">
               <section className="rounded-xl border border-slate-800 bg-card p-6">
-                <h2 className="text-lg font-semibold">Match Triggers</h2>
+                <h2 className="font-heading text-lg font-semibold">Match Triggers</h2>
                 <p className="mt-2 text-sm text-slate-400">
                   Match trigger definitions are still to be discussed.
                 </p>
@@ -1224,18 +1327,20 @@ function ManagerDashboard({
           )}
         </main>
       ) : view === "profile" ? (
-        <Suspense fallback={null}>
-          <UserProfileView
-            profile={profile}
-            deletionRevision={deletion.deletionRevision}
-            deletionPending={Boolean(deletion.deletionDate)}
-            onRefresh={() => router.invalidate()}
-            onClose={() => void navigate({ to: "/", search: { view: "home" } })}
-            onDeletionScheduled={(deletionDate, deletionRevision) => {
-              setAcknowledgedDeletion({ deletionDate, deletionRevision });
-            }}
-          />
-        </Suspense>
+        <main className="mx-auto min-h-[calc(100vh-3.5rem)] max-w-7xl p-4 sm:p-6">
+          <Suspense fallback={<SectionLoading label="User Profile" />}>
+            <UserProfileView
+              profile={profile}
+              deletionRevision={deletion.deletionRevision}
+              deletionPending={Boolean(deletion.deletionDate)}
+              onRefresh={() => router.invalidate()}
+              onClose={() => void navigate({ to: "/", search: { view: "home" } })}
+              onDeletionScheduled={(deletionDate, deletionRevision) => {
+                setAcknowledgedDeletion({ deletionDate, deletionRevision });
+              }}
+            />
+          </Suspense>
+        </main>
       ) : view === "friendly" || view === "challenge" ? (
         <Suspense
           fallback={

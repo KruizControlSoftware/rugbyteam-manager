@@ -1,12 +1,19 @@
+import {
+  trainingEnergyDue,
+  settlementDays,
+  trainingGain,
+  trainingSynergy,
+} from "./training-effects.ts";
 import { matchDayPlayerIds } from "./match-lineup.js";
-import { PLAYER_ATTRIBUTE_RULES, PlayerSynergyMapSchema } from "./player.js";
+import { PLAYER_ATTRIBUTE_RULES } from "./player.js";
 import type { VirtualPlayer } from "./player.js";
 import {
-  DAILY_NEGLECT_PENALTY,
+  applyTeamTraining,
+  readTrainingCredits,
+  builtinDrill,
+  applyPartialTraining,
   PlayerTrainingBenefitSchema,
   TeamTrainingBenefitSchema,
-  evaluatePlayerNeglectDecay,
-  evaluateTeamSkillDecay,
   getGmtDayInfo,
   DAYS_PER_TRAINING_WEEK,
   fitsTrainingWeek,
@@ -55,19 +62,6 @@ const BOUNDARY_CHECK_ATTRIBUTES = [
 ] as const satisfies ReadonlyArray<keyof VirtualPlayer & keyof typeof PLAYER_ATTRIBUTE_RULES>;
 
 type TrainedValues = Record<string, string>;
-type PlayerDecayAttribute =
-  | "constitution"
-  | "strength"
-  | "speed"
-  | "agility"
-  | "stamina"
-  | "handling"
-  | "tackling"
-  | "rucking"
-  | "kicking"
-  | "vision"
-  | "composure"
-  | "discipline";
 type TeamSkill =
   | "scrumCohesion"
   | "lineoutSynchronisation"
@@ -86,21 +80,6 @@ const TEAM_SKILLS: ReadonlyArray<TeamSkill> = [
   "phasePlayStructure",
 ];
 
-const DECAYABLE_PLAYER_ATTRIBUTES: ReadonlyArray<PlayerDecayAttribute> = [
-  "constitution",
-  "strength",
-  "speed",
-  "agility",
-  "stamina",
-  "handling",
-  "tackling",
-  "rucking",
-  "kicking",
-  "vision",
-  "composure",
-  "discipline",
-];
-
 export interface PlayerProjectionMetadata {
   playerId: string;
   lastTrainedAttributes: unknown;
@@ -115,6 +94,7 @@ export interface DailyProjectionInput {
   lastProcessedGmtDate?: string | null;
   currentWeek: number;
   scheduleEntries: ReadonlyArray<TrainingScheduleEntry>;
+  pendingTrainingCredits?: string | null;
   trainingOptions: ReadonlyArray<TrainingOption>;
   todayMatches: ReadonlyArray<{
     status: "scheduled" | "live" | "completed";
@@ -138,7 +118,7 @@ interface ProjectionEntry {
   entry: TrainingScheduleEntry;
   option: TrainingOption;
   targetCompleted: number;
-  newlyDueDays: number;
+
   completesToday: boolean;
 }
 
@@ -223,12 +203,14 @@ function buildTodaysEntries(
         entry,
         option,
         targetCompleted,
-        newlyDueDays,
+
         completesToday: targetCompleted >= entry.durationDays,
       });
     }
   }
-  return dueEntries;
+  return dueEntries.sort(
+    (a, b) => a.entry.startDay - b.entry.startDay || a.entry.laneIndex - b.entry.laneIndex,
+  );
 }
 
 function applyTraining(
@@ -238,22 +220,33 @@ function applyTraining(
   skillTimestamps: TrainedValues,
   dueEntries: ReadonlyArray<ProjectionEntry>,
   timestamp: string,
-): Set<string> {
-  const trainedToday = new Set<string>();
-  for (const { entry, option, newlyDueDays, completesToday } of dueEntries) {
+): Map<string, number> {
+  const trainedDays = new Map<string, number>();
+  for (const { entry, option, targetCompleted, completesToday } of dueEntries) {
     const benefit = playerBenefit(option.playerBenefit);
-    const dailyEnergyCost = Math.max(
-      1,
-      Math.round(number(benefit.energyCost) / Math.max(1, option.durationDays)),
+    const synergyGain = trainingSynergy(
+      benefit,
+      entry.participantIds.map((id) => players.get(id)?.age ?? 0),
     );
     for (const id of entry.participantIds) {
       const player = players.get(id);
       if (!player) {
         continue;
       }
-      trainedToday.add(id);
+      trainedDays.set(id, (trainedDays.get(id) ?? 0) + targetCompleted - entry.daysCompleted);
       if (typeof benefit.energyCost === "number") {
-        player.energy = clamp(player.energy - dailyEnergyCost * newlyDueDays, 0, 100);
+        player.energy = clamp(
+          player.energy -
+            trainingEnergyDue(
+              player.age,
+              benefit.energyCost,
+              entry.durationDays,
+              entry.daysCompleted,
+              targetCompleted,
+            ),
+          0,
+          100,
+        );
       }
       if (!completesToday) {
         continue;
@@ -264,7 +257,11 @@ function applyTraining(
           continue;
         }
         const max = key === "aggression" ? 100 : PLAYER_ATTRIBUTE_RULES[key].max;
-        player[key] = clamp(player[key] + delta, 0, max);
+        player[key] = clamp(
+          player[key] + trainingGain(player.age, key, player[key], delta).change,
+          0,
+          max,
+        );
         if (delta > 0) {
           const meta = metadata.get(id);
           if (meta) {
@@ -280,13 +277,13 @@ function applyTraining(
       if (benefit.managerAttunement === 1) {
         player.managerAttunement = managerAttunementAfter(player.managerAttunement, 1);
       }
-      if (benefit.playerSynergy === 1) {
+      if (synergyGain) {
         for (const teammateId of entry.participantIds) {
-          if (teammateId === id) {
+          if (teammateId === id || !players.has(teammateId)) {
             continue;
           }
           const current = player.playerSynergies[teammateId] ?? 0;
-          player.playerSynergies[teammateId] = synergyLevel(current + 1);
+          player.playerSynergies[teammateId] = synergyLevel(current + synergyGain);
           const meta = metadata.get(id);
           if (meta) {
             const timestamps = parseStringMap(meta.lastTrainedSynergies);
@@ -297,17 +294,16 @@ function applyTraining(
       }
     }
     if (completesToday) {
-      const benefits = teamBenefit(option.teamBenefit);
-      for (const key of TEAM_SKILLS) {
-        const gain = number(benefits[key]);
-        if (gain > 0) {
-          teamSkills[key] = clamp(teamSkills[key] + gain, 0, 100);
-          skillTimestamps[key] = timestamp;
-        }
-      }
+      applyTeamTraining(
+        teamSkills,
+        skillTimestamps,
+        teamBenefit(option.teamBenefit),
+        entry.participantIds.some((id) => players.has(id)),
+        timestamp,
+      );
     }
   }
-  return trainedToday;
+  return trainedDays;
 }
 
 function reverseTodaysTraining(
@@ -341,9 +337,9 @@ function reverseTodaysTraining(
       continue;
     }
     const benefit = playerBenefit(option.playerBenefit);
-    const dailyEnergyCost = Math.max(
-      1,
-      Math.round(number(benefit.energyCost) / Math.max(1, option.durationDays)),
+    const synergyGain = trainingSynergy(
+      benefit,
+      entry.participantIds.map((id) => players.get(id)?.age ?? 0),
     );
     for (const id of entry.participantIds) {
       const player = players.get(id);
@@ -352,7 +348,18 @@ function reverseTodaysTraining(
       }
       trainedToday.add(id);
       if (typeof benefit.energyCost === "number") {
-        player.energy = clamp(player.energy + dailyEnergyCost, 0, 100);
+        player.energy = clamp(
+          player.energy +
+            trainingEnergyDue(
+              player.age,
+              benefit.energyCost,
+              entry.durationDays,
+              targetCompleted - 1,
+              targetCompleted,
+            ),
+          0,
+          100,
+        );
       }
       if (!finishesToday) {
         continue;
@@ -365,8 +372,19 @@ function reverseTodaysTraining(
           continue;
         }
         if (delta < 0 || isToday(trainedAttributes[key], date)) {
-          const max = key === "aggression" ? 100 : PLAYER_ATTRIBUTE_RULES[key].max;
-          player[key] = clamp(player[key] - delta, 0, max);
+          // Search the bounded range of possible starting values because
+          // crossing a rating threshold changes the size of the gain.
+          const current = player[key];
+          for (
+            let start = Math.max(0, current - 23);
+            start <= Math.min(100, current + 5);
+            start++
+          ) {
+            if (start + trainingGain(player.age, key, start, delta).change === current) {
+              player[key] = start;
+              break;
+            }
+          }
         }
       }
       if (typeof benefit.moraleBoost === "number") {
@@ -375,18 +393,19 @@ function reverseTodaysTraining(
       if (benefit.managerAttunement === 1) {
         player.managerAttunement = managerAttunementAfter(player.managerAttunement, -1);
       }
-      if (benefit.playerSynergy === 1) {
+      if (synergyGain) {
         const timestamps = parseStringMap(meta?.lastTrainedSynergies);
         for (const teammateId of entry.participantIds) {
           if (teammateId !== id && isToday(timestamps[teammateId], date)) {
             const current = player.playerSynergies[teammateId] ?? 0;
-            player.playerSynergies[teammateId] = synergyLevel(current - 1);
+            player.playerSynergies[teammateId] = synergyLevel(current - synergyGain);
           }
         }
       }
     }
     if (finishesToday) {
-      const benefits = teamBenefit(option.teamBenefit);
+      // Legacy bookings predate rating modifiers and awarded the base gain.
+      const benefits = entry.appliedTeamGains ?? teamBenefit(option.teamBenefit);
       for (const key of TEAM_SKILLS) {
         const gain = number(benefits[key]);
         if (gain > 0 && isToday(skillTimestamps[key], date)) {
@@ -408,34 +427,69 @@ function reverseTodaysTraining(
   return trainedToday;
 }
 
-function projectedDecay(
-  player: VirtualPlayer,
-  meta: PlayerProjectionMetadata | undefined,
+/** Calculates display-only values from dashboard data. This function never persists changes. */
+// Both the weekly planner and the dashboard use the same cutoff, even if an
+// early match has already completed today's ordinary settlement.
+export function projectPartialTraining(
+  players: Map<string, VirtualPlayer>,
+  raw: string | null | undefined,
+  options: ReadonlyArray<TrainingOption>,
   now: Date,
+  skills?: TeamChemistryInput,
 ) {
-  return evaluatePlayerNeglectDecay(
-    {
-      constitution: player.constitution,
-      strength: player.strength,
-      speed: player.speed,
-      agility: player.agility,
-      stamina: player.stamina,
-      handling: player.handling,
-      tackling: player.tackling,
-      rucking: player.rucking,
-      kicking: player.kicking,
-      vision: player.vision,
-      composure: player.composure,
-      discipline: player.discipline,
-    },
-    parseStringMap(meta?.lastTrainedAttributes),
-    player.playerSynergies,
-    parseStringMap(meta?.lastTrainedSynergies),
-    now,
-  );
+  const date = getGmtDayInfo(now).gmtDateStr;
+  let applied = false;
+  for (const credit of readTrainingCredits(raw)) {
+    if (credit.dueFrom > date || (credit.dueFrom === date && now.getUTCHours() < 16)) {
+      continue;
+    }
+    const option =
+      options.find((o) => o.id === credit.entry.trainingOptionId) ??
+      builtinDrill(credit.entry.trainingOptionId);
+    if (!option) {
+      continue;
+    }
+    const attendees = new Map<
+      string,
+      {
+        age: number;
+        base: VirtualPlayer;
+        attrs: Record<string, string>;
+        synergies: Record<string, number>;
+        synergyTimestamps: Record<string, string>;
+      }
+    >();
+    for (const id of credit.entry.participantIds) {
+      const current = players.get(id);
+      if (!current) {
+        continue;
+      }
+      const player = { ...current, playerSynergies: { ...current.playerSynergies } };
+      attendees.set(id, {
+        age: player.age,
+        base: player,
+        attrs: {},
+        synergies: player.playerSynergies,
+        synergyTimestamps: {},
+      });
+      players.set(id, player);
+    }
+    if (
+      applyPartialTraining(
+        credit,
+        playerBenefit(option.playerBenefit),
+        teamBenefit(option.teamBenefit),
+        attendees,
+        date,
+        skills,
+      )
+    ) {
+      applied = true;
+    }
+  }
+  return applied;
 }
 
-/** Calculates display-only values from dashboard data. This function never persists changes. */
 export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectionResult {
   const now = input.now ?? new Date();
   const { gmtDateStr, dayOfWeek } = getGmtDayInfo(now);
@@ -478,32 +532,13 @@ export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectio
       gmtDateStr,
       matchPlayers,
     );
-    for (const [id, player] of players) {
-      const decay = projectedDecay(player, metadata.get(id), now);
-      for (const key of DECAYABLE_PLAYER_ATTRIBUTES) {
-        if (decay.updatedAttributes[key] < player[key]) {
-          player[key] = clamp(player[key] + DAILY_NEGLECT_PENALTY, 0, 100);
-        }
-      }
-      for (const [teammateId, value] of Object.entries(decay.updatedSynergies)) {
-        const current = player.playerSynergies[teammateId] ?? 0;
-        if (value < current) {
-          player.playerSynergies[teammateId] = synergyLevel(current + DAILY_NEGLECT_PENALTY);
-        }
-      }
-    }
-    const teamDecay = evaluateTeamSkillDecay(teamSkills, skillTimestamps, now);
-    for (const key of TEAM_SKILLS) {
-      if (teamDecay.updatedSkills[key] < teamSkills[key]) {
-        teamSkills[key] = clamp(teamSkills[key] + DAILY_NEGLECT_PENALTY, 0, 100);
-      }
-    }
   } else if (!beforeCutoff && !persistedToday) {
+    const days = settlementDays(input.lastProcessedGmtDate, gmtDateStr);
     const timestamp = now.toISOString();
     for (const player of players.values()) {
-      player.energy = clamp(player.energy + 12, 0, 100);
+      player.energy = clamp(player.energy + 12 * days, 0, 100);
     }
-    const trainedToday = applyTraining(
+    const trainedDays = applyTraining(
       players,
       metadata,
       teamSkills,
@@ -512,24 +547,13 @@ export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectio
       timestamp,
     );
     for (const player of players.values()) {
-      if (!trainedToday.has(player.id) && !matchPlayers.has(player.id)) {
-        player.energy = clamp(player.energy + 6, 0, 100);
+      if (!matchPlayers.has(player.id)) {
+        const rest = Math.max(0, days - (trainedDays.get(player.id) ?? 0));
+        player.energy = clamp(player.energy + 6 * rest, 0, 100);
       }
     }
-    for (const [id, player] of players) {
-      const decay = projectedDecay(player, metadata.get(id), now);
-      Object.assign(player, decay.updatedAttributes);
-      const validatedSynergies = PlayerSynergyMapSchema.safeParse(decay.updatedSynergies);
-      if (validatedSynergies.success) {
-        player.playerSynergies = validatedSynergies.data;
-      }
-    }
-    Object.assign(
-      teamSkills,
-      evaluateTeamSkillDecay(teamSkills, skillTimestamps, now).updatedSkills,
-    );
   } else if (!persistedToday) {
-    // Before 16:00 only the previous-night recovery/rest is shown; today's training and decay wait.
+    // Before 16:00 only the previous-night recovery/rest is shown; today's training waits.
     for (const player of players.values()) {
       player.energy = clamp(player.energy + 12, 0, 100);
       if (!matchPlayers.has(player.id)) {
@@ -537,6 +561,16 @@ export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectio
       }
     }
   }
+
+  // A match may have settled the rest of the day before 16:00. In that case
+  // the midnight transaction will persist the partial gains before decay.
+  const projectedCredit = projectPartialTraining(
+    players,
+    input.pendingTrainingCredits,
+    input.trainingOptions,
+    now,
+    teamSkills,
+  );
 
   const effectsNote =
     "Match and injury effects are placeholders and currently have no numeric attribute changes.";
@@ -577,7 +611,7 @@ export function projectDailyDisplay(input: DailyProjectionInput): DailyProjectio
     gmtTime: `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`,
     beforeCutoff,
     matchPlayed,
-    isProjected: !persistedToday || beforeCutoff,
+    isProjected: !persistedToday || beforeCutoff || projectedCredit,
     effectsNote,
     possibleBoundaryHits,
   };

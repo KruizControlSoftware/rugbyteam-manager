@@ -160,7 +160,7 @@ test("Quality uses the current weighted skills, skipping zero stars and non-temp
     kicking: 100,
   });
   // Loosehead Prop has four crucial attributes, two important and one niche.
-  expect(calculatePlayerQuality(player)).toBe(Math.round((325 * 5 + 87 * 2 + 31) / 25));
+  expect(calculatePlayerQuality(player)).toBe(Math.round((325 * 6 + 87 * 3 + 31) / 31));
   const changed = {
     ...player,
     speed: 0,
@@ -173,17 +173,17 @@ test("Quality uses the current weighted skills, skipping zero stars and non-temp
     morale: 3,
     lineupSlot: 16,
   };
-  expect(calculatePlayerQuality(changed)).toBe(73);
-  expect(calculatePlayerQuality({ ...changed, handling: 39 })).toBe(74);
+  expect(calculatePlayerQuality(changed)).toBe(72);
+  expect(calculatePlayerQuality({ ...changed, handling: 39 })).toBe(73);
   expect(calculatePlayerQuality({ ...changed, templateApplied: false })).toBe(Math.round(443 / 11));
   expect(calculatePlayerQuality({ ...changed, templatePosition: null })).toBe(Math.round(443 / 11));
   // Left Winger is a very different role from this player's Loosehead Prop template.
   const winger = { ...changed, lineupSlot: 11 };
-  expect(calculatePlayerQuality(winger)).toBe(Math.round(626 / 23));
-  expect(calculatePlayerQuality({ ...winger, templateApplied: false })).toBe(Math.round(626 / 23));
-  expect(calculatePlayerQuality(winger, 1)).toBe(73);
-  expect(calculatePlayerQuality(winger, 25)).toBe(73);
-  expect(calculatePlayerQuality(winger, null)).toBe(73);
+  expect(calculatePlayerQuality(winger)).toBe(Math.round(809 / 30));
+  expect(calculatePlayerQuality({ ...winger, templateApplied: false })).toBe(Math.round(809 / 30));
+  expect(calculatePlayerQuality(winger, 1)).toBe(72);
+  expect(calculatePlayerQuality(winger, 25)).toBe(72);
+  expect(calculatePlayerQuality(winger, null)).toBe(72);
   expect(calculatePlayerQuality(winger)).toBe(27);
 });
 

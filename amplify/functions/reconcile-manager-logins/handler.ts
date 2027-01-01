@@ -6,7 +6,7 @@ import { UpdateItemCommand } from "@aws-sdk/client-dynamodb";
 import { db, key, read, scan, table, valueOf } from "../shared/onboarding-store";
 import type { Row } from "../shared/onboarding-store";
 import { missingLogin, orphanDeletionDate } from "../shared/missing-login";
-import { managerIdentityFields } from "./fields";
+import { aliasScanFields, managerIdentityFields } from "./fields";
 
 const cognito = new CognitoIdentityProviderClient({});
 
@@ -140,7 +140,7 @@ export async function handler() {
   let failed = 0;
   // Registration maintains one small alias reservation per manager, including
   // incomplete squads. Read only the club keys, never aliases or entire profiles.
-  for await (const row of scan("ManagerAlias", ["managerProfileId"])) {
+  for await (const row of scan("ManagerAlias", aliasScanFields)) {
     const id = row.managerProfileId?.S;
     if (!id) {
       failed++;

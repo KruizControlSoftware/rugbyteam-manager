@@ -1,4 +1,4 @@
-import { FloatingNotice } from "@/components/ui/notice";
+import { FloatingNotice, ServerConfirmation } from "@/components/ui/notice";
 import { clubScope } from "@/lib/manager-data";
 import { assertServiceResult } from "@/lib/manager-data";
 import { useOnboardingGuard } from "@/lib/use-onboarding-guard";
@@ -205,6 +205,7 @@ function OnboardingChemistryPage() {
 
   async function finishOnboarding(expectedLineupDraft: string) {
     setSetupStage("team");
+    let initialized = false;
     try {
       if (!submittedRevision || !(await guard.check())) {
         throw new Error("Please reload to verify the current onboarding step.");
@@ -222,10 +223,9 @@ function OnboardingChemistryPage() {
         "Failed to initialize the season.",
         "data" in result && (result.data?.initializeFirstSeason ?? false),
       );
-      setSetupStage("dashboard");
-    } catch (error) {
-      setSetupStage(null);
-      throw error;
+      initialized = true;
+    } finally {
+      setSetupStage(initialized ? "dashboard" : null);
     }
   }
 
@@ -273,6 +273,7 @@ function OnboardingChemistryPage() {
   }
   return (
     <div {...guard.events} className="min-h-screen px-4 py-8 text-slate-100">
+      <ServerConfirmation action={locking ? "Locking team skills" : undefined} />
       <div className="mx-auto max-w-5xl space-y-6">
         <Card className="border-slate-800">
           <CardHeader className="flex flex-col gap-4 border-b border-slate-800 md:flex-row md:items-center md:justify-between">
@@ -289,7 +290,7 @@ function OnboardingChemistryPage() {
 
             <div className="flex w-full shrink-0 items-center justify-end gap-3 md:w-auto">
               <div className="flex flex-col justify-center self-stretch whitespace-nowrap rounded-lg border border-slate-700 bg-card-deep px-3 text-right">
-                <div className="text-[11px] leading-3 uppercase tracking-wider text-slate-400">
+                <div className="text-2xs leading-3 uppercase tracking-wider text-slate-400">
                   Savings Pool
                 </div>
                 <div className="text-base font-bold leading-5 tabular-nums text-sky-400">
@@ -336,7 +337,7 @@ function OnboardingChemistryPage() {
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div>
                               <div className="text-sm font-medium text-slate-100">{rule.label}</div>
-                              <div className="text-[11px] text-amber-400">
+                              <div className="text-2xs text-amber-400">
                                 Cost: {rule.pointCost} pts / point
                               </div>
                             </div>
@@ -374,7 +375,7 @@ function OnboardingChemistryPage() {
                                 type="button"
                                 variant="secondary"
                                 size="sm"
-                                className="h-7 px-1.5 text-[11px]"
+                                className="h-7 px-1.5 text-2xs"
                                 disabled={!canIncreaseFive}
                                 onClick={() => editSkills({ ...skills, [key]: current + 5 })}
                               >

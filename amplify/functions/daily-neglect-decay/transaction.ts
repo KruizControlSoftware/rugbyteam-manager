@@ -62,6 +62,7 @@ export async function beginDay(
   at: string,
   matchDay: boolean,
   week: number,
+  login = false,
 ) {
   const journal = {
     id: profile.id + "-" + day,
@@ -76,7 +77,7 @@ export async function beginDay(
   };
   // The participant indexes can still be empty just after admission. Remember
   // the verified fixture so retries never grant lineup players a rest bonus.
-  const plan = { kind: "atomic", at, week, matchDay };
+  const plan = { kind: "atomic", at, week, matchDay, ...(login && { login }) };
   await commit([
     guardDeletion(profile.id),
     { ConditionCheck: managerCheck(profile) },
@@ -105,6 +106,7 @@ export function effectValues(fields: Record<string, number | string>): Row {
     "lastTrainedAttributes",
     "lastTrainedSynergies",
     "lastTrainedSkills",
+    "appliedTeamGains",
   ]) {
     const raw = fields[name];
     if (typeof raw === "string") {
@@ -195,4 +197,41 @@ export async function finishDay(
     },
   });
   await commit(items);
+}
+
+// Team and player losses have a separate midnight checkpoint. Settlement may have
+// finished hours earlier, and a delayed settlement may still be in flight.
+export async function finishDecay(
+  profile: Manager,
+  through: string,
+  rows: Array<TransactWriteItem>,
+  skills: Record<string, number | string>,
+) {
+  const check = managerCheck(profile);
+  const updates = fieldsForUpdate({
+    ...effectValues(skills),
+    updatedAt: valueOf(new Date().toISOString()),
+  });
+  await commit([
+    guardDeletion(profile.id),
+    ...rows,
+    {
+      Update: {
+        ...check,
+        UpdateExpression: updates.UpdateExpression + ", lastDecayCheckedGmtDate = :through",
+        ExpressionAttributeNames: {
+          ...check.ExpressionAttributeNames,
+          ...updates.ExpressionAttributeNames,
+        },
+        ConditionExpression:
+          check.ConditionExpression +
+          " AND (attribute_not_exists(lastDecayCheckedGmtDate) OR attribute_type(lastDecayCheckedGmtDate, :nullType) OR lastDecayCheckedGmtDate < :through)",
+        ExpressionAttributeValues: {
+          ...check.ExpressionAttributeValues,
+          ":through": valueOf(through),
+          ...updates.ExpressionAttributeValues,
+        },
+      },
+    },
+  ]);
 }

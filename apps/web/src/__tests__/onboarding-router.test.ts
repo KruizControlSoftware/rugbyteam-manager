@@ -1,3 +1,4 @@
+import { stubBrowserStorage } from "./browser-storage";
 import { clubScope } from "../lib/manager-data";
 import { createMemoryHistory, createRouter } from "@tanstack/react-router";
 import { QueryClient } from "@tanstack/react-query";
@@ -74,11 +75,7 @@ test.each([
 
 test("restores a player draft only for its manager and current squad slot", () => {
   const values = new Map<string, string>();
-  vi.stubGlobal("localStorage", {
-    setItem: (key: string, value: string) => values.set(key, value),
-    getItem: (key: string) => values.get(key),
-    removeItem: (key: string) => values.delete(key),
-  });
+  stubBrowserStorage(values);
   try {
     const player = VirtualPlayerSchema.parse({
       id: "one",
@@ -153,7 +150,7 @@ test("refreshing a private tab cannot revive a cancelled squad edit or override 
     stats: { ...edit.stats, strength: edit.stats.strength + 5 },
     savedAt: 200,
   });
-  vi.stubGlobal("localStorage", { getItem: () => stale });
+  vi.stubGlobal("window", { localStorage: { getItem: () => stale } });
   try {
     const restore = (remote: string | null) =>
       restorePlayerDraft("rugby:squad:club", players, "youth", remote);

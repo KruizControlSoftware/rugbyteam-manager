@@ -1,3 +1,4 @@
+import { stubBrowserStorage } from "./browser-storage";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { Route } from "../routes/auth";
@@ -19,11 +20,7 @@ const data = new Map<string, string>();
 
 beforeEach(() => {
   data.clear();
-  vi.stubGlobal("localStorage", {
-    getItem: (key: string) => data.get(key) ?? null,
-    setItem: (key: string, value: string) => data.set(key, value),
-    removeItem: (key: string) => data.delete(key),
-  });
+  stubBrowserStorage(data);
 });
 
 afterEach(() => {
@@ -60,7 +57,7 @@ test("corrupt or unavailable browser storage does not prevent login or in-memory
   expect(readPendingRegistration()).toBeNull();
   data.set(pendingRegistrationKey, "{");
   expect(renderToStaticMarkup(<Auth />)).toContain('id="login-password"');
-  vi.stubGlobal("localStorage", undefined);
+  stubBrowserStorage(null);
   expect(rememberRegistration(email)).toEqual({ email, duplicate: false });
   expect(() => forgetRegistration(email)).not.toThrow();
 });

@@ -7,7 +7,15 @@ function dashboard() {
   const pending = vi.fn();
   const end = vi.fn();
   const recover = vi.fn((error: unknown, retry?: Retry) => Boolean(viewRecovery(error, retry)));
-  const controller = createDashboardSave(() => end, recover, pending);
+  const preview = vi.fn();
+  const confirmation = vi.fn();
+  const controller = createDashboardSave<{ id: string }>(
+    () => end,
+    recover,
+    pending,
+    preview,
+    confirmation,
+  );
   const leave = controller.mount();
   const write = vi.fn(async () => {});
   const refresh = vi.fn(async () => {});
@@ -16,7 +24,7 @@ function dashboard() {
     const [error, retry] = recover.mock.calls.at(-1)!;
     return viewRecovery(error, retry);
   }
-  return { ...controller, pending, leave, end, job, dialog, recover };
+  return { ...controller, pending, preview, confirmation, leave, end, job, dialog, recover };
 }
 
 test("reopening a panel cannot replace a pending write or the original retry", async () => {
@@ -114,4 +122,67 @@ test("ordinary input errors stay in the form and release its controls", async ()
   expect(t.job.failure).toHaveBeenCalledExactlyOnceWith(error);
   expect(t.busy()).toBe(false);
   expect(t.dialog()).toBeUndefined();
+});
+
+test("previews appear synchronously and roll back before the user chooses Retry", async () => {
+  const t = dashboard();
+  const preview = { id: "drill" };
+  t.job.write.mockRejectedValueOnce(new Error("offline"));
+  const job = { ...t.job, preview };
+  const first = t.run(job);
+  expect(t.preview).toHaveBeenLastCalledWith(preview);
+  await t.run({ ...job, preview: { id: "other" } });
+  await first;
+  expect(t.preview.mock.calls).toEqual([[preview], [undefined]]);
+  expect(t.busy()).toBe(true);
+  const retry = t.dialog()!.retry!();
+  expect(t.preview).toHaveBeenLastCalledWith(preview);
+  await retry;
+  expect(t.preview.mock.calls).toEqual([[preview], [undefined], [preview], [undefined]]);
+  expect(t.busy()).toBe(false);
+});
+
+test("rejection clears the preview and leaves the original failure handler in charge", async () => {
+  const t = dashboard();
+  const error = new Error("Cannot add this player");
+  t.job.write.mockRejectedValueOnce(error);
+  await t.run({ ...t.job, preview: { id: "player" } });
+  expect(t.preview).toHaveBeenLastCalledWith(undefined);
+  expect(t.job.failure).toHaveBeenCalledWith(error);
+  expect(t.job.refresh).not.toHaveBeenCalled();
+});
+
+test("the pending view spans the refresh and a failed refresh can only retry the read", async () => {
+  const t = dashboard();
+  const preview = { id: "booking" };
+  t.job.refresh.mockImplementationOnce(async () => {
+    expect(t.preview).toHaveBeenLastCalledWith(preview);
+    throw new Error("offline");
+  });
+  await t.run({ ...t.job, preview });
+  expect(t.preview).toHaveBeenLastCalledWith(undefined);
+  await t.dialog()!.retry!();
+  expect(t.job.write).toHaveBeenCalledOnce();
+  expect(t.job.refresh).toHaveBeenCalledTimes(2);
+  expect(t.preview).toHaveBeenLastCalledWith(undefined);
+});
+
+test("server confirmation appears for each write but clears before recovery and refresh", async () => {
+  const t = dashboard();
+  t.job.write.mockRejectedValueOnce(new Error("network interrupted"));
+  t.job.refresh.mockRejectedValueOnce(new Error("network interrupted"));
+  const request = t.run({ ...t.job, confirmation: "Saving profile" });
+  expect(t.confirmation).toHaveBeenLastCalledWith("Saving profile");
+  await request;
+  expect(t.confirmation).toHaveBeenLastCalledWith(undefined);
+  expect(t.busy()).toBe(true);
+  const retry = t.dialog()!.retry!();
+  expect(t.confirmation).toHaveBeenLastCalledWith("Saving profile");
+  await retry;
+  expect(t.confirmation).toHaveBeenLastCalledWith(undefined);
+  await t.dialog()!.retry!();
+  expect(t.confirmation).toHaveBeenCalledTimes(4);
+  expect(t.job.write).toHaveBeenCalledTimes(2);
+  expect(t.job.refresh).toHaveBeenCalledTimes(2);
+  expect(t.busy()).toBe(false);
 });

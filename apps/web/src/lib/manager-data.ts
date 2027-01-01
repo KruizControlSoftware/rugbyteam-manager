@@ -51,7 +51,7 @@ export async function listManagerRows<T extends { managerProfileId?: unknown }>(
 // A blocked or malformed browser cache must never prevent an authoritative read.
 export function readManagerCache<T>(key: string, schema: z.ZodType<T>) {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = globalThis.window?.localStorage?.getItem(key);
     if (!raw) {
       return;
     }
@@ -66,10 +66,14 @@ export function readManagerCache<T>(key: string, schema: z.ZodType<T>) {
 }
 export function writeManagerCache(key: string, value: unknown) {
   try {
+    const storage = globalThis.window?.localStorage;
+    if (!storage) {
+      return;
+    }
     if (value === null) {
-      localStorage.removeItem(key);
+      storage.removeItem(key);
     } else {
-      localStorage.setItem(key, JSON.stringify(value));
+      storage.setItem(key, JSON.stringify(value));
     }
   } catch {
     // The loaded data remains usable in memory.
@@ -147,7 +151,10 @@ function pruneClubStorage(userId: string, id: string, current?: ClubIdentity) {
   }
   for (const area of ["localStorage", "sessionStorage"] as const) {
     try {
-      const storage = globalThis[area];
+      const storage = globalThis.window?.[area];
+      if (!storage) {
+        continue;
+      }
       storage.removeItem(clubSetupKey(userId));
       for (let i = storage.length - 1; i >= 0; i--) {
         const key = storage.key(i);
@@ -176,10 +183,14 @@ export function cleanEstablishedClubCache(userId: string, club: ClubIdentity) {
 
 function pruneDailyCache(prefix: string, key: string) {
   try {
-    for (let index = localStorage.length - 1; index >= 0; index--) {
-      const item = localStorage.key(index);
+    const storage = globalThis.window?.localStorage;
+    if (!storage) {
+      return;
+    }
+    for (let index = storage.length - 1; index >= 0; index--) {
+      const item = storage.key(index);
       if (item?.startsWith(prefix) && item !== key) {
-        localStorage.removeItem(item);
+        storage.removeItem(item);
       }
     }
   } catch {

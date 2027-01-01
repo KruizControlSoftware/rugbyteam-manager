@@ -61,6 +61,8 @@ export function playerAttributePriority(player: PlayerTemplateSelection, key: Pl
   return template ? POSITION_ATTRIBUTE_PRIORITIES[template.number][key] : 1;
 }
 
+export const rosterColors = ["text-green-400", "text-blue-400", "text-orange-400"] as const;
+
 export function rosterGroup(player: VirtualPlayer, starters: ReadonlySet<string>) {
   if (player.status === "youth") {
     return 2;

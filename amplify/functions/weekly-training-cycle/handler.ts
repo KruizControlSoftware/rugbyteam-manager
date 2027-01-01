@@ -2,7 +2,11 @@ import { Amplify } from "aws-amplify";
 import { z } from "zod";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
-import { getGmtWeekStartDate } from "@rugbyteam-manager/schemas";
+import {
+  getGmtWeekStartDate,
+  nextTrainingEntries,
+  readTrainingPlan,
+} from "@rugbyteam-manager/schemas";
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { env } from "$amplify/env/weekly-training-cycle";
 import { applyDuePreferredMatchTime } from "../shared/apply-due-preferred-match-time";
@@ -95,22 +99,33 @@ async function rollWeek(managerProfileId: string, weekStartGmt: string) {
     }
   }
   const ids: Array<string> = [];
-  for (const [index, entry] of sources.entries()) {
+  const plan = readTrainingPlan(manager.nextPlan);
+  if (plan && plan.weekStart !== weekStartGmt) {
+    throw new Error("Training plan belongs to a different week.");
+  }
+  const bookings = nextWeek === manager.week ? sources : nextTrainingEntries(sources, plan);
+  if (nextWeek !== manager.week) {
+    for (const entry of sources) {
+      items.push({ ConditionCheck: bookingCheck(manager, entry) });
+    }
+  }
+  for (const [index, entry] of bookings.entries()) {
     if (nextWeek === manager.week) {
       ids.push(entry.id);
       continue;
     }
-    checkBooking(sources.slice(0, index), entry);
+    checkBooking(bookings.slice(0, index), entry);
     // Keep keys bounded. Old keys grew by a full manager ID on every rollover.
     const id = ["carry", managerProfileId, nextWeek, entry.startDay, entry.laneIndex].join("-");
     ids.push(id);
-    items.push(
-      { ConditionCheck: bookingCheck(manager, entry) },
-      putBooking(manager, { ...entry, id, weekNumber: nextWeek }, at),
-    );
+    items.push(putBooking(manager, { ...entry, id, weekNumber: nextWeek }, at));
   }
   items.push(
-    changeWeek(manager, crypto.randomUUID(), ids, at, weekStartGmt, nextWeek !== manager.week),
+    changeWeek(manager, crypto.randomUUID(), ids, at, {
+      weekStart: weekStartGmt,
+      advance: nextWeek !== manager.week,
+      ended: nextWeek !== manager.week ? sources : [],
+    }),
     {
       Put: {
         TableName: table("WeeklyCycleRun"),

@@ -60,17 +60,22 @@ export default function ThemeToggle() {
     window.localStorage.setItem("theme", nextMode);
   }
 
-  const label =
-    mode === "auto"
-      ? "Theme mode: auto (system). Click to switch to light mode."
-      : `Theme mode: ${mode}. Click to switch mode.`;
+  const current = `Theme mode: ${mode === "auto" ? "auto (system)" : mode}.`;
+  const action = mode === "auto" ? "Click to switch to light mode." : "Click to switch mode.";
 
   return (
-    <TextHint text={label}>
+    <TextHint
+      functional
+      text={
+        <>
+          {current} <span className="font-tooltip-description">{action}</span>
+        </>
+      }
+    >
       <button
         type="button"
         onClick={toggleMode}
-        aria-label={label}
+        aria-label={`${current} ${action}`}
 
         className="rounded-full border border-[var(--chip-line)] bg-[var(--chip-bg)] px-3 py-1.5 text-sm font-semibold text-[var(--sea-ink)] shadow-[0_8px_22px_rgba(30,90,72,0.08)] transition hover:-translate-y-0.5"
       >

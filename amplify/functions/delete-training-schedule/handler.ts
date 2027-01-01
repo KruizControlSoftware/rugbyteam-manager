@@ -17,7 +17,7 @@ const client = generateClient<Schema>();
 
 // New journals don't store schedule references. Prune old plans in the SAME
 // transaction as removal, without replaying a stale copy of the rest of a plan.
-async function prune(manager: TrainingManager, root: string) {
+export async function prune(manager: TrainingManager, root: string) {
   const changes: Array<TransactWriteItem> = [];
   const managerProfileId = manager.id;
   const matches = (id: string) => id === root || id.endsWith("-" + root);
@@ -56,7 +56,7 @@ async function prune(manager: TrainingManager, root: string) {
               (nextToken) =>
                 client.models.DailySettlement.listDailySettlementsByManagerAndStatus({
                   managerProfileId,
-                  status,
+                  status: { eq: status },
                   nextToken,
                 }),
               "Could not check daily journals.",
@@ -65,7 +65,7 @@ async function prune(manager: TrainingManager, root: string) {
               (nextToken) =>
                 client.models.WeeklyCycleRun.listWeeklyCycleRunsByManagerAndStatus({
                   managerProfileId,
-                  status,
+                  status: { eq: status },
                   nextToken,
                 }),
               "Could not check weekly journals.",

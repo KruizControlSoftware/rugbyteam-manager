@@ -1,6 +1,7 @@
 @import url("https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Manrope:wght@400;500;600;700;800&display=swap");
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "./components/training.css";
 @plugin '@tailwindcss/typography';
 
 @custom-variant dark (&:is(.dark *));
@@ -114,6 +115,11 @@
   --sidebar-ring: oklch(0.442 0.017 285.786);
 }
 
+@theme {
+  --text-2xs: 0.6875rem;
+  --text-3xs: 0.625rem;
+}
+
 @theme inline {
   --spacing-section: 0.75rem;
   --font-sans: "Manrope", ui-sans-serif, system-ui, sans-serif;
@@ -180,7 +186,7 @@ body::before {
   inset: 0;
   pointer-events: none;
   z-index: -1;
-  background: url("./assets/stadium.png") center / cover no-repeat;
+  background: url("assets/images/stadium.png") center / cover no-repeat;
   opacity: 0.8;
 }
 
@@ -209,7 +215,7 @@ body::before {
 .championship-banner {
   background:
     linear-gradient(to bottom, transparent 20%, var(--color-slate-950)),
-    url("./assets/stadium.png") center 22% / cover no-repeat;
+    url("assets/images/stadium.png") center 22% / cover no-repeat;
 }
 
 a {
@@ -259,6 +265,211 @@ pre code {
 
 .display-title {
   font-family: "Fraunces", Georgia, serif;
+}
+
+/* Basis. Leave the original sans stack available for fallback and category resets. */
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("./assets/fonts/SpaceGrotesk/SpaceGrotesk-VariableFont_wght.ttf") format("truetype");
+  font-weight: 300 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+body,
+.font-sans {
+  font-family: "Space Grotesk", var(--font-sans), sans-serif;
+}
+
+/* Michroma is shared by Headings and Functional Tooltips. */
+@font-face {
+  font-family: "Michroma";
+  src: url("./assets/fonts/Michroma/Michroma-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+h1,
+.display-title,
+.font-heading,
+[data-slot="card-title"],
+[data-slot="dialog-title"] {
+  font-family: "Michroma", var(--font-sans), sans-serif;
+}
+
+/* Buttons. Explicit text categories take precedence on mixed controls. */
+@font-face {
+  font-family: "Google Sans Code";
+  src: url("./assets/fonts/GoogleSansCode/GoogleSansCode-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@layer components {
+  :where(
+    button,
+    [data-slot="button"],
+    [role="button"],
+    [role="tab"],
+    [role="menuitem"],
+    [role="menuitemcheckbox"],
+    [role="menuitemradio"],
+    [role="option"],
+    [role="switch"],
+    [role="radio"],
+    [role="checkbox"],
+    [role="slider"],
+    .nav-links a,
+    select,
+    option,
+    input:is([type="button"], [type="submit"], [type="reset"]),
+    label:has(> input:is([type="checkbox"], [type="radio"], [type="range"])),
+    .font-button
+  ),
+  ::file-selector-button {
+    font-family: "Google Sans Code", ui-monospace, monospace;
+  }
+}
+
+/* Names. Sort controls are column headings, even when rendered as buttons. */
+@font-face {
+  font-family: "Iceland";
+  src: url("./assets/fonts/Iceland/Iceland-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --name-font: "Iceland", var(--font-sans);
+  --name-size-increase: 0.125rem;
+  --name-text-xs: calc(var(--text-xs) + var(--name-size-increase));
+  --name-text-sm: calc(var(--text-sm) + var(--name-size-increase));
+}
+
+@layer components {
+  /* Keep each label's responsive size. Inherited sizes and explicit Tailwind
+     sizes take separate paths so a sort button inherits the increase once. */
+  :is(h3, legend, thead th, [data-slot="select-label"], .training-capacity, .font-name) {
+    --text-xs: var(--name-text-xs);
+    --text-sm: var(--name-text-sm);
+    font-size: calc(1em + var(--name-size-increase));
+  }
+
+  /* Use the displayed order, including after filtering and sorting. */
+  .striped-rows > :nth-child(odd) {
+    --pinned-cell-background: var(--color-slate-900);
+    background-color: color-mix(in oklab, var(--color-slate-950) 35%, transparent);
+  }
+
+  .striped-rows > :nth-child(even) {
+    --pinned-cell-background: var(--color-slate-800);
+    background-color: color-mix(in oklab, var(--color-slate-700) 45%, transparent);
+  }
+}
+
+:is(
+  h3,
+  legend,
+  thead th,
+  thead th button,
+  [data-slot="select-label"],
+  .training-capacity,
+  .font-name
+) {
+  font-family: var(--name-font), sans-serif;
+}
+
+/* Below lg the position list replaces the pitch, even when showList is false. */
+@variant lg {
+  .bench-readonly-pitch {
+    font-family: var(--name-font), sans-serif;
+    --text-xs: var(--name-text-xs);
+    --text-sm: var(--name-text-sm);
+  }
+}
+
+/* Lists. Apply to row text separately from actions and column headings. */
+@font-face {
+  font-family: "Intel One Mono";
+  src: url("./assets/fonts/IntelOneMono/IntelOneMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+.font-list,
+.standings-rows.font-list .font-mono {
+  font-family: "Intel One Mono", ui-monospace, monospace;
+}
+
+:root {
+  /* The two-point table adjustment scales with the browser's base font. */
+  --table-size-increase: calc(1rem / 6);
+}
+
+.standings-rows,
+.roster-rows {
+  font-size: calc(var(--text-xs) + var(--table-size-increase));
+  line-height: 1.125rem;
+}
+
+/* Preserve the roster's original line height and space for the synergy button. */
+.roster-rows {
+  line-height: 1rem;
+}
+
+.roster-badge {
+  font-size: calc(var(--text-2xs) + var(--table-size-increase));
+}
+
+/* Functional Tooltips. Shared hints and interactive player previews use the
+   same default. Descriptions and notification text keep their own fonts. */
+/* Resolve against the original scale once, including for nested previews. */
+:root {
+  --tooltip-reduction: 0.1875rem;
+  --tooltip-sm: calc(var(--text-sm) - var(--tooltip-reduction));
+  --tooltip-xs: calc(var(--text-xs) - var(--tooltip-reduction));
+  --tooltip-2xs: calc(var(--text-2xs) - var(--tooltip-reduction));
+  --tooltip-3xs: calc(var(--text-3xs) - var(--tooltip-reduction));
+  --tooltip-description-size: var(--text-xs);
+}
+
+@layer components {
+  [data-slot="tooltip-content"]:not(.font-sans),
+  .font-tooltip-functional {
+    --text-sm: var(--tooltip-sm);
+    --text-xs: var(--tooltip-xs);
+    --text-2xs: var(--tooltip-2xs);
+    --text-3xs: var(--tooltip-3xs);
+    font-family: "Michroma", var(--font-sans), sans-serif;
+  }
+}
+
+/* Descriptive Tooltips. Keep data and labels separate in mixed content. */
+@font-face {
+  font-family: "Doto";
+  src: url("./assets/fonts/Doto/Doto-ExtraBold.ttf") format("truetype");
+  font-weight: 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+.font-tooltip-description,
+/* A wholly descriptive tooltip includes its nested rating and priority labels. */
+[data-slot="tooltip-content"].font-tooltip-description span {
+  font-family: "Doto", var(--font-sans), sans-serif;
+  font-size: var(--tooltip-description-size);
+  font-weight: 800;
+  color: #fff;
+}
+
+/* During font loading a taller hint can briefly cover its own trigger before
+   Radix repositions it. Keep the wrapper as pointer-transparent as the hint. */
+[data-radix-popper-content-wrapper]:has(> [data-slot="tooltip-content"].pointer-events-none) {
+  pointer-events: none;
 }
 
 .island-shell {
@@ -476,7 +687,7 @@ button[aria-description]:disabled {
 
 :root:has([data-drag-cursor="drop"]) {
   cursor:
-    url("./assets/drop-cursor.svg") 12 22,
+    url("assets/images/drop-cursor.svg") 12 22,
     s-resize;
 }
 

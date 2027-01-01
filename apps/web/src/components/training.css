@@ -1,0 +1,255 @@
+.training-calendar {
+  --training-icon-size: 100cqmin;
+  container-type: inline-size;
+}
+
+.training-week {
+  grid-template-rows: auto repeat(3, minmax(clamp(7rem, 21svh, 15rem), auto));
+}
+
+.training-day {
+  display: contents;
+}
+
+.training-stacked-count,
+.training-continuation {
+  display: none;
+}
+
+.training-details {
+  grid-template-rows: max-content auto;
+  align-content: space-between;
+}
+
+/* Only the effects table sets the first row's height. Fit the entire
+   framed icon into the smaller dimension of the space beside it. */
+.training-slot-icon {
+  container: drill-icon / size;
+  display: grid;
+  place-items: center end;
+  margin-inline-start: 0.75rem;
+  pointer-events: none;
+}
+
+.training-slot-icon > svg {
+  --icon-size: min(100cqmin, var(--training-icon-size));
+  box-sizing: border-box;
+  width: var(--icon-size);
+  height: var(--icon-size);
+  border: clamp(2px, calc(var(--icon-size) * 0.035), 5px) solid transparent;
+  border-radius: 22%;
+  background:
+    linear-gradient(#102637, #102637) padding-box,
+    linear-gradient(
+        135deg,
+        #8994a1,
+        #fff 16%,
+        #c3ccd5 30%,
+        #717d8c 47%,
+        #eef4fa 65%,
+        #fff 73%,
+        #8d99a7 90%,
+        #55616e
+      )
+      border-box;
+  box-shadow:
+    inset 0 1px 2px #101b2cba,
+    inset 0 -1px 1px #fff9,
+    0 1px 2px #00151080;
+}
+
+@container drill-icon (width < 2.5rem) {
+  .training-slot-icon > svg {
+    display: none;
+  }
+}
+
+/* The weekday heading and its slots are already adjacent in reading order. */
+@container (width < 50rem) {
+  .training-week {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    gap: 0.5rem;
+    border: 0;
+    background: transparent;
+  }
+
+  .training-day {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1px;
+    border: 1px solid var(--color-slate-600);
+    background: var(--color-slate-600);
+  }
+
+  .training-day > * {
+    grid-area: auto !important;
+  }
+
+  .training-merged-count {
+    display: none;
+  }
+  .training-stacked-count,
+  .training-continuation {
+    display: block;
+  }
+
+  .training-details {
+    align-content: start;
+    /* Reserve the icon's minimum width and gap when days stack. */
+    grid-template-columns: fit-content(calc(100% - 3.25rem)) minmax(0, 1fr) !important;
+  }
+}
+
+/* Experimental occupancy treatment. Inset edges leave track sizes unchanged. */
+.training-booking {
+  --rim: var(--color-blue-400);
+  background-color: #065f46;
+  box-shadow:
+    inset 0 0 0 1px var(--rim),
+    inset 3px 3px 0 color-mix(in srgb, var(--rim), white 30%),
+    inset -3px -3px 0 color-mix(in srgb, var(--rim), black 32%);
+}
+
+.training-booking[data-fill="empty"] {
+  --rim: var(--color-amber-400);
+}
+
+.training-booking[data-fill="full"] {
+  --rim: var(--color-green-400);
+}
+
+/* Keep the click target and remove button in place while the settled
+   artwork disappears. An empty lane previews all of today's lanes too. */
+.training-released > [data-release-target] {
+  position: absolute;
+  inset: 0;
+  box-shadow: inset 0 0 0 1px var(--color-blue-950);
+}
+.training-released:has(.bg-slate-900) {
+  background-color: var(--color-slate-900);
+}
+.training-released:has(.bg-slate-950) {
+  background-color: var(--color-slate-950);
+}
+.training-released > [data-release-target]:not(:hover) {
+  background-color: transparent;
+}
+.training-released > .training-booking {
+  pointer-events: none;
+  opacity: 0.35;
+}
+.training-released .training-lane-number {
+  display: none;
+}
+@media (hover: hover) {
+  .training-day:has([data-release-target]:hover, .training-released:hover) {
+    & .training-released > .training-booking {
+      visibility: hidden;
+    }
+    & .training-lane-number {
+      display: block;
+    }
+    & .training-released > [data-release-target] {
+      box-shadow: none;
+    }
+  }
+}
+
+/* Experimental glass drawer and raised drill controls. */
+.training-drawer {
+  --glass-opacity: 60%;
+  border-color: #e0f2fe55;
+  box-shadow:
+    inset 1px 1px 0 #ffffff24,
+    -12px 0 48px #02061766;
+}
+
+/* Keep the drawer blur separate so the pinned row can blur scrolling drill names. */
+.training-drawer::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  backdrop-filter: blur(18px) saturate(145%);
+}
+
+/* Adjacent surfaces avoid stacking two translucent layers over the schedule. */
+.training-drawer-header {
+  background: linear-gradient(
+    145deg,
+    rgb(47 60 79 / var(--glass-opacity)),
+    rgb(8 20 40 / var(--glass-opacity))
+  );
+}
+
+.training-drill-list {
+  background: rgb(12 33 56 / var(--glass-opacity));
+}
+
+.training-capacity {
+  background: rgb(12 26 48 / var(--glass-opacity));
+  backdrop-filter: blur(12px);
+}
+
+.training-drill-button {
+  background: linear-gradient(
+    rgb(32 75 110 / var(--glass-opacity)),
+    rgb(16 52 89 / var(--glass-opacity)) 52%,
+    rgb(8 47 73 / var(--glass-opacity))
+  );
+  box-shadow:
+    inset 0 1px 0 #ffffff40,
+    0 3px 0 #061a30,
+    0 5px 8px #02061740;
+}
+
+.training-drill-button:enabled:is(:hover, :focus-visible) {
+  background: rgb(16 87 136 / var(--glass-opacity));
+  border-color: var(--color-sky-200);
+}
+
+.training-drill-button:enabled:active {
+  transform: translateY(2px);
+  box-shadow: inset 0 2px 4px #02061766;
+}
+
+.training-player-list {
+  --position-width: max-content;
+}
+
+.training-player {
+  background: #0f172a;
+}
+
+.training-player:nth-child(even) {
+  background: #1e293b;
+}
+
+.training-player:has(input:enabled):hover {
+  box-shadow: inset 0 0 0 1px #bae6fd;
+}
+
+.training-identity {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4ch var(--position-width);
+  gap: 0.5rem;
+}
+
+.training-position,
+.training-code {
+  display: inline-block;
+  width: max-content;
+}
+
+.training-code,
+[data-short-positions] .training-position {
+  position: absolute;
+  visibility: hidden;
+}
+
+[data-short-positions] .training-code {
+  position: static;
+  visibility: visible;
+}

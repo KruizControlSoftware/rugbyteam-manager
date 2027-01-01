@@ -1381,7 +1381,7 @@ async function rollSeason(currentSeasonMonth: string, now: Date, run: MonthlyRun
       (nextToken) =>
         client.models.DailySettlement.listDailySettlementsByManagerAndStatus({
           managerProfileId: profileId,
-          status: "planned",
+          status: { eq: "planned" },
           nextToken,
         }),
       (settlement) =>
@@ -1397,7 +1397,7 @@ async function rollSeason(currentSeasonMonth: string, now: Date, run: MonthlyRun
       (nextToken) =>
         client.models.WeeklyCycleRun.listWeeklyCycleRunsByManagerAndStatus({
           managerProfileId: profileId,
-          status: "planned",
+          status: { eq: "planned" },
           nextToken,
         }),
       (weekly) =>

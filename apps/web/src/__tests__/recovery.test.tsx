@@ -202,3 +202,11 @@ test("route and component reloads always use the shared recovery control", () =>
   );
   expect(direct).toEqual(["../components/RecoveryDialog.tsx"]);
 });
+
+test("recovery immediately signals a pending retry", () => {
+  const html = renderToStaticMarkup(
+    <RecoveryDialog sync="connection" onRetry={vi.fn()} retrying />,
+  );
+  expect(html).toContain('aria-busy="true"');
+  expect(html).toContain("Retrying…");
+});

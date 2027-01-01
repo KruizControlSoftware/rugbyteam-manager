@@ -131,7 +131,7 @@ export function OpponentLineupPlayer({ player }: { player: TeamPreview["lineup"]
     <PlayerTooltip player={preview}>
       <button
         type="button"
-        className={`${classes} hover:border-slate-600 focus-visible:outline-sky-300`}
+        className={`${classes} font-sans hover:border-slate-600 focus-visible:outline-sky-300`}
       >
         {content}
       </button>
@@ -543,6 +543,7 @@ export function MatchOpponentFlow({
     setError(null);
     return run({
       key: "claim",
+      confirmation: mode === "challenge" ? "Confirming Challenge" : "Starting friendly match",
       policy: "reload",
       async write(current) {
         // Recheck opponent availability immediately before starting because an
@@ -789,9 +790,9 @@ export function MatchOpponentFlow({
                         disabled={loadingRanking !== null}
                         onClick={() => void selectTeam(team)}
                       >
-                        <span className="truncate font-medium">{team.teamName}</span>
+                        <span className="font-list truncate font-medium">{team.teamName}</span>
                         {loadingRanking === team.ranking ? (
-                          <span className="text-xs text-slate-400">Loading…</span>
+                          <span className="font-sans text-xs text-slate-400">Loading…</span>
                         ) : (
                           <span aria-hidden="true" className="text-slate-500">
                             ›

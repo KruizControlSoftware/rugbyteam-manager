@@ -10,6 +10,7 @@ import {
   TRAINING_ELIGIBILITY_LABELS,
   TrainingEligibilitySchema,
   TrainingLevelSchema,
+  tacticalUnitNames,
   TrainingOptionInputSchema,
 } from "@rugbyteam-manager/schemas";
 import type {
@@ -17,6 +18,7 @@ import type {
   TeamTrainingBenefit,
   TrainingEligibility,
   TrainingLevel,
+  TacticalUnit,
   TrainingOption,
 } from "@rugbyteam-manager/schemas";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
@@ -89,6 +91,7 @@ export function TrainingOptionManager({
   const [description, setDescription] = useState("");
   const [level, setLevel] = useState<TrainingLevel>("Team");
   const [eligible, setEligible] = useState<TrainingEligibility>("active");
+  const [tacticalUnits, setTacticalUnits] = useState<Array<TacticalUnit>>(["All"]);
   const [maxParticipants, setMaxParticipants] = useState(25);
   const [durationDays, setDurationDays] = useState(1);
   const [trainingLanes, setTrainingLanes] = useState(1);
@@ -116,6 +119,7 @@ export function TrainingOptionManager({
     setDescription("");
     setLevel("Team");
     setEligible("active");
+    setTacticalUnits(["All"]);
     setMaxParticipants(25);
     setDurationDays(1);
     setTrainingLanes(1);
@@ -133,6 +137,7 @@ export function TrainingOptionManager({
     setDescription(opt.description);
     setLevel(opt.level);
     setEligible(opt.eligible);
+    setTacticalUnits(opt.tacticalUnits ?? ["All"]);
     setMaxParticipants(opt.maxParticipants);
     setDurationDays(opt.durationDays);
     setTrainingLanes(opt.trainingLanes);
@@ -157,6 +162,7 @@ export function TrainingOptionManager({
 
     return training.run({
       key: "seed",
+      confirmation: "Adding default drills",
       policy: "reload",
       async write(active) {
         const client = await loadAmplifyDataClient();
@@ -172,6 +178,7 @@ export function TrainingOptionManager({
               description: drill.description,
               level: drill.level,
               eligible: drill.eligible,
+              tacticalUnits: drill.tacticalUnits ?? ["All"],
               maxParticipants: drill.maxParticipants,
               durationDays: drill.durationDays,
               trainingLanes: drill.trainingLanes,
@@ -204,6 +211,7 @@ export function TrainingOptionManager({
     description,
     level,
     eligible,
+    tacticalUnits,
     maxParticipants,
     durationDays,
     trainingLanes,
@@ -226,6 +234,7 @@ export function TrainingOptionManager({
     }
     return training.run({
       key: "option",
+      confirmation: "Saving training drill",
       policy: "reload",
       async write(active) {
         const client = await loadAmplifyDataClient();
@@ -238,6 +247,7 @@ export function TrainingOptionManager({
           description: parsed.data.description,
           level: parsed.data.level,
           eligible: parsed.data.eligible,
+          tacticalUnits,
           maxParticipants: parsed.data.maxParticipants,
           durationDays: parsed.data.durationDays,
           trainingLanes: parsed.data.trainingLanes,
@@ -329,12 +339,12 @@ export function TrainingOptionManager({
                   <div>
                     <div className="flex items-start justify-between gap-2">
                       <h3 className="text-sm font-bold text-slate-100">{opt.name}</h3>
-                      <span className="shrink-0 rounded bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                      <span className="shrink-0 rounded bg-slate-800 px-2 py-0.5 text-3xs font-semibold text-sky-300">
                         {opt.level}
                       </span>
                     </div>
 
-                    <div className="mt-3 flex flex-wrap gap-1.5 text-[11px] text-slate-300">
+                    <div className="mt-3 flex flex-wrap gap-1.5 text-2xs text-slate-300">
                       <span className="rounded border border-slate-800 bg-slate-900 px-2 py-0.5">
                         {opt.durationDays}d
                       </span>
@@ -342,7 +352,8 @@ export function TrainingOptionManager({
                         {opt.trainingLanes} lane{opt.trainingLanes > 1 ? "s" : ""}
                       </span>
                       <span className="rounded border border-slate-800 bg-slate-900 px-2 py-0.5">
-                        Max {opt.maxParticipants} ({TRAINING_ELIGIBILITY_LABELS[opt.eligible]})
+                        Max {opt.maxParticipants} ({TRAINING_ELIGIBILITY_LABELS[opt.eligible]}) ·{" "}
+                        {opt.tacticalUnits?.join(", ") ?? "All"}
                       </span>
                     </div>
 
@@ -356,13 +367,15 @@ export function TrainingOptionManager({
                         </button>
                       </TooltipTrigger>
                       <TooltipContent className="max-h-72 max-w-sm overflow-y-auto space-y-2 border-slate-700 bg-slate-950 p-3 text-xs text-slate-200">
-                        <p className="leading-relaxed text-slate-300">{opt.description}</p>
+                        <p className="font-tooltip-description leading-relaxed text-slate-300">
+                          {opt.description}
+                        </p>
                         {teamEntries.length > 0 && (
                           <div className="flex flex-wrap gap-1">
                             {teamEntries.map(([k, v]) => (
                               <span
                                 key={k}
-                                className="rounded bg-emerald-950/80 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300"
+                                className="rounded bg-emerald-950/80 px-1.5 py-0.5 text-3xs font-medium text-emerald-300"
                               >
                                 {k}: +{v}
                               </span>
@@ -375,7 +388,7 @@ export function TrainingOptionManager({
                             {playerEntries.map(([k, v]) => (
                               <span
                                 key={k}
-                                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                className={`rounded px-1.5 py-0.5 text-3xs ${k === "energyCost" ? "font-bold" : "font-medium"} ${
                                   k === "energyCost"
                                     ? "bg-rose-950/80 text-rose-300"
                                     : v < 0
@@ -505,6 +518,27 @@ export function TrainingOptionManager({
               </ValidatedField>
             </div>
 
+            <fieldset>
+              <legend className="mb-1 text-sm font-medium">Tactical units</legend>
+              <div className="flex flex-wrap gap-x-4 gap-y-2">
+                {tacticalUnitNames.map((unit) => (
+                  <label key={unit} className="flex items-center gap-1 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={tacticalUnits.includes(unit)}
+                      aria-description="Players in any selected unit can join this drill. All removes position restrictions."
+                      onChange={(event) => {
+                        const next = event.target.checked
+                          ? [...tacticalUnits.filter((item) => item !== "All"), unit]
+                          : tacticalUnits.filter((item) => item !== unit);
+                        setTacticalUnits(unit === "All" || !next.length ? ["All"] : next);
+                      }}
+                    />
+                    {unit}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
             <div className="grid gap-4 sm:grid-cols-4">
               <div className="space-y-1.5">
                 <Label htmlFor="drill-eligible">Eligible Squad</Label>
@@ -576,7 +610,7 @@ export function TrainingOptionManager({
 
             {/* Team Chemistry Benefits (Optional 1-10) */}
             <div className="space-y-2 rounded-lg border border-slate-800 bg-card-deep p-3">
-              <div className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
+              <div className="font-name text-xs font-semibold uppercase tracking-wider text-emerald-400">
                 Team Chemistry Benefits (Optional 1–10)
               </div>
               <div className="grid gap-3 sm:grid-cols-3">
@@ -612,8 +646,8 @@ export function TrainingOptionManager({
             {/* Player Attribute Benefits */}
             <div className="space-y-3 rounded-lg border border-slate-800 bg-card-deep p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-semibold uppercase tracking-wider text-amber-400">
-                  Player Benefits & Energy Cost (Optional)
+                <div className="font-name text-xs font-semibold uppercase tracking-wider text-amber-400">
+                  Player Benefits & <strong className="font-bold">Energy Cost</strong> (Optional)
                 </div>
 
                 <div className="flex items-center gap-4 text-xs">
@@ -652,7 +686,10 @@ export function TrainingOptionManager({
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {NUMERIC_PLAYER_BENEFIT_KEYS.map(({ key, label, max }) => (
                   <div key={key} className="space-y-1">
-                    <Label htmlFor={`playerBenefit-${key}`} className="text-[11px] text-slate-300">
+                    <Label
+                      htmlFor={`playerBenefit-${key}`}
+                      className={`text-2xs text-slate-300 ${key === "energyCost" ? "font-bold" : ""}`}
+                    >
                       {label}
                     </Label>
                     <ValidatedField message={fieldError(`playerBenefit.${key}`)} attempt={attempt}>
@@ -670,7 +707,7 @@ export function TrainingOptionManager({
                             [key]: val !== 0 ? val : undefined,
                           }));
                         }}
-                        className="h-8 text-xs"
+                        className={`h-8 text-xs ${key === "energyCost" ? "font-bold" : ""}`}
                       />
                     </ValidatedField>
                   </div>

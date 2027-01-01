@@ -13,14 +13,19 @@ const views = import.meta.glob<string>(["../routes/**/*.tsx", "../components/**/
 });
 
 test("hover hints use the shared delay and avoid browser-controlled title tooltips", () => {
-  expect(DEFAULT_TOOLTIP_DELAY).toBe(1200);
+  expect(DEFAULT_TOOLTIP_DELAY).toBe(1500);
   const overrides = Object.keys(views).filter((path) => /\bdelayDuration=\{\d/.test(views[path]));
   expect(overrides).toEqual([]);
   // Interactive previews use popovers and do not inherit TooltipProvider's delay.
   const previews = views["../components/SquadPlayerAttributes.tsx"];
-  for (const handler of previews.matchAll(
-    /onPointer(?:Enter|Over)=\{\(event\) => \{([\s\S]*?)\}\}/g,
-  )) {
+  const icon = previews.match(
+    /<Popover\.Trigger\s+aria-label="Attribute legend"[\s\S]*?onPointerEnter=\{\(event\) => \{([\s\S]*?)}}/,
+  );
+  expect(icon?.[1]).toContain("showLegend(true);");
+  expect(previews).toContain("showLegend(true, false, legend.open ? 0 : DEFAULT_TOOLTIP_DELAY)");
+  for (const handler of previews
+    .replace(icon?.[0] ?? "", "")
+    .matchAll(/onPointer(?:Enter|Over)=\{\(event\) => \{([\s\S]*?)}}/g)) {
     expect(handler[1]).toContain("DEFAULT_TOOLTIP_DELAY");
   }
   const nativeHints = Object.keys(views).filter((path) =>
@@ -56,6 +61,7 @@ test("app menus start collapsed and expose their state to keyboard users", () =>
 
 test.each([
   ["account", "Account"],
+  ["preferences", "Preferences"],
   ["messages", "Message Center"],
   ["wiki", "Wiki"],
   ["support", "Support"],
@@ -97,4 +103,11 @@ test("scrollable list tables use the shared container that pins their first colu
       /<[^>]*\boverflow-(?:x-)?(?:auto|scroll)\b[^>]*>\s*<table\b/.test(views[path]),
   );
   expect(unpinned).toEqual([]);
+});
+
+test("switching between squad and planning remounts each tab bar on its own first panel", () => {
+  const route = views["../routes/_authenticated/index.tsx"];
+  expect(route).toContain('<Tabs key="squad" defaultValue="players">');
+  expect(route).toContain('<Tabs key="planning" defaultValue="lineup">');
+  expect(route).toContain('useState("results")');
 });

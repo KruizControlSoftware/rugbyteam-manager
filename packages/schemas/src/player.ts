@@ -975,12 +975,12 @@ export type PlayerQualityInput = Pick<
 
 // The current field role takes precedence, including for custom players.
 // Off the pitch, revert to the original template or equal weights for custom players.
-const qualityWeights = [0, 1, 2, 5] as const;
-export function calculatePlayerQuality(
-  source: PlayerQualityInput | { attributes: PlayerQualityInput; lineupSlot: number | null },
-  lineupSlot = source.lineupSlot,
-): number {
-  const player = "attributes" in source ? source.attributes : source;
+const qualityWeights = [0, 1, 3, 6] as const;
+function qualityTotals(
+  player: PlayerQualityInput,
+  lineupSlot: PlayerQualityInput["lineupSlot"],
+  before?: PlayerQualityInput,
+) {
   const position = player.templateApplied === false ? null : player.templatePosition;
   const template =
     STARTING_POSITIONS.find((item) => item.number === lineupSlot) ??
@@ -990,10 +990,28 @@ export function calculatePlayerQuality(
   let weights = 0;
   for (const key of PRIORITY_ATTRIBUTE_KEYS) {
     const weight = qualityWeights[priorities?.[key] ?? 1];
-    total += player[key] * weight;
+    total += (player[key] - (before?.[key] ?? 0)) * weight;
     weights += weight;
   }
+  return { total, weights };
+}
+
+export function calculatePlayerQuality(
+  source: PlayerQualityInput | { attributes: PlayerQualityInput; lineupSlot: number | null },
+  lineupSlot = source.lineupSlot,
+): number {
+  const player = "attributes" in source ? source.attributes : source;
+  const { total, weights } = qualityTotals(player, lineupSlot);
   return weights ? Math.round(total / weights) : 0;
+}
+
+// Weight the actual attribute changes, then round only once to hundredths.
+export function calculatePlayerQualityGain(before: PlayerQualityInput, after: PlayerQualityInput) {
+  const { total, weights } = qualityTotals(after, before.lineupSlot, before);
+  // Two percentage modifiers can yield four fractional digits. Convert
+  // to ten-thousandths before rounding ties (e.g. 0.145) to 0.15.
+  const scaled = Math.round(total * 10_000);
+  return weights ? Math.round(scaled / (weights * 100)) / 100 : 0;
 }
 
 // --- 5. Player Creation Schema (Validates Status, Age Range & Scaled Pool) ---

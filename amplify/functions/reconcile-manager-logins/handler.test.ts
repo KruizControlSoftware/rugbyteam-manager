@@ -7,6 +7,7 @@ import type {
 } from "@aws-sdk/client-cognito-identity-provider";
 import type { UpdateItemCommand } from "@aws-sdk/client-dynamodb";
 import { handler } from "./handler";
+import { aliasScanAttributes, aliasScanFields, managerAliasPartitionKey } from "./fields";
 import { orphanDeletionDate } from "../shared/missing-login";
 import { valueOf } from "../shared/onboarding-store";
 import type { Row } from "../shared/onboarding-store";
@@ -87,6 +88,12 @@ test.each([
   ["2026-11-28T00:00:00.000Z", "2026-12-01"],
 ])("season boundary with a strict 72-hour UTC grace period at %s", (start, due) => {
   expect(orphanDeletionDate(new Date(start))).toBe(due);
+});
+
+test("the alias scan allows the partition key but requests only the club ID", () => {
+  expect(managerAliasPartitionKey).toBe("id");
+  expect(aliasScanAttributes).toEqual(["id", "managerProfileId"]);
+  expect(aliasScanFields).toEqual(["managerProfileId"]);
 });
 
 test("finish the directory before checking missing registrations, including disabled logins", async () => {

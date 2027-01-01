@@ -1,9 +1,12 @@
+import { trainingWeekOutdated } from "@rugbyteam-manager/schemas";
+import type { TrainingScheduleEntry } from "@rugbyteam-manager/schemas";
 import { dayStart } from "./use-day-start";
 
 export type DashboardSnapshot = { loadedAt: number; currentWeek: number; profile: Progress };
 type Progress = {
   createdAt: string;
   lastProcessedGmtDate?: string | null;
+  lastDecayCheckedGmtDate?: string | null;
   lastMonthlyRolloverMonth?: string | null;
   lastTrainingWeekStart?: string | null;
   currentWeek?: number | null;
@@ -18,22 +21,33 @@ const checks = [5, 15, 30, 60, 120, 240, 480, 900, 1800, 3600];
 
 // A freshly opened tab has no Sunday week number to compare against. Only
 // the weekly transaction advances this date, even if kick-off changed earlier.
-export function trainingWeekStatus(profile: Progress, at: number) {
+export function trainingWeekStatus(
+  profile: Progress,
+  at: number,
+  entries?: ReadonlyArray<Pick<TrainingScheduleEntry, "updatedAt">>,
+) {
   const now = new Date(at);
   const date = now.toISOString().slice(0, 10);
-  if (
-    now.getUTCDay() !== 1 ||
-    profile.deletionDate ||
-    profile.createdAt.slice(0, 10) >= date ||
-    profile.lastTrainingWeekStart === date
-  ) {
+  if (profile.deletionDate || profile.createdAt.slice(0, 10) >= date) {
+    return "ready";
+  }
+  const outdated = trainingWeekOutdated(
+    now,
+    profile.lastTrainingWeekStart,
+    profile.lastProcessedGmtDate,
+    entries,
+  );
+  if (now.getUTCDay() !== 1) {
+    return outdated ? "delayed" : "ready";
+  }
+  if (profile.lastTrainingWeekStart === date) {
     return "ready";
   }
   if (at < dayStart("GMT", 0, at) + limit) {
     return "pending";
   }
   // An older registration may only have finished onboarding after the job.
-  return profile.lastTrainingWeekStart || profile.lastProcessedGmtDate ? "delayed" : "ready";
+  return outdated || profile.lastProcessedGmtDate ? "delayed" : "ready";
 }
 
 function nextCheck(now: number) {
@@ -83,6 +97,9 @@ export function createDashboardRollover(initial: DashboardSnapshot, request: () 
     const noHistory = day === today && !profile.lastProcessedGmtDate;
     return (
       (newMonth || noHistory || (profile.lastProcessedGmtDate ?? "") >= previousDay) &&
+      (noHistory ||
+        profile.lastDecayCheckedGmtDate === undefined ||
+        (profile.lastDecayCheckedGmtDate ?? "") >= previousDay) &&
       (!monthChanged || profile.lastMonthlyRolloverMonth === month) &&
       trainingWeekStatus(profile, at) === "ready" &&
       (!profile.preferredMatchTimeEffectiveDateGmt ||
@@ -142,7 +159,9 @@ export function rolloverIssues(profile: Progress, at: Date) {
       check &&
       yesterday.startsWith(month) &&
       profile.lastProcessedGmtDate &&
-      profile.lastProcessedGmtDate < yesterday,
+      (profile.lastProcessedGmtDate < yesterday ||
+        (profile.lastDecayCheckedGmtDate !== undefined &&
+          (profile.lastDecayCheckedGmtDate ?? "") < yesterday)),
     ),
     weekly: Boolean(check && trainingWeekStatus(profile, at.getTime()) === "delayed"),
     monthly: Boolean(

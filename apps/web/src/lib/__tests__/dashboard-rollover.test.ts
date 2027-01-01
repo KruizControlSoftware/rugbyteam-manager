@@ -209,6 +209,20 @@ test("a delayed Monday job stops automatic checks without presenting last week's
   d.close();
 });
 
+test("yesterday's ready planner cannot become the new week without rollover", () => {
+  const profile = { createdAt: "2026-12-01", ...previousWeek };
+  expect(trainingWeekStatus(profile, Date.parse("2026-12-27T23:59:59Z"))).toBe("ready");
+  expect(trainingWeekStatus(profile, Date.parse("2026-12-28T00:00:00Z"))).toBe("pending");
+  const tuesday = Date.parse("2026-12-29T00:00:00Z");
+  expect(trainingWeekStatus(profile, tuesday)).toBe("delayed");
+  expect(trainingWeekStatus({ ...profile, lastTrainingWeekStart: monday }, tuesday)).toBe("ready");
+  const firstWeek = { createdAt: "2026-12-25" };
+  expect(trainingWeekStatus(firstWeek, tuesday)).toBe("ready");
+  expect(trainingWeekStatus(firstWeek, tuesday, [{ updatedAt: "2026-12-26T14:00:00Z" }])).toBe(
+    "delayed",
+  );
+});
+
 test("a completed training date is sufficient even when a recovered job kept the week number", async () => {
   const d = dashboard(monday, "00:03:00", previousWeek);
   d.profile.lastTrainingWeekStart = monday;
@@ -362,4 +376,13 @@ test("closing the dashboard clears the midnight clock and any deferred refresh",
   expect(vi.getTimerCount()).toBe(0);
   await d.tick(86_400_000);
   expect(d.read).toHaveBeenCalledTimes(1);
+});
+
+test("midnight refresh waits for player losses after an early training settlement", async () => {
+  const d = dashboard("2026-12-29", "23:59:59", { lastDecayCheckedGmtDate: "2026-12-28" });
+  await d.tick(16_200);
+  expect(d.load).not.toHaveBeenCalled();
+  d.profile.lastDecayCheckedGmtDate = "2026-12-29";
+  await d.tick(15_000);
+  expect(d.show).toHaveBeenCalledTimes(1);
 });

@@ -101,7 +101,7 @@ export function DashboardResults({
         aria-label="Played matches"
       >
         <colgroup>
-          <col className="w-[28%] @xs:w-[5.5rem] @sm:w-36" />
+          <col className="w-[28%] @xs:w-[5.5rem] @sm:w-40" />
           <col className="w-[13%] @xs:w-11 @sm:w-14" />
           <col />
           <col className="w-[23%] @xs:w-[4.75rem] @sm:w-[5.75rem]" />
@@ -166,7 +166,7 @@ export function DashboardResults({
             })}
           </tr>
         </thead>
-        <tbody>
+        <tbody className={results.length ? "font-list striped-rows" : undefined}>
           {results.map((match) => (
             <DashboardMatchResult
               key={match.id}

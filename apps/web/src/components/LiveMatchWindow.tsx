@@ -143,7 +143,7 @@ function MatchKitSwatches({
   return (
     <div
       aria-label={`${teamName} kit colors`}
-      className={`mt-1 flex items-center gap-2 text-[9px] text-slate-400 ${align === "right" ? "justify-end" : "justify-start"}`}
+      className={`mt-1 flex items-center gap-2 text-[0.5625rem] text-slate-400 ${align === "right" ? "justify-end" : "justify-start"}`}
     >
       <span className="inline-flex items-center gap-1">
         Jersey
@@ -345,6 +345,11 @@ function MatchSession({
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [commandError, setCommandError] = useState<string | null>(null);
   const [reconnectNonce, setReconnectNonce] = useState(0);
+  const [checkingTactics, setCheckingTactics] = useState(false);
+  function recheckTactics() {
+    setCheckingTactics(true);
+    setReconnectNonce((value) => value + 1);
+  }
   const [settings, setSettings] = useState<Array<SavedTactic>>([]);
   const [pending, setPending] = useState<TacticId>();
   const [tacticsReady, setTacticsReady] = useState(false);
@@ -461,9 +466,7 @@ function MatchSession({
   );
   const showTacticFailure = useEffectEvent(() => {
     if (isModalOpen) {
-      recover(new Error("Could not reconnect to the tactical settings."), () =>
-        setReconnectNonce((value) => value + 1),
-      );
+      recover(new Error("Could not reconnect to the tactical settings."), recheckTactics);
     }
   });
   useEffect(() => {
@@ -574,7 +577,13 @@ function MatchSession({
       stopListening = onMatchReconnect(readSession.current);
       await refresh();
     }
-    void connect().catch(interrupted);
+    void connect()
+      .catch(interrupted)
+      .finally(() => {
+        if (!disposed) {
+          setCheckingTactics(false);
+        }
+      });
     return () => {
       disposed = true;
       readSession.current = null;
@@ -706,7 +715,7 @@ function MatchSession({
       // Retry reads the outcome of the original request. Never resend a toggle.
       onInstructionIssue?.(true);
       setTacticsReady(false);
-      if (!recover(error, () => setReconnectNonce((value) => value + 1))) {
+      if (!recover(error, recheckTactics)) {
         setCommandError(error instanceof Error ? error.message : "Could not save this tactic.");
         readSession.current?.();
       }
@@ -743,7 +752,7 @@ function MatchSession({
               <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-slate-800 bg-slate-950 px-3 py-2.5 sm:flex-nowrap sm:px-5 sm:py-3">
                 <div className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap sm:gap-3">
                   <span className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-400" />
-                  <h2 className="text-sm font-bold uppercase tracking-wider text-white">
+                  <h2 className="font-heading text-sm font-bold uppercase tracking-wider text-white">
                     live match window
                   </h2>
                   <span className="text-xs text-slate-400">
@@ -790,7 +799,7 @@ function MatchSession({
                     {/* Scoreboard & Clock */}
                     <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 rounded-xl border border-slate-800 bg-card px-2 py-2.5 sm:px-4">
                       <div className="min-w-0 flex-1">
-                        <p className="text-[11px] uppercase tracking-wider text-slate-400">
+                        <p className="text-2xs uppercase tracking-wider text-slate-400">
                           Home{candidateMatch.homeIsBot && <BotAvatar />}
                         </p>
                         <p className="truncate text-sm font-bold text-white">
@@ -811,7 +820,7 @@ function MatchSession({
                           <div className="font-mono text-sm font-bold text-amber-400">
                             {clock.time}
                           </div>
-                          <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                          <div className="text-3xs uppercase tracking-wider text-slate-400">
                             {clock.label}
                           </div>
                         </div>
@@ -821,7 +830,7 @@ function MatchSession({
                       </div>
 
                       <div className="min-w-0 flex-1 text-right">
-                        <p className="text-[11px] uppercase tracking-wider text-slate-400">
+                        <p className="text-2xs uppercase tracking-wider text-slate-400">
                           Away{candidateMatch.awayIsBot && <BotAvatar />}
                         </p>
                         <p className="truncate text-sm font-bold text-white">
@@ -940,13 +949,19 @@ function MatchSession({
                         Tactical Remote Control
                       </h3>
                       <span className="text-xs tabular-nums text-sky-200" role="status">
-                        {isMatchFinished
-                          ? "Full time"
-                          : secondsLeft
-                            ? `Next instruction in ${secondsLeft}s`
-                            : pending
-                              ? "Sending instruction…"
-                              : "Hover over a switch for tactical details"}
+                        {isMatchFinished ? (
+                          "Full time"
+                        ) : pending || checkingTactics ? (
+                          <strong className="text-amber-300">
+                            {pending
+                              ? "Waiting for server confirmation…"
+                              : "Checking saved tactics with the server…"}
+                          </strong>
+                        ) : secondsLeft ? (
+                          `Next instruction in ${secondsLeft}s`
+                        ) : (
+                          "Hover over a switch for tactical details"
+                        )}
                       </span>
                     </div>
 
@@ -963,10 +978,10 @@ function MatchSession({
                               }`}
                             >
                               <div className="pr-3">
-                                <p className="text-[10px] uppercase tracking-wider text-slate-400">
+                                <p className="font-name text-[length:calc(var(--text-3xs)+var(--name-size-increase,0rem))] uppercase tracking-wider text-slate-400">
                                   {instr.category}
                                 </p>
-                                <p className="text-xs font-semibold text-slate-100">
+                                <p className="font-button text-xs font-semibold text-slate-100">
                                   {instr.label}
                                 </p>
                               </div>

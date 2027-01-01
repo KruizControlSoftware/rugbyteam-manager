@@ -4,6 +4,48 @@ A starter for creating a Vite+ monorepo.
 
 ## Development
 
+### Dependency security updates
+
+Use Vite+ 1.12.0 or later for the global launcher. Check the launcher and
+workspace versions with `vp --version`. Keep the `vite` alias in
+`pnpm-workspace.yaml` aligned with the core version used by `vite-plus`.
+
+The workspace overrides cover older transitive requests in Amplify, the web
+build and developer tools. Check whether each override is still needed when
+upgrading the parent package. Update GraphQL Tools schema and utilities
+together. The older schema package can fail during model generation even
+when the dependency audit is clean.
+
+Keep the workspace and Amplify deployer on `tsx` 4.23.16 or later for the
+private transform cache fix (CVE-2026-160213). The deployer pins an older
+release, so the scoped override uses the workspace catalogue until that
+pin changes. Its compatibility test loads TypeScript with the deployer's
+own loader.
+
+Keep the Amplify model and form generators on compatible releases of the
+AppSync model generation plugin. The four Amplify overrides select
+OpenTelemetry API 1.9.0 within their supported ranges while the tracing
+SDK requires a version below 1.10. Recheck those pins when Amplify updates
+its tracing SDK.
+
+Amplify's React form generator probes `localStorage` on Node through
+TypeScript VFS during CLI startup and through Prettier's TypeScript parser
+when formatting forms. Keep the two scoped overrides until the generator
+uses fixed releases. Check startup with `pnpm exec ampx --version` and
+`pnpm exec ampx sandbox --help`. The compatibility tests also exercise
+form formatting and declaration generation.
+
+The `fetch-blob` patch uses Node's built-in `DOMException` when a file changes
+during a read. Remove the patch and its matching dependency override together
+when the upstream package drops the polyfill.
+
+Run `pnpm audit deprecations` and `pnpm peers check` after dependency updates.
+Run `vp test amplify/dependency-compatibility.test.mjs` to check model, query
+and type generation, tracing, file reads, stack validation and file matching.
+Include a full build and review generated function bundles when changing
+Amplify tooling. Amplify's platform code can bring a separate copy of Zod
+into those bundles.
+
 ### Frankfurt sandbox
 
 With deployment approval and the intended AWS project selected on the default profile, run
@@ -118,6 +160,38 @@ vp run -r build
 ```bash
 vp run dev
 ```
+
+## Training settlement and the rolling week
+
+Signing in on a training day at or after 16:00 GMT asks the server to settle
+the authenticated club’s training. Existing match triggers share the same daily
+journal. A club can still start a match after signing in, so the server defers
+any match-dependent rest bonus until it can check the closed day.
+
+At midnight GMT, past days stay on their original dates and remain read-only
+until the club's processing date and every affected drill confirm progress.
+The planner then shows next week's dates and edits only the repeats. A stale
+request cannot change a past booking, even during a delayed rollover. The
+weekly checkpoint also prevents last week's drills being treated as upcoming
+bookings on Monday.
+
+The midnight workflow starts with the previous GMT day's training and losses.
+It retries failed pages with the original date. Monthly rollover, weekly
+training, standings and Cup jobs wait for successful completion of all pages.
+If a page still fails after retries, inspect the failed workflow and its queue
+before advancing any dependent job. The separate 23:59 schedule is retired.
+
+After the cutoff and confirmed processing in every lane, released weekdays
+show next week’s dates. Booking into a released column edits only next week.
+An unfinished current drill remains visible on its remaining days. Explicitly
+stopping it can forfeit benefits. The planner uses recorded days to calculate
+partial credit and never charges the same energy twice.
+
+When a new booking displaces an automatic repeat, the planner looks for the
+same set of free lanes from the first clash through the repeat’s final day.
+This includes days still hidden in the rolling view. A move keeps earlier
+days and participants in place. If no such set exists, the planner removes
+the entire repeat from next week. This week’s training continues unchanged.
 
 ## Checking failed match and season jobs
 
@@ -297,6 +371,10 @@ It reads only subject IDs from [Cognito ListUsers](https://docs.aws.amazon.com/c
 and club IDs from the alias reservations. Keep the one-reservation-per-profile
 invariant described above, including during migrations. An incomplete club with
 a profile is covered. Pre-registration drafts retain their normal expiry.
+
+The DynamoDB scan requests only `managerProfileId`. The IAM attribute condition
+must also include the table’s partition key `id`. When checking permissions,
+simulate both attributes together and verify that an unrestricted scan is denied.
 
 An omitted subject is only a candidate. The worker checks the profile owner
 and original subject, then requires an explicit `UserNotFoundException` from

@@ -1,3 +1,4 @@
+import { readTrainingPlan } from "@rugbyteam-manager/schemas";
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import {
   commit,
@@ -35,6 +36,7 @@ export async function beginRoster(club: Club, month: string) {
   if (prior.playersRolledMonth?.S === month) {
     return;
   }
+  const departing = new Set<string>();
   const writes: Array<TransactWriteItem> = [];
   const now = valueOf(new Date().toISOString());
   const managerFields: Row = { playersRolledMonth: valueOf(month), updatedAt: now };
@@ -55,6 +57,7 @@ export async function beginRoster(club: Club, month: string) {
   return {
     expectedCount: prior.playersRolledCount?.N ? Number(prior.playersRolledCount.N) : undefined,
     remove(player: Version) {
+      departing.add(player.id);
       writes.push({ Delete: matchVersion(player) });
       bumpLineup();
     },
@@ -110,6 +113,17 @@ export async function beginRoster(club: Club, month: string) {
         (ids.length !== scheduleIds.size || ids.some((id) => !id.S || !scheduleIds.has(id.S)))
       ) {
         throw new Error("Training bookings changed during rollover.");
+      }
+      const plan = readTrainingPlan(prior.nextTrainingPlan?.S);
+      if (plan && departing.size) {
+        for (const entry of Object.values(plan.changes)) {
+          if (entry && entry.participantIds.some((id) => departing.has(id))) {
+            entry.participantIds = entry.participantIds.filter((id) => !departing.has(id));
+            entry.updatedAt = now.S;
+            managerFields.trainingRevision = valueOf(crypto.randomUUID());
+            managerFields.nextTrainingPlan = valueOf(JSON.stringify(plan));
+          }
+        }
       }
       if (managerFields.trainingRevision) {
         managerFields.trainingScheduleIds = { L: [...scheduleIds].map(valueOf) };

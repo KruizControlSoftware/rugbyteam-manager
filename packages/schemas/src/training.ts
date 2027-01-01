@@ -1,3 +1,12 @@
+import {
+  trainingLosses,
+  trainingPenalty,
+  lossAtDeadlines,
+  teamSkillGain,
+  completedTrainingGain,
+  trainingGain,
+} from "./training-effects.ts";
+import { TacticalUnitsSchema } from "./tactical-units.ts";
 import { z } from "zod";
 import { PLAYER_STATUS_LABELS } from "./player.ts";
 
@@ -55,10 +64,19 @@ export type PlayerTrainingBenefit = z.infer<typeof PlayerTrainingBenefitSchema>;
 
 export const TrainingOptionInputSchema = z
   .object({
-    name: z.string().trim().min(1, "Name is required").max(30, "Max 30 characters"),
+    // Keep the original 31-character built-in name and its stable booking ID.
+    name: z
+      .string()
+      .trim()
+      .min(1, "Name is required")
+      .refine(
+        (name) => name.length <= 30 || name === "In-House Probables vs Possibles",
+        "Max 30 characters",
+      ),
     description: z.string().trim().min(1, "Description is required"),
     level: TrainingLevelSchema.default("Team"),
     eligible: TrainingEligibilitySchema.default("active"),
+    tacticalUnits: TacticalUnitsSchema.optional(),
     maxParticipants: z.number().int().min(1).max(35),
     durationDays: z.number().int().min(1).max(5),
     trainingLanes: z.number().int().min(1).max(3),
@@ -87,15 +105,15 @@ export const TrainingOptionSchema = TrainingOptionInputSchema.and(
 
 export type TrainingOption = z.infer<typeof TrainingOptionSchema>;
 
-export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
-  // 1. Tactical & Set-Piece Drills
+const tacticalDrills: ReadonlyArray<TrainingOptionInput> = [
   {
     name: "8-Pack Scrum Live Machine",
     description:
       "Full forward pack scrum engagement drills focusing on binding, hip height, and synchronized 8-man shove.",
     level: "Group",
     eligible: "active",
-    maxParticipants: 8,
+    tacticalUnits: ["Forwards"],
+    maxParticipants: 16,
     durationDays: 2,
     trainingLanes: 2,
     teamBenefit: {
@@ -115,7 +133,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Hookers, jumpers, and lifters rehearse coded calls, dummy jumps, and rapid ball delivery off the top.",
     level: "Group",
     eligible: "active",
-    maxParticipants: 6,
+    tacticalUnits: ["Forwards"],
+    maxParticipants: 16,
     durationDays: 2,
     trainingLanes: 1,
     teamBenefit: {
@@ -135,7 +154,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Scrum-half and fly-half tempo drills coordinating flat-line screen passes and inside-ball triggers.",
     level: "Group",
     eligible: "active",
-    maxParticipants: 7,
+    tacticalUnits: ["Half-back pairing"],
+    maxParticipants: 6,
     durationDays: 2,
     trainingLanes: 1,
     teamBenefit: {
@@ -155,6 +175,7 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Full-squad defensive spacing, fold-around speed, and inside-out communication under wave attacks.",
     level: "Team",
     eligible: "active",
+    tacticalUnits: ["All"],
     maxParticipants: 25,
     durationDays: 3,
     trainingLanes: 2,
@@ -176,6 +197,7 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "1-3-3-1 forward pod structure linked with wide backline strike plays across 10+ phases.",
     level: "Team",
     eligible: "all",
+    tacticalUnits: ["All"],
     maxParticipants: 35,
     durationDays: 3,
     trainingLanes: 2,
@@ -197,7 +219,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "High-intensity contact pad work practicing low body height, latch-and-drive clearouts, and poach timing.",
     level: "Group",
     eligible: "all",
-    maxParticipants: 12,
+    tacticalUnits: ["Forwards"],
+    maxParticipants: 35,
     durationDays: 1,
     trainingLanes: 1,
     teamBenefit: {},
@@ -215,7 +238,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Rehearsing tap-penalty moves, pick-and-go sequences, and cross-field kick plays inside the opposition 22.",
     level: "Team",
     eligible: "active",
-    maxParticipants: 25,
+    tacticalUnits: ["All"],
+    maxParticipants: 15,
     durationDays: 2,
     trainingLanes: 1,
     teamBenefit: {
@@ -235,7 +259,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Fullback and wingers practice high-ball aerial takes, kick-chase exits, and broken-field counter-attacks.",
     level: "Group",
     eligible: "all",
-    maxParticipants: 6,
+    tacticalUnits: ["Back three"],
+    maxParticipants: 12,
     durationDays: 1,
     trainingLanes: 1,
     teamBenefit: {
@@ -256,7 +281,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Two-man tackle-bag and live shoulder-hit drills building dominant low-chop collision technique.",
     level: "Group",
     eligible: "all",
-    maxParticipants: 14,
+    tacticalUnits: ["All"],
+    maxParticipants: 35,
     durationDays: 2,
     trainingLanes: 1,
     teamBenefit: {
@@ -276,7 +302,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Halfbacks and back-three coordinate spiral exits, 50:22 touch-finders, and contested up-and-under chases.",
     level: "Group",
     eligible: "active",
-    maxParticipants: 8,
+    tacticalUnits: ["Half-back pairing", "Back three"],
+    maxParticipants: 10,
     durationDays: 2,
     trainingLanes: 1,
     teamBenefit: {
@@ -297,7 +324,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Maul body-height wrestling, sandbag carries, and neck-and-core isometric holds for tight-five power.",
     level: "Group",
     eligible: "all",
-    maxParticipants: 10,
+    tacticalUnits: ["Forwards"],
+    maxParticipants: 24,
     durationDays: 2,
     trainingLanes: 1,
     teamBenefit: {
@@ -312,14 +340,16 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       energyCost: 25,
     },
   },
+];
 
-  // 2. Physical Conditioning & Individual Skill Labs
+const physicalDrills: ReadonlyArray<TrainingOptionInput> = [
   {
     name: "Bronco Shuttle Conditioning",
     description:
       "Timed 20m-40m-60m shuttle runs building late-game aerobic recovery and repeat-sprint capacity.",
     level: "Team",
     eligible: "all",
+    tacticalUnits: ["All"],
     maxParticipants: 35,
     durationDays: 2,
     trainingLanes: 1,
@@ -337,7 +367,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Explosive gym cleans, heavy prowler sled drives, and wrestling grip strength for contact dominance.",
     level: "Group",
     eligible: "all",
-    maxParticipants: 15,
+    tacticalUnits: ["Forwards"],
+    maxParticipants: 35,
     durationDays: 2,
     trainingLanes: 1,
     teamBenefit: {},
@@ -354,7 +385,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Plyometric hurdles, late-step deceleration drills, and reactive mirror agility in tight channels.",
     level: "Group",
     eligible: "all",
-    maxParticipants: 15,
+    tacticalUnits: ["All"],
+    maxParticipants: 18,
     durationDays: 1,
     trainingLanes: 1,
     teamBenefit: {},
@@ -368,9 +400,10 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
     name: "Goal & Tactical Kicking Lab",
     description:
       "Dedicated tee place-kicking, spiral touch-finders, and contested box-kick hang-time repetitions.",
-    level: "Individual",
+    level: "Group",
     eligible: "all",
-    maxParticipants: 1,
+    tacticalUnits: ["Half-back pairing", "Back three"],
+    maxParticipants: 6,
     durationDays: 1,
     trainingLanes: 1,
     teamBenefit: {},
@@ -385,9 +418,10 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
     name: "1-on-1 Drift Tackle Tracking",
     description:
       "Open-channel defensive footwork, inside-shoulder tracking, and wrap-and-roll solo tackle completions.",
-    level: "Individual",
+    level: "Group",
     eligible: "all",
-    maxParticipants: 1,
+    tacticalUnits: ["All"],
+    maxParticipants: 16,
     durationDays: 1,
     trainingLanes: 1,
     teamBenefit: {},
@@ -402,9 +436,10 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
     name: "Heavy Hypertrophy & Core Bench",
     description:
       "Structured barbell squat, deadlift, and weighted pull-up hypertrophy block for raw physical power.",
-    level: "Individual",
+    level: "Group",
     eligible: "all",
-    maxParticipants: 1,
+    tacticalUnits: ["All"],
+    maxParticipants: 24,
     durationDays: 2,
     trainingLanes: 1,
     teamBenefit: {},
@@ -420,7 +455,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Fly-half and fullback drills targeting pinpoint cross-field skip kicks, restarts, and clutch drop-goals.",
     level: "Group",
     eligible: "active",
-    maxParticipants: 5,
+    tacticalUnits: ["Half-back pairing", "Back three"],
+    maxParticipants: 15,
     durationDays: 1,
     trainingLanes: 1,
     teamBenefit: {
@@ -433,15 +469,17 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       energyCost: 10,
     },
   },
+];
 
-  // 3. Theoretical Education & Strategic Classroom
+const classroomDrills: ReadonlyArray<TrainingOptionInput> = [
   {
     name: "1-on-1 Video & Tactical Review",
     description:
       "Individual match-tape analysis with the manager to sharpen decision-making, discipline, and trust.",
-    level: "Individual",
+    level: "Group",
     eligible: "all",
-    maxParticipants: 1,
+    tacticalUnits: ["Half-back pairing"],
+    maxParticipants: 6,
     durationDays: 1,
     trainingLanes: 1,
     teamBenefit: {},
@@ -461,6 +499,7 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Interactive classroom seminar reviewing offside lines, ruck entry angles, and tackle height compliance.",
     level: "Team",
     eligible: "all",
+    tacticalUnits: ["All"],
     maxParticipants: 35,
     durationDays: 1,
     trainingLanes: 1,
@@ -481,6 +520,7 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Whiteboard strategy briefing dissecting opponent lineout tendencies, kicking exit patterns, and defensive weak spots.",
     level: "Team",
     eligible: "active",
+    tacticalUnits: ["All"],
     maxParticipants: 25,
     durationDays: 1,
     trainingLanes: 1,
@@ -501,7 +541,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Captains and playmakers workshop scoreboard pressure scenarios, penalty decisions, and clock management.",
     level: "Group",
     eligible: "active",
-    maxParticipants: 8,
+    tacticalUnits: ["Half-back pairing"],
+    maxParticipants: 6,
     durationDays: 1,
     trainingLanes: 1,
     teamBenefit: {
@@ -518,14 +559,16 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       energyCost: 4,
     },
   },
+];
 
-  // 4. Friendly Matches & Tournaments
+const matchesDrills: ReadonlyArray<TrainingOptionInput> = [
   {
     name: "In-House Probables vs Possibles",
     description:
       "Full-contact 80-minute internal trial match pitting starting XV contenders against the academy and reserves.",
     level: "Team",
     eligible: "all",
+    tacticalUnits: ["All"],
     maxParticipants: 35,
     durationDays: 1,
     trainingLanes: 3,
@@ -549,6 +592,7 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Controlled live scrimmage against a regional club with rolling substitutions and set-piece resets.",
     level: "Team",
     eligible: "active",
+    tacticalUnits: ["All"],
     maxParticipants: 25,
     durationDays: 2,
     trainingLanes: 3,
@@ -573,6 +617,7 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "High-tempo multi-day Rugby Sevens tournament emphasizing open-field pace, offloading, and endurance.",
     level: "Group",
     eligible: "all",
+    tacticalUnits: ["All"],
     maxParticipants: 14,
     durationDays: 3,
     trainingLanes: 3,
@@ -589,14 +634,16 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       energyCost: 55,
     },
   },
+];
 
-  // 5. Team Building, Social & Charity Events
+const socialDrills: ReadonlyArray<TrainingOptionInput> = [
   {
     name: "Wilderness Survival Camp",
     description:
       "Off-site military-style obstacle navigation and overnight camp forging deep trust and resilience.",
     level: "Team",
     eligible: "all",
+    tacticalUnits: ["All"],
     maxParticipants: 35,
     durationDays: 3,
     trainingLanes: 3,
@@ -619,6 +666,7 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Relaxed evening social at the clubhouse with food, trivia teams, and jersey presentations.",
     level: "Team",
     eligible: "all",
+    tacticalUnits: ["All"],
     maxParticipants: 35,
     durationDays: 1,
     trainingLanes: 1,
@@ -637,6 +685,7 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Senior starters pair up with academy prospects to run community skills stations and share match experience.",
     level: "Team",
     eligible: "all",
+    tacticalUnits: ["All"],
     maxParticipants: 35,
     durationDays: 1,
     trainingLanes: 2,
@@ -659,7 +708,8 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       "Players host a tag-rugby festival and charity fundraiser for local youth sports clubs.",
     level: "Group",
     eligible: "all",
-    maxParticipants: 15,
+    tacticalUnits: ["All"],
+    maxParticipants: 23,
     durationDays: 1,
     trainingLanes: 1,
     teamBenefit: {},
@@ -672,15 +722,17 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
       energyCost: 6,
     },
   },
+];
 
-  // 6. Rest & Recovery
+const recoveryDrills: ReadonlyArray<TrainingOptionInput> = [
   {
     name: "Cryo Pool & Physio Recovery",
     description:
       "Structured ice-bath contrast therapy, soft-tissue massage, and mobility stretching to restore morale and freshness.",
     level: "Team",
     eligible: "all",
-    maxParticipants: 35,
+    tacticalUnits: ["All"],
+    maxParticipants: 10,
     durationDays: 1,
     trainingLanes: 1,
     teamBenefit: {},
@@ -693,9 +745,20 @@ export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> = [
   },
 ];
 
+export const TRAINING_CATEGORIES = {
+  "Tactical & Set-Piece Drills": tacticalDrills,
+  "Physical Conditioning & Individual Skill Labs": physicalDrills,
+  "Theoretical Education & Strategic Classroom": classroomDrills,
+  "Friendly Matches & Tournaments": matchesDrills,
+  "Team Building, Social & Charity Events": socialDrills,
+  "Rest & Recovery": recoveryDrills,
+};
+export const DEFAULT_TRAINING_OPTIONS: ReadonlyArray<TrainingOptionInput> =
+  Object.values(TRAINING_CATEGORIES).flat();
+
 /**
  * ISO-8601 timestamp map tracking when each attribute/skill was last increased by training.
- * Used at week's end to detect neglected attributes/synergies and apply decay.
+ * Daily settlement checks UTC dates for the 7- and 14-day deadlines.
  */
 export const LastTrainedTimestampMapSchema = z.record(z.string(), z.string());
 export type LastTrainedTimestampMap = z.infer<typeof LastTrainedTimestampMapSchema>;
@@ -717,6 +780,18 @@ export function fitsTrainingWeek(startDay: number, durationDays: number) {
   );
 }
 
+// A booking occupies every day through its last day, including the locked GMT day.
+export function trainingDayWarning(startDay: number, durationDays: number, today: number) {
+  if (
+    !fitsTrainingWeek(startDay, durationDays) ||
+    coversTrainingDay({ startDay, durationDays }, today)
+  ) {
+    const days =
+      durationDays === 1 ? "1 editable day is" : `${durationDays} consecutive, editable days are`;
+    return `Not enough days to place this drill. Please try again when ${days} available (today's drills cannot change).`;
+  }
+}
+
 // Built-in IDs are schedule references. Keep them stable when editing drill labels.
 export const BUILTIN_TRAINING_OPTIONS: ReadonlyArray<TrainingOption> = DEFAULT_TRAINING_OPTIONS.map(
   (drill) => ({
@@ -729,9 +804,69 @@ export function builtinDrill(id: string) {
   return BUILTIN_TRAINING_OPTIONS.find((drill) => drill.id === id);
 }
 
+// Seeded catalog copies have their own IDs. Apply the reviewed capacity to
+// untouched copies of the old defaults without rewriting managers’ bookings.
+const previousLimits = new Map<string, number>([
+  ["8-Pack Scrum Live Machine", 8],
+  ["Lineout Pod Timing & Lifts", 6],
+  ["9-10 Axis & Backline Shape", 7],
+  ["Breakdown Jackal & Clearout", 12],
+  ["Red-Zone Strike Plays", 25],
+  ["Back-Three Counter Attack", 6],
+  ["Dominant Chop-Tackle Contact", 14],
+  ["Tactical Territory Kick-Tennis", 8],
+  ["Rolling Maul & Strongman Pit", 10],
+  ["Olympic Power & Sled Push", 15],
+  ["Footwork & Evasion Ladder", 15],
+  ["Goal & Tactical Kicking Lab", 1],
+  ["1-on-1 Drift Tackle Tracking", 1],
+  ["Heavy Hypertrophy & Core Bench", 1],
+  ["Cross-Field & Drop-Goal Clinic", 5],
+  ["1-on-1 Video & Tactical Review", 1],
+  ["Leadership & Game Management", 8],
+  ["Local School Charity Clinic", 15],
+  ["Cryo Pool & Physio Recovery", 35],
+]);
+
+export function reviewedSeed(input: {
+  name: string;
+  description: string | undefined;
+  eligible: string | undefined;
+  level: string | undefined;
+  durationDays: number;
+  trainingLanes: number;
+  maxParticipants: number;
+  createdAt: unknown;
+  updatedAt: unknown;
+}) {
+  const previous = previousLimits.get(input.name);
+  if (
+    !input.createdAt ||
+    input.createdAt !== input.updatedAt ||
+    previous !== input.maxParticipants
+  ) {
+    return;
+  }
+  return BUILTIN_TRAINING_OPTIONS.find(
+    (option) =>
+      option.name === input.name &&
+      option.description === input.description &&
+      option.eligible === input.eligible &&
+      input.level === (previous === 1 ? "Individual" : option.level) &&
+      option.durationDays === input.durationDays &&
+      option.trainingLanes === input.trainingLanes,
+  );
+}
+
 export const TrainingScheduleStatusSchema = z.enum(["scheduled", "in_progress", "completed"]);
 export type TrainingScheduleStatus = z.infer<typeof TrainingScheduleStatusSchema>;
 
+// Save actual, capped gains. A current value of 100 cannot tell the client
+// which value preceded a completed drill.
+export const AppliedTeamGainsSchema = z.partialRecord(
+  TeamTrainingBenefitSchema.keyof(),
+  z.number().int().min(0).max(15),
+);
 export const TrainingScheduleEntrySchema = z
   .object({
     id: z.string(),
@@ -746,22 +881,389 @@ export const TrainingScheduleEntrySchema = z
       .min(0)
       .max(MAX_TRAINING_LANES_PER_DAY - 1), // 0, 1, 2
     durationDays: z.number().int().min(1).max(5),
+    // The catalog duration is only used to verify an edited drill. A lane
+    // change is never grounds for partial credit.
+    laneMasks: z
+      .string()
+      .regex(/^[1-7][0-7]{0,4}$/)
+      .optional(),
+    // A shortened booking can lose days at either end. Preserve the origin
+    // for the planner without changing the days used for settlement.
+    originalStartDay: z.number().int().min(1).max(DAYS_PER_TRAINING_WEEK).optional(),
+    originalDurationDays: z.number().int().min(2).max(5).optional(),
     trainingLanes: z.number().int().min(1).max(MAX_TRAINING_LANES_PER_DAY),
     participantIds: z.array(z.string()).max(35),
     updatedAt: z.string().optional(),
+    appliedTeamGains: AppliedTeamGainsSchema.optional(),
     daysCompleted: z.number().int().min(0).max(5).default(0),
     status: TrainingScheduleStatusSchema.default("scheduled"),
   })
+  .refine(
+    (entry) =>
+      entry.originalDurationDays === undefined || entry.originalDurationDays > entry.durationDays,
+    {
+      message: "A shortened drill must retain fewer days than its original duration.",
+      path: ["originalDurationDays"],
+    },
+  )
+  .refine(
+    ({ originalStartDay, originalDurationDays, startDay, durationDays }) =>
+      originalStartDay === undefined ||
+      (originalDurationDays !== undefined &&
+        fitsTrainingWeek(originalStartDay, originalDurationDays) &&
+        originalStartDay <= startDay &&
+        startDay + durationDays <= originalStartDay + originalDurationDays),
+    { message: "Retained days must fall within the original booking.", path: ["originalStartDay"] },
+  )
   .refine((entry) => fitsTrainingWeek(entry.startDay, entry.durationDays), {
     message: "Training must start and finish between Monday and Friday.",
     path: ["durationDays"],
   })
-  .refine((entry) => entry.laneIndex + entry.trainingLanes <= MAX_TRAINING_LANES_PER_DAY, {
-    message: "This exercise needs more lanes than are available.",
-    path: ["trainingLanes"],
-  });
+  .refine(
+    (entry) => {
+      if (!entry.laneMasks) {
+        return entry.laneIndex + entry.trainingLanes <= MAX_TRAINING_LANES_PER_DAY;
+      }
+      return (
+        entry.laneMasks.length === entry.durationDays &&
+        firstLane(Number(entry.laneMasks[0])) === entry.laneIndex &&
+        entry.laneMasks.split("").every((mask) => laneCount(Number(mask)) <= entry.trainingLanes)
+      );
+    },
+    {
+      message: "This exercise needs more lanes than are available.",
+      path: ["trainingLanes"],
+    },
+  );
 
 export type TrainingScheduleEntry = z.infer<typeof TrainingScheduleEntrySchema>;
+
+// A stopped booking no longer occupies a slot. Keep its verified progress
+// only until the next eligible daily transaction consumes it.
+export function hasPartialTraining(entry: TrainingScheduleEntry) {
+  const duration = entry.durationDays;
+  return (
+    entry.status !== "completed" &&
+    duration >= 2 &&
+    entry.daysCompleted > 0 &&
+    entry.daysCompleted < duration &&
+    entry.participantIds.length > 0
+  );
+}
+const TrainingCreditSchema = z.object({
+  dueFrom: z.iso.date(),
+  entry: TrainingScheduleEntrySchema.refine(hasPartialTraining),
+});
+export type TrainingCredit = z.infer<typeof TrainingCreditSchema>;
+export function readTrainingCredits(raw?: string | null): Array<TrainingCredit> {
+  return raw ? z.array(TrainingCreditSchema).parse(JSON.parse(raw)) : [];
+}
+
+// Only explicit next-week differences belong here. The settlement and
+// projection paths continue to consume the untouched current-week records.
+export const NextTrainingPlanSchema = z.object({
+  weekStart: z.iso.date(),
+  expandingIds: z.array(z.string()).optional(),
+  // Dismissing an overlay never changes a settled result. Masks are for
+  // this rolling view only and expire together with the plan at rollover.
+  clearedLanes: z.record(z.string().regex(/^[1-5]$/), z.int().min(0).max(7)).optional(),
+  lastDisplacements: z
+    .array(
+      z.object({
+        revision: z.string(),
+        source: z.string(),
+        name: z.string(),
+        day: z.int().min(1).max(5),
+        endDay: z.int().min(1).max(5).optional(),
+        mask: z.int().min(0).max(7),
+        by: z.string(),
+      }),
+    )
+    .optional(),
+  changes: z.record(z.string().regex(/^[1-5]-[0-2]$/), TrainingScheduleEntrySchema.nullable()),
+});
+export type NextTrainingPlan = z.infer<typeof NextTrainingPlanSchema>;
+
+export function readTrainingPlan(raw?: string | null): NextTrainingPlan | undefined {
+  return raw ? NextTrainingPlanSchema.parse(JSON.parse(raw)) : undefined;
+}
+
+export function trainingCellKey(slot: Pick<TrainingScheduleEntry, "startDay" | "laneIndex">) {
+  return slot.startDay + "-" + slot.laneIndex;
+}
+
+export function nextTrainingWeekStart(now: Date) {
+  return getGmtWeekStartDate(new Date(now.getTime() + 7 * 86_400_000));
+}
+
+// A club's first weekly rollover may not have a previous checkpoint.
+// The weekly transaction creates new rows, so older rows still belong to
+// the previous week even when there is no settlement history yet.
+export function trainingWeekOutdated(
+  now: Date,
+  weekStart: string | null | undefined,
+  processed: string | null | undefined,
+  entries: ReadonlyArray<Pick<TrainingScheduleEntry, "updatedAt">> = [],
+) {
+  const monday = getGmtWeekStartDate(now);
+  if (weekStart) {
+    return weekStart !== monday;
+  }
+  return (
+    Boolean(processed && processed < monday) ||
+    entries.some((row) => row.updatedAt && row.updatedAt < monday)
+  );
+}
+
+export function coversTrainingDay(
+  slot: Pick<TrainingScheduleEntry, "startDay" | "durationDays">,
+  day: number,
+) {
+  return slot.startDay <= day && day < slot.startDay + slot.durationDays;
+}
+
+// The whole current occurrence is locked, even when only one day of a
+// multi-day drill remains after displacement. A single-day drill can still
+// be cancelled before settlement. Next week's plan has its own edit gate.
+export function multiDayDrillLocked(
+  slot: Pick<TrainingScheduleEntry, "startDay" | "durationDays" | "originalDurationDays">,
+  today: number,
+) {
+  return (slot.originalDurationDays ?? slot.durationDays) > 1 && coversTrainingDay(slot, today);
+}
+
+// A past booking is still needed by settlement. Once released, only its
+// next-week copy can be removed. An ongoing drill can stop after today's run.
+export function activeTrainingRemovalLock(
+  slot: Pick<TrainingScheduleEntry, "startDay" | "durationDays" | "originalDurationDays">,
+  today: number,
+  releasedThrough: number,
+) {
+  const end = slot.startDay + slot.durationDays - 1;
+  if (end < today || end <= releasedThrough) {
+    return "past";
+  }
+  return multiDayDrillLocked(slot, today) && releasedThrough < today ? "active" : null;
+}
+
+// Today's date alone is insufficient. Every lane must have durable progress.
+// Earlier confirmed columns can already accept next-week reservations.
+export function releasedTrainingDay(
+  now: Date,
+  processed: string | null | undefined,
+  entries: ReadonlyArray<TrainingScheduleEntry>,
+) {
+  const { dayOfWeek, gmtDateStr } = getGmtDayInfo(now);
+  if (!processed || processed < getGmtWeekStartDate(now) || processed > gmtDateStr) {
+    return 0;
+  }
+  let through = Math.min(
+    dayOfWeek - (canPlanAfterTraining(now, processed, entries) ? 0 : 1),
+    getGmtDayInfo(new Date(processed)).dayOfWeek,
+    DAYS_PER_TRAINING_WEEK,
+  );
+  for (const slot of entries) {
+    if (slot.daysCompleted < slot.durationDays) {
+      through = Math.min(through, slot.startDay + slot.daysCompleted - 1);
+    }
+  }
+  return through;
+}
+
+export function canPlanAfterTraining(
+  now: Date,
+  processed?: string | null,
+  entries: ReadonlyArray<TrainingScheduleEntry> = [],
+) {
+  const { gmtDateStr, dayOfWeek } = getGmtDayInfo(now);
+  return (
+    dayOfWeek <= DAYS_PER_TRAINING_WEEK &&
+    now.getUTCHours() >= 16 &&
+    processed === gmtDateStr &&
+    entries.every(
+      (slot) =>
+        !coversTrainingDay(slot, dayOfWeek) || slot.daysCompleted >= dayOfWeek - slot.startDay + 1,
+    )
+  );
+}
+
+// The slot key survives replacement and removal of the source drill. Unedited
+// slots inherit the final version of this week's booking at Monday rollover.
+export function nextTrainingEntries(
+  current: ReadonlyArray<TrainingScheduleEntry>,
+  plan?: NextTrainingPlan,
+): Array<TrainingScheduleEntry> {
+  return nextTrainingLayout(current, plan, DAYS_PER_TRAINING_WEEK).entries;
+}
+
+// One digit per day, with bits 1, 2 and 4 for the three lanes. A normal
+// rectangle needs no extra storage. Split lanes still represent one booking.
+const allLanes = (1 << MAX_TRAINING_LANES_PER_DAY) - 1;
+function combineLanes(left: number, right: number) {
+  return left | right;
+}
+function laneCount(mask: number) {
+  return (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1);
+}
+function firstLane(mask: number) {
+  return Math.log2(mask & -mask);
+}
+
+type LaneReservation = Pick<
+  TrainingScheduleEntry,
+  "startDay" | "durationDays" | "laneIndex" | "trainingLanes" | "laneMasks" | "exerciseName" | "id"
+>;
+export function trainingLaneMask(slot: LaneReservation, day: number) {
+  if (!coversTrainingDay(slot, day)) {
+    return 0;
+  }
+  return slot.laneMasks
+    ? Number(slot.laneMasks[day - slot.startDay])
+    : ((1 << slot.trainingLanes) - 1) << slot.laneIndex;
+}
+
+export function trainingSlotsOverlap(first: TrainingScheduleEntry, second: TrainingScheduleEntry) {
+  for (let day = first.startDay; day < first.startDay + first.durationDays; day++) {
+    if (trainingLaneMask(first, day) & trainingLaneMask(second, day)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface TrainingDisplacement {
+  source: TrainingScheduleEntry;
+  by: LaneReservation;
+  day: number;
+  remaining: TrainingScheduleEntry | null;
+}
+
+// A repeat moves once, from the first clash through its final day. Check
+// even days still hidden in the rolling view and beyond the incoming drill.
+function placeInFreeLanes(
+  source: TrainingScheduleEntry,
+  day: number,
+  freeToday: number,
+  reservations: ReadonlyArray<LaneReservation>,
+) {
+  let free = freeToday;
+  for (let later = day + 1; later < source.startDay + source.durationDays; later++) {
+    for (const other of reservations) {
+      if (other !== source) {
+        free &= ~trainingLaneMask(other, later);
+      }
+    }
+  }
+  if (laneCount(free) < source.trainingLanes) {
+    return null;
+  }
+  // Prefer contiguous lanes, then accept the two outside lanes together.
+  let mask = free;
+  for (let lane = 0; lane <= MAX_TRAINING_LANES_PER_DAY - source.trainingLanes; lane++) {
+    const block = ((1 << source.trainingLanes) - 1) << lane;
+    if ((free & block) === block) {
+      mask = block;
+      break;
+    }
+  }
+  const masks = Array.from({ length: source.durationDays }, (_, i) =>
+    source.startDay + i >= day ? mask : trainingLaneMask(source, source.startDay + i),
+  );
+  return { ...source, laneIndex: firstLane(masks[0]), laneMasks: masks.join("") };
+}
+
+export function resolveTrainingLanes(
+  bookings: ReadonlyArray<TrainingScheduleEntry>,
+  expansions: ReadonlyArray<LaneReservation>,
+  through: number,
+  includeStart = false,
+) {
+  const displacements: Array<TrainingDisplacement> = [];
+  let entries = [...bookings];
+  for (let day = includeStart ? 1 : 2; day <= Math.min(through, DAYS_PER_TRAINING_WEEK); day++) {
+    const growing = expansions.filter(
+      (slot) => (includeStart || slot.startDay < day) && coversTrainingDay(slot, day),
+    );
+    if (!growing.length) {
+      continue;
+    }
+    const reserved = growing.reduce(
+      (mask, slot) => combineLanes(mask, trainingLaneMask(slot, day)),
+      0,
+    );
+    // A replacement may need several lanes. Protect unaffected bookings,
+    // and release the old lanes of all affected bookings before relocating.
+    const affected = entries
+      .filter(
+        (slot) => !expansions.includes(slot) && (trainingLaneMask(slot, day) & reserved) !== 0,
+      )
+      .sort((a, b) => firstLane(trainingLaneMask(a, day)) - firstLane(trainingLaneMask(b, day)));
+    let occupied = entries.reduce(
+      (mask, slot) =>
+        affected.includes(slot) ? mask : combineLanes(mask, trainingLaneMask(slot, day)),
+      reserved,
+    );
+    for (const source of affected) {
+      const lanes = trainingLaneMask(source, day);
+      const by = growing.find((slot) => (trainingLaneMask(slot, day) & lanes) !== 0)!;
+      const remaining = placeInFreeLanes(source, day, allLanes & ~occupied, [
+        ...entries,
+        ...expansions,
+      ]);
+      displacements.push({ source, by, day, remaining });
+      if (remaining) {
+        occupied = combineLanes(occupied, trainingLaneMask(remaining, day));
+      }
+      entries = entries.flatMap((slot) =>
+        slot !== source ? [slot] : remaining ? [remaining] : [],
+      );
+    }
+  }
+  return { entries, displacements };
+}
+
+// A displaced multi-day occurrence runs out its remaining days once. Keep
+// its settlement history available for retries and pre-cutoff projections.
+function displacedMultiDay(slot: TrainingScheduleEntry) {
+  return (
+    !!slot.originalDurationDays ||
+    (slot.durationDays > 1 &&
+      !!slot.laneMasks &&
+      slot.laneMasks.split("").some((mask) => laneCount(Number(mask)) < slot.trainingLanes))
+  );
+}
+
+export function finishedDisplacedDrill(slot: TrainingScheduleEntry) {
+  return (
+    displacedMultiDay(slot) &&
+    slot.status === "completed" &&
+    slot.daysCompleted >= slot.durationDays
+  );
+}
+
+export function nextTrainingLayout(
+  current: ReadonlyArray<TrainingScheduleEntry>,
+  plan: NextTrainingPlan | undefined,
+  through: number,
+) {
+  const changes = plan?.changes ?? {};
+  const inherited = current.flatMap((slot) =>
+    displacedMultiDay(slot) || Object.hasOwn(changes, trainingCellKey(slot))
+      ? []
+      : [
+          {
+            ...slot,
+            weekNumber: slot.weekNumber + 1,
+            status: "scheduled" as const,
+            daysCompleted: 0,
+            appliedTeamGains: undefined,
+          },
+        ],
+  );
+  const entries = [...inherited, ...Object.values(changes).filter((slot) => slot !== null)];
+  const expansions = entries.filter((slot) => plan?.expandingIds?.includes(slot.id));
+  return resolveTrainingLanes(entries, expansions, through);
+}
 
 export function sharesTrainingDay(
   first: Pick<TrainingScheduleEntry, "startDay" | "durationDays">,
@@ -804,9 +1306,7 @@ export function findEntryOccupyingCell(
   lane: number,
 ): TrainingScheduleEntry | null {
   for (const entry of entries) {
-    const endDay = entry.startDay + entry.durationDays - 1;
-    const endLane = entry.laneIndex + entry.trainingLanes - 1;
-    if (day >= entry.startDay && day <= endDay && lane >= entry.laneIndex && lane <= endLane) {
+    if (trainingLaneMask(entry, day) & (1 << lane)) {
       return entry;
     }
   }
@@ -852,9 +1352,6 @@ export interface AttributePreviewBar {
   max: number;
 }
 
-export const NEGLECT_THRESHOLD_DAYS = 5;
-export const DAILY_NEGLECT_PENALTY = 1;
-
 export const DECAYABLE_TEAM_SKILLS = [
   "scrumCohesion",
   "lineoutSynchronisation",
@@ -879,20 +1376,106 @@ export const DECAYABLE_PLAYER_ATTRIBUTES = [
   "discipline",
 ] as const;
 
-const MS_PER_DAY = 86_400_000;
+interface PartialParticipant {
+  age: number;
+  base: Record<
+    (typeof DECAYABLE_PLAYER_ATTRIBUTES)[number] | "aggression" | "morale" | "managerAttunement",
+    number
+  >;
+  attrs: Record<string, string>;
+  synergies: Record<string, number>;
+  synergyTimestamps: Record<string, string>;
+}
 
-export function getDaysSinceTimestamp(
-  lastTrainedIso: string | undefined,
-  now: Date = new Date(),
-): number {
-  if (!lastTrainedIso) {
-    return NEGLECT_THRESHOLD_DAYS + 1;
+// Apply a stopped booking once, whether projecting it, settling it normally
+// or catching it up before midnight decay. Energy was paid on each active day.
+export function applyPartialTraining(
+  credit: TrainingCredit,
+  benefit: PlayerTrainingBenefit,
+  teamBenefit: TeamTrainingBenefit,
+  players: ReadonlyMap<string, PartialParticipant>,
+  date: string,
+  skills?: TeamDecayResult["updatedSkills"],
+  trainedSkills: Record<string, string> = {},
+) {
+  const { daysCompleted, durationDays, participantIds } = credit.entry;
+  const ids = [...new Set(participantIds)].filter((id) => players.has(id));
+  if (!ids.length) {
+    return false;
   }
-  const lastMs = Date.parse(lastTrainedIso);
-  if (Number.isNaN(lastMs)) {
-    return NEGLECT_THRESHOLD_DAYS + 1;
+  const share = (amount: number) => completedTrainingGain(amount, durationDays, daysCompleted);
+  const timestamp = date + "T16:00:00.000Z";
+  const mentor = ids.some((id) => (players.get(id)?.age ?? 0) >= 29);
+  const synergy = share(benefit.playerSynergy ?? 0) + share(mentor ? 1 : 0);
+  for (const id of ids) {
+    const player = players.get(id);
+    if (!player) {
+      continue;
+    }
+    const { base: values, age, attrs, synergies, synergyTimestamps } = player;
+    for (const key of [...DECAYABLE_PLAYER_ATTRIBUTES, "aggression"] as const) {
+      if (!benefit[key]) {
+        continue;
+      }
+      const gain = share(trainingGain(age, key, values[key], benefit[key]).change);
+      values[key] += gain;
+      if (gain > 0) {
+        attrs[key] = timestamp;
+      }
+    }
+    values.morale += share(Math.min(100 - values.morale, benefit.moraleBoost ?? 0));
+    values.managerAttunement = Math.min(
+      100,
+      values.managerAttunement + share(benefit.managerAttunement ?? 0),
+    );
+    if (synergy) {
+      for (const mate of ids) {
+        if (mate === id) {
+          continue;
+        }
+        synergies[mate] = Math.min(100, (synergies[mate] ?? 0) + synergy);
+        synergyTimestamps[mate] = timestamp;
+      }
+    }
   }
-  return (now.getTime() - lastMs) / MS_PER_DAY;
+  if (skills) {
+    for (const key of DECAYABLE_TEAM_SKILLS) {
+      const base = teamBenefit[key];
+      if (!base) {
+        continue;
+      }
+      const gain = share(teamSkillGain(skills[key], base));
+      if (gain > 0) {
+        skills[key] += gain;
+        trainedSkills[key] = timestamp;
+      }
+    }
+  }
+  return true;
+}
+
+// Called once per completed booking, outside the participant loop. Even at
+// the cap, actual participation resets the clock for a trained skill.
+export function applyTeamTraining(
+  skills: TeamDecayResult["updatedSkills"],
+  trained: Record<string, string>,
+  benefits: TeamTrainingBenefit,
+  attended: boolean,
+  timestamp: string,
+) {
+  const gains: TeamTrainingBenefit = {};
+  if (attended) {
+    for (const key of DECAYABLE_TEAM_SKILLS) {
+      const base = benefits[key];
+      if (base) {
+        const gain = teamSkillGain(skills[key], base);
+        skills[key] += gain;
+        trained[key] = timestamp;
+        gains[key] = gain;
+      }
+    }
+  }
+  return gains;
 }
 
 export interface TeamDecayResult {
@@ -904,6 +1487,7 @@ export function evaluateTeamSkillDecay(
   currentSkills: Record<(typeof DECAYABLE_TEAM_SKILLS)[number], number>,
   lastTrainedSkills: Record<string, string>,
   now: Date = new Date(),
+  days = 1,
 ): TeamDecayResult {
   const updatedSkills = { ...currentSkills };
   const decayedKeys: Array<(typeof DECAYABLE_TEAM_SKILLS)[number]> = [];
@@ -914,9 +1498,9 @@ export function evaluateTeamSkillDecay(
       continue;
     }
 
-    const daysNeglected = getDaysSinceTimestamp(lastTrainedSkills[key], now);
-    if (daysNeglected > NEGLECT_THRESHOLD_DAYS) {
-      updatedSkills[key] = Math.max(0, current - DAILY_NEGLECT_PENALTY);
+    const loss = lossAtDeadlines(lastTrainedSkills[key], now, days, 1, 2, 4);
+    if (loss > 0) {
+      updatedSkills[key] = Math.max(0, current - loss);
       decayedKeys.push(key);
     }
   }
@@ -935,8 +1519,12 @@ export function evaluatePlayerNeglectDecay(
   lastTrainedAttributes: Record<string, string>,
   currentSynergies: Record<string, number>,
   lastTrainedSynergies: Record<string, string>,
-  now: Date = new Date(),
+  now: Date,
+  age: number,
+  position: number | null,
+  days = 1,
 ): PlayerDecayResult {
+  const losses = trainingLosses(age, position);
   const updatedAttributes = { ...currentAttributes };
   const updatedSynergies = Object.fromEntries(
     Object.entries(currentSynergies).map(([id, value]) => [id, Math.max(0, Math.min(100, value))]),
@@ -951,9 +1539,12 @@ export function evaluatePlayerNeglectDecay(
       continue;
     }
 
-    const daysNeglected = getDaysSinceTimestamp(lastTrainedAttributes[attr], now);
-    if (daysNeglected > NEGLECT_THRESHOLD_DAYS) {
-      updatedAttributes[attr] = Math.max(0, current - DAILY_NEGLECT_PENALTY);
+    if (attr === "constitution") {
+      continue;
+    }
+    const loss = trainingPenalty(losses, attr, lastTrainedAttributes[attr], now, days);
+    if (loss > 0) {
+      updatedAttributes[attr] = Math.max(0, current - loss);
       hasChanges = true;
     }
   }
@@ -963,9 +1554,9 @@ export function evaluatePlayerNeglectDecay(
       continue;
     }
 
-    const daysNeglected = getDaysSinceTimestamp(lastTrainedSynergies[teammateId], now);
-    if (daysNeglected > NEGLECT_THRESHOLD_DAYS) {
-      updatedSynergies[teammateId] = Math.max(0, synergyVal - DAILY_NEGLECT_PENALTY);
+    const loss = trainingPenalty(losses, "synergy", lastTrainedSynergies[teammateId], now, days);
+    if (loss > 0) {
+      updatedSynergies[teammateId] = Math.max(0, synergyVal - loss);
       hasChanges = true;
     }
   }

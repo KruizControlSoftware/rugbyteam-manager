@@ -178,6 +178,8 @@ export * from "./player.ts";
 export * from "./opponent-player.ts";
 export * from "./match-lineup.ts";
 export { replacementOrder, matchReplacementPositions } from "./replacement-priorities.ts";
+export * from "./tactical-units.ts";
+export * from "./training-effects.ts";
 export * from "./training.ts";
 export * from "./season.ts";
 export * from "./retention.ts";

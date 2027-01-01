@@ -1,4 +1,4 @@
-import { CriticalNotice, FloatingNotice } from "@/components/ui/notice";
+import { CriticalNotice, FloatingNotice, ServerConfirmation } from "@/components/ui/notice";
 import { assertServiceResult } from "@/lib/manager-data";
 import { useOnboardingGuard } from "@/lib/use-onboarding-guard";
 import { signedOutOrThrow } from "@/lib/auth-guard";
@@ -327,6 +327,7 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
   }
   return (
     <div {...guard.events} className="flex min-h-dvh items-center justify-center px-3 py-4 sm:px-5">
+      <ServerConfirmation action={submitting ? "Establishing club" : undefined} />
       <Card className="w-full min-w-0 max-w-2xl border-slate-800 py-4">
         <CardHeader className="px-4 sm:px-6">
           <div className="flex items-center justify-between gap-3">
@@ -371,7 +372,11 @@ function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string |
                       className="size-12 shrink-0 rounded-xl border border-slate-700 object-cover sm:size-16"
                     />
                     <div className="min-w-0 space-y-1.5">
-                      <Label htmlFor="avatar-upload">Manager Avatar (Optional, 128×128 JPG)</Label>
+                      <Label htmlFor="avatar-upload" aria-live="polite">
+                        {processingAvatar
+                          ? "Preparing avatar…"
+                          : "Manager Avatar (Optional, 128×128 JPG)"}
+                      </Label>
                       <ValidatedField message={avatarError} attempt={avatarAttempt}>
                         <Input
                           aria-description="Choose an image for your avatar. It will be centrally cropped to 128 by 128 pixels and saved when you establish your club."

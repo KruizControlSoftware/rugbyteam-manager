@@ -4,7 +4,7 @@ Reviewed 27–28 December 2026. Ticks mark the 188 approved entries. The 25 skip
 
 Repeated instances with the same action share a description. Different actions on the same button have separate entries. For example, each lineup position uses the same selector, while switching to the pitch and switching to the list are two actions. Navigation, conditional dialogs, error states, narrow screens and administrator tools are included.
 
-Use the shared 1.2-second hover delay. Preserve existing player details, legends and disabled explanations when adding action text. Keep validation errors and recovery dialogs separate.
+Use the shared 1.5-second hover delay. Preserve existing player details, legends and disabled explanations when adding action text. Keep validation errors and recovery dialogs separate.
 
 ## Matchday Lineup
 
@@ -42,24 +42,30 @@ Use the shared 1.2-second hover delay. Preserve existing player details, legends
 - [x] 013 **Lineup** — Tab
       Approved — Choose your starting XV and manage your replacements for upcoming matches.
 - [x] 014 **Training** — Tab
-      Approved — Plan your weekly training sessions, assign players to drills and review your team’s skills.
+      Updated — Plan your weekly training sessions and assign players to drills.
 - [x] 015 **Triggers** — Tab
       Approved — This is where you’ll be able to set automatically triggered behaviour for your players during attended and unattended matches.
 
 ## Weekly Training Planner
 
+- **Training and recovery times** — After 16:00 GMT, signing in processes today’s training if it’s still pending. Otherwise, the daily rollover processes it at midnight GMT before attribute losses and the other rollover steps.
+
 [WeeklyTrainingScheduler](apps/web/src/components/WeeklyTrainingScheduler.tsx)
 
-- [x] 016 **Select Slot** — Button · each available weekday and lane
+- [x] 016 **Select Drill** — Button · each available weekday and lane
       Approved — Select this day and training lane to see which drills you can schedule here.
 - [x] 017 **Close** — Button on the drill chooser
       Approved — Close the drill chooser without changing your training schedule.
 - [x] 018 **Choose a drill** — Button · retain drill details
       Approved — Schedule this drill to start in the selected time slot and training lane. You can add players afterwards.
-- [x] 019 **Add Player** — Button to open or close the participant list
-      Approved — Show or hide the list of players available for this drill.
-- [x] 020 **Add a specific player** — Candidate button · retain the player preview
-      Approved — Add this player to the selected training drill.
+- [x] 019 **Add Player** — Button to open the participant dialog
+      Updated — Choose available players for this drill.
+      The Add Player, Full and Locked hints include the drill’s eligibility, squad type and tactical groups.
+- **Add players summary** — Description and unmodified effects in two columns, excluding energy cost.
+- **Add players position** — Show the tactical units for this training position.
+- **Stop an active drill** — Cancel keeps the remaining benefits. Confirm removes the drill and discards the remaining benefits.
+- [x] 020 **Add a specific player** — Checkbox · retain the player preview
+      Updated — Tick to select this player for the drill.
 
 ## Club Roster
 
@@ -118,17 +124,19 @@ Use the shared 1.2-second hover delay. Preserve existing player details, legends
 - [x] 041 **Schedule** — Desktop and mobile navigation
       Approved — View this month’s fixtures and results and set your preferred home kick-off time.
 - [x] 042 **Squad** — Desktop and mobile navigation
-      Approved — View your club roster, compare player attributes and see how well each player works with his club-mates.
+      Updated — View your club roster, compare player attributes and review team chemistry and tactical mastery.
 - [x] 043 **Planning** — Desktop and mobile navigation
-      Approved — Choose your matchday lineup, plan your weekly training & review your team’s skills and set triggers for automated behaviour during attended and unattended matches.
+      Updated — Choose your matchday lineup, plan weekly training and set triggers for automated behaviour during attended and unattended matches.
 - [x] 044 **Leaderboard** — Desktop and mobile navigation
       Approved — View your match results, check the Championship standings and see where your club ranks globally.
 - [x] 045 **Open user menu** — Avatar button
-      Approved — Open the user menu to manage your account, edit your profile, consult the Wiki, ask for support or log out.
+      Updated — Open the user menu to manage your account, edit your profile, open Preferences, consult the Wiki, ask for support or log out.
 - [x] 046 **Account** — Menu item
       Approved — Manage your account settings.
 - [x] 047 **Profile** — Menu item
       Approved — Edit your manager alias, preferred language, club colours and avatar.
+- [x] 047c **Preferences** — Menu item
+      Suggested — Open your game preferences.
 - [x] 047a **Wiki** — New menu item with its own supplied tooltip
       Approved — Consult the online encyclopidia to better understand the mechanics behind this game.
 - [x] 047b **Support** — New menu item with its own supplied tooltip
@@ -546,3 +554,35 @@ Use the shared 1.2-second hover delay. Preserve existing player details, legends
 - Existing action hints include Back to top, Mail and Messages, the onboarding logout icon, Cancel Edit, Remove exercise, Remove player and the live tactical switches. Dedicated information buttons already show their underlying details. The Club Roster player name keeps its position and conditional stars.
 - The shared slider and switch primitives have no standalone use in the current views. The six live switches already explain the tactics. The two draggable live panel dividers are included separately.
 - Do not count individual menu options in a field, a busy label for an existing action, internal colour inputs behind their visible swatches, static values, hidden footer links or unused components as separate controls.
+
+## Squad and training additions, 29 December 2026
+
+- **Players** — View your club roster, player attributes and teammate synergy.
+- **Team** — Review your team’s chemistry and tactical mastery.
+- **Scheduled drill** — Show only its description on the drill name.
+- **Scheduled drill effects** — Show the matching player attribute or team skill description on each label. Energy Cost and Morale Boost use Energy and Morale. Player Synergy explains how well the players who train together work with one another.
+- **Remove drill** — Remove this drill and its participants from the schedule. Completed training results are kept.
+- **Drill name in Add players** — Show only its description.
+- **Search players** — Search available players by name.
+- **∆Q** — increase in quality that completing this training drill would cause, using the modifiers for crucial, important and niche attributes
+- **Usefulness → All players** — Do not filter on usefulness.
+- **Usefulness → Crucial only** — Show only players who have at least one crucial attribute increased by this drill.
+- **Usefulness → Important only** — Show only players who have at least one important attribute increased by this drill, but no crucial attributes.
+- **Usefulness → Niche only** — Show only players who have at least one niche attribute increased by this drill, but no crucial or important attributes.
+- **Usefulness → Hide with none** — Hide the players who do not benefit from this drill.
+- **Usefulness → Selected only** — Show only the players that have already been selected.
+- **Position** — Show players who specialise in any of the chosen positions. Choose All Positions to clear this filter.
+- **Cancel** — Close without adding players.
+- **Select all** — Fill the remaining places with visible players, starting with the largest projected Quality gains.
+- **Select none** — Clear all selections, including players hidden by filters.
+- **Select** — Add all selected players to this drill, including those hidden by filters.
+- **Add players → Age** — Show the Prodigy, Prime, Veteran or Sage description for the player's age. The adjacent player preview shows the individual energy cost.
+- **Training catalog → Tactical units** — Players in any selected unit can join this drill. All removes position restrictions.
+
+## Next week’s training
+
+- **Edit next week** — Edit this slot for next week only. An occupied slot refers to its entire drill.
+- **Next week** — View next week’s training plan without changing this week’s drills.
+- **This week** — Return to this week’s training schedule.
+- **Check again** — Check whether today’s training has finished processing.
+- **Remove drill next week** — Remove next week’s drill and its participants only.

@@ -48,11 +48,16 @@ export function RecoveryDialog({
                 : "Try the interrupted action again once your internet connection has been restored."
             }
             type="button"
-            className="bg-sky-600 text-white hover:bg-sky-600"
+            className={
+              retrying
+                ? "bg-amber-300 font-bold text-amber-950 disabled:opacity-100"
+                : "bg-sky-600 text-white hover:bg-sky-600"
+            }
             disabled={retrying}
+            aria-busy={retrying}
             onClick={reload ? () => window.location.reload() : () => void onRetry()}
           >
-            {reload ? "Reload" : "Retry"}
+            {reload ? "Reload" : retrying ? "Retrying…" : "Retry"}
           </Button>
         </DialogFooter>
       </DialogContent>

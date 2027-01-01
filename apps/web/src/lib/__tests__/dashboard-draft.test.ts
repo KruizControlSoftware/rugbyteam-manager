@@ -1,3 +1,4 @@
+import { stubBrowserStorage } from "../../__tests__/browser-storage";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import {
   DraftLineupSchema,
@@ -18,13 +19,6 @@ vi.mock("../load-amplify-data-client", () => ({
 }));
 const local = new Map<string, string>();
 const server = new Map<string, string>();
-function tab(storage = new Map<string, string>(), scope = "localStorage") {
-  vi.stubGlobal(scope, {
-    getItem: (key: string) => storage.get(key) ?? null,
-    setItem: (key: string, value: string) => storage.set(key, value),
-    removeItem: (key: string) => storage.delete(key),
-  });
-}
 function write({ field, expectedDraft, nextDraft }: Request) {
   const raw = server.get(field) ?? null;
   if (expectedDraft !== raw && nextDraft !== raw) {
@@ -58,8 +52,7 @@ function lineup(base = "0", saved = slots()) {
   return dashboardEditor(club, "lineup", saved, base, server.get("lineup") ?? null);
 }
 beforeEach(() => {
-  vi.stubGlobal("sessionStorage", undefined);
-  tab(local);
+  stubBrowserStorage(local);
   local.clear();
   server.clear();
   save.mockReset().mockImplementation(async (args) => write(args));
@@ -117,7 +110,7 @@ test("incomplete text and a partial lineup recover in another private session wi
   expect(local.size).toBe(2);
   await Promise.all([name.flush(), side.flush()]);
   expect(local.size).toBe(0);
-  tab();
+  stubBrowserStorage();
   expect(team().current()).toBe("  ");
   expect(lineup().current()).toBe(partial);
   expect(lineup().saved()).toBe(slots());
@@ -133,7 +126,7 @@ test("a draft interrupted before the first request survives a crash and is manag
   expect(restored.current()).toBe("Restore Me");
   await restored.flush();
   expect(local.size).toBe(0);
-  tab();
+  stubBrowserStorage();
   expect(team().current()).toBe("Restore Me");
 });
 
@@ -154,7 +147,7 @@ test.each([true, false])(
     expect(reopened.current()).toBe("Newest");
     await reopened.flush();
     expect(local.size).toBe(0);
-    tab();
+    stubBrowserStorage();
     expect(team().current()).toBe("Newest");
   },
 );
@@ -164,11 +157,11 @@ test("an older private session cannot resurrect a discarded lineup", async () =>
   side.stage(partial);
   const before = new Map(local);
   await side.flush();
-  tab();
+  stubBrowserStorage();
   const other = lineup();
   other.discard();
   await other.flush();
-  tab(before);
+  stubBrowserStorage(before);
   const restored = lineup();
   expect(restored.current()).toBe(slots());
   expect(restored.pending()).toBe(false);
@@ -186,7 +179,7 @@ test("a lost response after publishing cannot restore a previous draft", async (
     throw new Error("Missing draft");
   }
   server.set("teamName", publishedDraft("teamName", raw));
-  tab(offline);
+  stubBrowserStorage(offline);
   const restored = dashboardEditor(
     club,
     "teamName",
@@ -238,7 +231,7 @@ test("an untouched editor adopts a new server draft then its published value", a
 });
 
 test("blocked browser storage leaves the private server draft available", async () => {
-  vi.stubGlobal("localStorage", undefined);
+  stubBrowserStorage(null);
   const editor = lineup();
   editor.stage(partial);
   await editor.flush();
@@ -341,11 +334,11 @@ async function offlineConflict(field: "teamName" | "lineup") {
   first.stage(mine);
   save.mockRejectedValueOnce(new Error("offline"));
   await expect(first.flush()).rejects.toThrow("offline");
-  tab();
+  stubBrowserStorage();
   const other = open();
   other.stage(theirs);
   await other.flush();
-  tab(local);
+  stubBrowserStorage(local);
   await expect(first.flush()).rejects.toThrow(draftConflict);
   save.mockClear();
   const reopened = open();
@@ -395,7 +388,7 @@ for (const field of ["teamName", "lineup"] as const) {
       expect(save.mock.calls[0][0].expectedDraft).toBe(expectedDraft);
       expect(save.mock.calls[1][0]).toEqual(save.mock.calls[0][0]);
       expect(local.size).toBe(0);
-      tab();
+      stubBrowserStorage();
       expect(open().current()).toBe(mine);
       expect(open().saved()).toBe(original);
     },
@@ -404,11 +397,11 @@ for (const field of ["teamName", "lineup"] as const) {
 
 test("a further edit during review cannot be overwritten by restoring the offline version", async () => {
   const { mine, reopened } = await offlineConflict("teamName");
-  tab();
+  stubBrowserStorage();
   const newer = team();
   newer.stage("Even newer");
   await newer.flush();
-  tab(local);
+  stubBrowserStorage(local);
   reopened.resolve("offline");
   await expect(reopened.flush()).rejects.toThrow(draftConflict);
   const again = team();
@@ -420,11 +413,11 @@ test("a further edit during review cannot be overwritten by restoring the offlin
 test("a refresh during review updates the comparison, then clears a matching copy", async () => {
   const { mine, reopened } = await offlineConflict("teamName");
   const old = reopened.review();
-  tab();
+  stubBrowserStorage();
   const other = team();
   other.stage("Third");
   await other.flush();
-  tab(local);
+  stubBrowserStorage(local);
   reopened.receive("Old Team", "Old Team", other.acknowledged());
   expect(reopened.review()).not.toBe(old);
   expect(reopened.review()).toMatchObject({ current: "Third", offline: mine });
@@ -491,11 +484,11 @@ test("an interrupted discard never removes a newer server draft", async () => {
   first.stage("Before");
   await first.flush();
   first.discard();
-  tab();
+  stubBrowserStorage();
   const second = team();
   second.stage("After");
   await second.flush();
-  tab(local);
+  stubBrowserStorage(local);
   const again = team();
   again.prune();
   await again.flush();
@@ -508,21 +501,21 @@ test("an interrupted discard never removes a newer server draft", async () => {
 test("tabs sharing browser storage keep separate interrupted edits across a reload", async () => {
   const firstTab = new Map<string, string>();
   const secondTab = new Map<string, string>();
-  tab(firstTab, "sessionStorage");
+  stubBrowserStorage(local, firstTab);
   const first = team();
-  tab(secondTab, "sessionStorage");
+  stubBrowserStorage(local, secondTab);
   const second = team();
-  tab(firstTab, "sessionStorage");
+  stubBrowserStorage(local, firstTab);
   first.stage("First club");
-  tab(secondTab, "sessionStorage");
+  stubBrowserStorage(local, secondTab);
   second.stage("Second club");
   save.mockRejectedValueOnce(new Error("offline"));
   await expect(second.flush()).rejects.toThrow("offline");
-  tab(firstTab, "sessionStorage");
+  stubBrowserStorage(local, firstTab);
   await first.flush();
   expect(firstTab.size).toBe(0);
   expect(local.size).toBe(0);
-  tab(secondTab, "sessionStorage");
+  stubBrowserStorage(local, secondTab);
   const recovered = team();
   recovered.prune();
   expect(recovered.review()).toMatchObject({ current: "First club", offline: "Second club" });
@@ -534,9 +527,8 @@ test("tabs sharing browser storage keep separate interrupted edits across a relo
 });
 
 test("tab storage can recover a conflict when shared storage is unavailable", async () => {
-  vi.stubGlobal("localStorage", undefined);
   const session = new Map<string, string>();
-  tab(session, "sessionStorage");
+  stubBrowserStorage(null, session);
   team().stage("Local draft");
   server.set("teamName", JSON.stringify({ revision: "later", base: "Old Team", value: "New" }));
   const reopened = team();
@@ -550,7 +542,7 @@ test.each(["Old Team", "Different Team"])(
   "a replacement club named %s never offers or uploads a pending name or lineup",
   async (name) => {
     const session = new Map<string, string>();
-    tab(session, "sessionStorage");
+    stubBrowserStorage(local, session);
     team().stage("Obsolete");
     lineup().stage(partial);
     expect(local.size).toBe(2);

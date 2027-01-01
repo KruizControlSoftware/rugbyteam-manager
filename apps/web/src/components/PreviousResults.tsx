@@ -79,21 +79,19 @@ export function PreviousResults({
       .slice(0, 2);
     return current.length || !earlier.length ? [seasonMonth, ...earlier] : earlier;
   }, [history, seasonMonth, current.length]);
-  const month = months.includes(selected) ? selected : months[0];
-  const rows = useMemo(
-    () =>
-      month === seasonMonth
-        ? current
-        : playedResults(
-            (history ?? []).map((r) => archivedResult(r, myTeamId)),
-            myTeamId,
-            month,
-          ),
-    [month, seasonMonth, current, history, myTeamId],
-  );
+  const { month, rows } = useMemo(() => {
+    const month = months.includes(selected) ? selected : months[0];
+    if (month === seasonMonth) {
+      return { month, rows: current };
+    }
+    const archived = (history ?? [])
+      .filter((row) => row.seasonMonth === month)
+      .map((row) => archivedResult(row, myTeamId));
+    return { month, rows: playedResults(archived, myTeamId, month) };
+  }, [months, selected, seasonMonth, current, history, myTeamId]);
   return (
     <section className="mx-auto max-w-[44rem]">
-      <h2 className="mb-3 text-xl font-bold">Previous Results</h2>
+      <h2 className="font-heading mb-3 text-xl font-bold">Previous Results</h2>
       {error && <FloatingNotice message="Previous seasons could not be refreshed." />}
       <DashboardResults
         matches={rows}

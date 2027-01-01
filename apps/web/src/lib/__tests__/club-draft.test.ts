@@ -1,3 +1,4 @@
+import { stubBrowserStorage } from "@/__tests__/browser-storage";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { ClubDraftSchema } from "@rugbyteam-manager/schemas";
 import { createClubDraft, fetchClubDraft } from "../club-draft";
@@ -25,11 +26,7 @@ let server: string | null;
 beforeEach(() => {
   local.clear();
   server = null;
-  vi.stubGlobal("localStorage", {
-    getItem: (id: string) => local.get(id) ?? null,
-    setItem: (id: string, value: string) => local.set(id, value),
-    removeItem: (id: string) => local.delete(id),
-  });
+  stubBrowserStorage(local);
   api.get.mockReset().mockImplementation(() => ({ data: server ?? "null" }));
   api.save.mockReset().mockImplementation(({ managerProfileId, expectedDraft, nextDraft }) => {
     expect(managerProfileId).toBe("owner");

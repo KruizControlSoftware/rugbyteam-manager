@@ -80,6 +80,8 @@ test("the planner displays the calendar week independently of the stored schedul
           trainingRevision="initial"
           currentWeek={1}
           displayWeek={4}
+          now={new Date("2026-12-23T12:00:00Z")}
+          processedDate="2026-12-22"
           managerProfileId="me"
           players={[]}
           trainingOptions={[]}
@@ -90,8 +92,16 @@ test("the planner displays the calendar week independently of the stored schedul
     </TooltipProvider>,
   );
   expect(html).toContain("Week 4");
-  expect(html).toContain("Fri (D5)");
-  expect(html).not.toMatch(/Sat \(D6\)|Sun \(D7\)/);
+  for (const name of [
+    "Monday (28th)",
+    "Tuesday (29th)",
+    "Wednesday (23rd)",
+    "Thursday (24th)",
+    "Friday (25th)",
+  ]) {
+    expect(html).toContain(">" + name + "</h3>");
+  }
+  expect(html).not.toMatch(/Saturday|Sunday|League Match|Team Chemistry/);
 });
 
 test("clock display uses the fixture date for daylight saving and respects fractional offsets", () => {

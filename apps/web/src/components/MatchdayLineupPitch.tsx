@@ -222,7 +222,8 @@ export function MatchdayLineupPitch({
   const action = autoAssignAction(lineup, savedLineup, proposed);
   const recoveryPending = useRecoveryPending();
   const autoAssignBlocked = isSaving || Boolean(draft.review) || recoveryPending;
-  const drag = useLineupDrag(!showList && !autoAssignBlocked, draft.value, (playerId, target) => {
+  const pitchDragEnabled = !showList && !autoAssignBlocked;
+  const drag = useLineupDrag(pitchDragEnabled, draft.value, (playerId, target) => {
     if (target === "bench") {
       const source = draftPlayers.get(playerId)?.lineupSlot;
       if (source) {
@@ -587,7 +588,7 @@ export function MatchdayLineupPitch({
                       }}
                       className={`absolute flex h-14 w-[23%] -translate-x-1/2 -translate-y-1/2 flex-col justify-between rounded-lg border p-1.5 text-left shadow-md ${assignedPlayer ? "cursor-grab touch-none select-none active:cursor-grabbing" : ""} ${borderClass}`}
                     >
-                      <div className="flex items-center justify-between gap-1 text-[10px] leading-none">
+                      <div className="flex items-center justify-between gap-1 text-3xs leading-none">
                         <span className="font-bold text-sky-400">
                           #{pos.number} {pos.code}
                         </span>
@@ -617,9 +618,7 @@ export function MatchdayLineupPitch({
                           <PlayerName player={assignedPlayer} compact />
                         </div>
                       ) : (
-                        <div className="truncate text-[10px] italic text-slate-400">
-                          {pos.label}
-                        </div>
+                        <div className="truncate text-3xs italic text-slate-400">{pos.label}</div>
                       )}
                     </div>
                   </PlayerTooltip>
@@ -790,7 +789,7 @@ export function MatchdayLineupPitch({
               role="region"
               aria-label="Replacement players"
               tabIndex={0}
-              className={`h-0 flex-auto space-y-px overflow-auto opacity-75 focus-visible:outline-sky-400 ${showList ? "" : "lg:opacity-100"}`}
+              className={`font-list h-0 flex-auto space-y-px overflow-auto opacity-75 focus-visible:outline-sky-400 ${showList ? "" : "lg:opacity-100"}`}
             >
               {replacements.map((player, index) => {
                 const code = rosterPositionCode(player);
@@ -799,12 +798,18 @@ export function MatchdayLineupPitch({
                     suspended={dragging}
                     hint={
                       <>
-                        <span className={showList ? undefined : "lg:hidden"}>
+                        <span
+                          className={
+                            showList
+                              ? "font-tooltip-description"
+                              : "font-tooltip-description lg:hidden"
+                          }
+                        >
                           Dragging is unavailable in the position list. Use a position’s dropdown to
                           select this player.
                         </span>
                         {!showList && (
-                          <span className="hidden lg:block">
+                          <span className="font-tooltip-description hidden lg:block">
                             Drag this player onto the pitch to fill a position. If the position is
                             occupied, the current player returns to the replacements.
                           </span>
@@ -816,8 +821,8 @@ export function MatchdayLineupPitch({
                   >
                     <div
                       data-bench-row=""
-                      data-drag-player={showList ? undefined : player.id}
-                      className={`flex min-w-min items-center rounded-lg bg-card py-0.5 text-sm font-semibold whitespace-nowrap text-slate-100 inset-ring inset-ring-slate-800 hover:inset-ring-slate-600 ${showList ? "" : "lg:cursor-grab lg:touch-none lg:select-none lg:active:cursor-grabbing"}`}
+                      data-drag-player={pitchDragEnabled ? player.id : undefined}
+                      className={`flex min-w-min items-center rounded-lg bg-card py-0.5 text-sm font-semibold whitespace-nowrap text-slate-100 inset-ring inset-ring-slate-800 hover:inset-ring-slate-600 ${pitchDragEnabled ? "lg:cursor-grab lg:touch-none lg:select-none lg:active:cursor-grabbing" : showList ? "" : "bench-readonly-pitch"}`}
                     >
                       <span className="shrink-0 pl-1.5">
                         <span className="mr-1.5 text-xs font-bold text-amber-300">
@@ -826,7 +831,7 @@ export function MatchdayLineupPitch({
                         {player.name}&nbsp;
                       </span>
                       {code && (
-                        <span className="bench-position shrink-0 overflow-hidden font-mono text-xs text-sky-300 data-collapsed:invisible data-collapsed:w-0">
+                        <span className="bench-position shrink-0 overflow-hidden text-xs text-sky-300 data-collapsed:invisible data-collapsed:w-0">
                           <span className="inline-block">({code})&nbsp;</span>
                         </span>
                       )}

@@ -1,7 +1,6 @@
 import { TEAM_SKILL_RULES } from "@rugbyteam-manager/schemas";
 import type { TeamChemistryInput, TeamSkillKey } from "@rugbyteam-manager/schemas";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { RatingValue, ratingColor } from "@/components/ui/rating";
 
 interface TeamChemistryCardProps {
@@ -44,13 +43,13 @@ export function TeamChemistryCard({ skills, asOfDescription }: TeamChemistryCard
               {group.category}
             </h3>
 
-            <div className="space-y-4">
+            <div className="striped-rows -mx-2 overflow-hidden rounded-md">
               {group.keys.map((key) => {
                 const rule = TEAM_SKILL_RULES[key];
                 const value = skills[key];
 
                 return (
-                  <div key={key} className="space-y-1.5">
+                  <div key={key} className="space-y-1.5 p-2">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium text-slate-100">{rule.label}</span>
                       <RatingValue
@@ -61,26 +60,14 @@ export function TeamChemistryCard({ skills, asOfDescription }: TeamChemistryCard
                       />
                     </div>
 
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-950 ring-1 ring-slate-400">
                       <div
                         className={`h-full rounded-full bg-current transition-all ${ratingColor(value, key)}`}
                         style={{ width: `${Math.min(100, Math.max(0, value))}%` }}
                       />
                     </div>
 
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          className="text-left text-[11px] text-sky-300 underline decoration-dotted underline-offset-2"
-                        >
-                          What this measures
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent className="max-w-xs border-slate-700 bg-slate-950 text-xs text-slate-200">
-                        {rule.description}
-                      </TooltipContent>
-                    </Tooltip>
+                    <p className="text-sm leading-5 text-slate-300">{rule.description}</p>
                   </div>
                 );
               })}

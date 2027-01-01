@@ -731,3 +731,519 @@ test.each([
   expect(db.get).not.toHaveBeenCalled();
   expect(db.commit).not.toHaveBeenCalled();
 });
+
+test("the atomic settlement applies age gains, energy and one mentor before midnight losses", async () => {
+  db.profiles.mockResolvedValue({ data: [manager] });
+  db.players.mockResolvedValue({
+    data: [
+      { ...player, age: 22, strength: 50, agility: 40, speed: 40, templatePosition: 1 },
+      {
+        ...player,
+        id: "older",
+        age: 34,
+        strength: 50,
+        agility: 40,
+        speed: 40,
+        templatePosition: 1,
+        lineupSlot: 11,
+      },
+    ],
+  });
+  db.schedules.mockResolvedValue({
+    data: [
+      {
+        ...row,
+        id: "training",
+        trainingOptionId: "option",
+        startDay: 3,
+        weekNumber: 4,
+        durationDays: 1,
+        participantIds: ["player", "older"],
+      },
+    ],
+  });
+  db.options.mockResolvedValue({
+    data: [
+      { ...row, id: "option", playerBenefit: { energyCost: 10, strength: 4 }, durationDays: 1 },
+    ],
+  });
+  await handler();
+  const updates = db.commit.mock.calls[1][0].flatMap(({ Update }) =>
+    Update?.TableName === "Player" ? [Update] : [],
+  );
+  const values = updates.map((update) =>
+    Object.fromEntries(
+      Object.entries(update.ExpressionAttributeNames ?? {}).map(([key, field]) => [
+        field,
+        update.ExpressionAttributeValues?.[key.replace("#c", ":v")],
+      ]),
+    ),
+  );
+  expect(values[0]).toMatchObject({
+    strength: { N: "56" },
+    energy: { N: "32" },
+    agility: { N: "40" },
+    playerSynergies: { M: { older: { N: "1" } } },
+  });
+  expect(values[1]).toMatchObject({
+    strength: { N: "52" },
+    energy: { N: "27" },
+    agility: { N: "40" },
+    speed: { N: "40" },
+    playerSynergies: { M: { player: { N: "1" } } },
+  });
+});
+
+const rollover = { trigger: "midnight", time: "2026-12-24T00:00:00Z" } as const;
+
+test("midnight charges a settled day once using published roles, including a rest day", async () => {
+  vi.setSystemTime(new Date(rollover.time));
+  const settled = {
+    ...manager,
+    lastTrainedSkills: { scrumCohesion: "2026-12-09" },
+    lastProcessedGmtDate: date,
+    lastDecayCheckedGmtDate: "2026-12-22",
+  };
+  db.manager.mockResolvedValue({ data: settled });
+  db.profiles.mockResolvedValue({ data: [settled], nextToken: "page2" });
+  db.players.mockResolvedValue({
+    data: [
+      {
+        ...player,
+        age: 34,
+        templatePosition: 1,
+        lineupSlot: 11,
+        strength: 52,
+        agility: 40,
+        speed: 40,
+        discipline: 30,
+        lastTrainedAttributes: { discipline: "2026-12-16", strength: date },
+      },
+    ],
+  });
+  await expect(handler(rollover)).resolves.toMatchObject({ nextToken: "page2", failed: false });
+  const items = db.commit.mock.calls[0][0];
+  const change = items[1].Update;
+  const fields = Object.fromEntries(
+    Object.entries(change?.ExpressionAttributeNames ?? {}).map(([key, field]) => [
+      field,
+      change?.ExpressionAttributeValues?.[key.replace("#c", ":v")]?.N,
+    ]),
+  );
+  expect(fields).toMatchObject({ strength: "51", agility: "38", speed: "38", discipline: "28" });
+  expect(fields.energy).toBeUndefined();
+  expect(items[2].Update?.ConditionExpression).toContain("lastDecayCheckedGmtDate < :through");
+  expect(items[2].Update?.ExpressionAttributeValues?.[":v0"]).toEqual({ N: "65" });
+  expect(items[2].Update?.ExpressionAttributeValues?.[":through"]).toEqual({ S: date });
+  db.manager.mockResolvedValue({ data: { ...settled, lastDecayCheckedGmtDate: date } });
+  await handler(rollover);
+  expect(db.commit).toHaveBeenCalledTimes(1);
+});
+
+const login = { fieldName: "settleTrainingOnLogin", identity: { sub: "club" }, arguments: {} };
+
+test("only the signed-in club can process training and only after the server cutoff", async () => {
+  vi.setSystemTime(new Date(date + "T15:59:59Z"));
+  await expect(handler({ ...login, arguments: { time: now } })).resolves.toBe(true);
+  expect(db.manager).not.toHaveBeenCalled();
+  vi.setSystemTime(new Date(date + "T16:00:00Z"));
+  await expect(handler({ ...login, identity: null })).rejects.toThrow("Unauthorized");
+  await expect(handler({ ...login, arguments: { managerProfileId: "other" } })).rejects.toThrow(
+    "another club",
+  );
+  expect(db.manager).toHaveBeenCalledWith({ id: "club" });
+  expect(db.profiles).not.toHaveBeenCalled();
+  expect(db.commit).not.toHaveBeenCalled();
+});
+
+test.each([true, false])(
+  "login holds match-day rest until midnight, later match %s",
+  async (played) => {
+    vi.setSystemTime(new Date(date + "T16:00:00Z"));
+    const profile = { ...manager, owner: "club::user", lastDecayCheckedGmtDate: "2026-12-22" };
+    db.manager.mockResolvedValue({ data: profile });
+    db.players.mockResolvedValue({ data: [{ ...player, owner: profile.owner, lineupSlot: 1 }] });
+    await expect(handler(login)).resolves.toBe(true);
+    expect(settlementValue("Player", "energy")?.N).toBe("42");
+    const pendingTrainingRest = settlementValue("ManagerProfile", "pendingTrainingRest")?.S;
+    expect(pendingTrainingRest).toBe('["player"]');
+    const settled = { ...profile, lastProcessedGmtDate: date, pendingTrainingRest };
+    db.manager.mockResolvedValue({ data: settled });
+    await handler(login);
+    expect(db.commit).toHaveBeenCalledTimes(2);
+    vi.setSystemTime(new Date(rollover.time));
+    db.profiles.mockResolvedValue({ data: [settled] });
+    db.players.mockResolvedValue({
+      data: [{ ...player, owner: profile.owner, energy: 42, lineupSlot: 1 }],
+    });
+    if (played) {
+      db.home.mockResolvedValue({ data: [{ ...lateMatch, homeTeamId: "club" }] });
+    }
+    await handler(rollover);
+    expect(settlementValue("Player", "energy")?.N).toBe(played ? undefined : "48");
+    expect(settlementValue("ManagerProfile", "pendingTrainingRest")?.S).toBe("[]");
+  },
+);
+
+test.each([
+  { stage: "initial read", message: "Could not confirm the training date." },
+  { stage: "checkpoint read", message: "Could not verify training completion." },
+  { stage: "pending checkpoint", message: "Training is still pending." },
+])(
+  "midnight preserves the failure cause and skips losses on a failed $stage",
+  async ({ stage, message }) => {
+    vi.setSystemTime(new Date(rollover.time));
+    db.profiles.mockResolvedValue({ data: [manager] });
+    db.get.mockResolvedValue({ data: { ...journal, status: "completed" } });
+    const failure = { errors: [{ message: "Read failed" }] };
+    if (stage === "initial read") {
+      db.manager.mockResolvedValueOnce(failure);
+    } else if (stage === "checkpoint read") {
+      db.manager
+        .mockResolvedValueOnce({ data: manager })
+        .mockResolvedValueOnce({ data: manager })
+        .mockResolvedValueOnce(failure);
+    }
+    await expect(handler(rollover)).rejects.toMatchObject({
+      message: "Training rollover pending for 1 clubs.",
+      cause: { message },
+    });
+    expect(db.commit).not.toHaveBeenCalled();
+  },
+);
+
+test("midnight retries failed training and propagates a failure flag to the last page", async () => {
+  vi.setSystemTime(new Date(rollover.time));
+  db.profiles.mockResolvedValue({ data: [manager], nextToken: "page2" });
+  db.manager.mockResolvedValue({ data: { ...manager, lastProcessedGmtDate: "2026-12-22" } });
+  db.home.mockResolvedValue({ errors: [{ message: "Fixtures unavailable" }] });
+  await expect(handler(rollover)).rejects.toThrow("pending");
+  await expect(handler({ ...rollover, retry: 3 })).resolves.toMatchObject({
+    nextToken: "page2",
+    failed: true,
+  });
+  expect(db.commit).not.toHaveBeenCalled();
+});
+
+test.each([{ time: now }, rollover])(
+  "late training applies overdue losses once in the same journal transaction for %j",
+  async (trigger) => {
+    vi.setSystemTime(new Date(rollover.time));
+    db.profiles.mockResolvedValue({ data: [manager] });
+    db.players.mockResolvedValue({ data: [{ ...player, strength: 50, age: 22 }] });
+    db.schedules.mockResolvedValue({
+      data: [
+        {
+          ...row,
+          id: "training",
+          trainingOptionId: "option",
+          startDay: 3,
+          weekNumber: 4,
+          durationDays: 1,
+          participantIds: ["player"],
+        },
+      ],
+    });
+    db.options.mockResolvedValue({
+      data: [{ ...row, id: "option", playerBenefit: { strength: 4 }, durationDays: 1 }],
+    });
+    await handler(trigger);
+    const updates = db.commit.mock.calls[1][0].flatMap(({ Update }) => (Update ? [Update] : []));
+    for (const [field, expected] of [
+      ["strength", { N: "55" }],
+      ["lastDecayCheckedGmtDate", { S: date }],
+      ["scrumCohesion", { N: "69" }],
+    ] as const) {
+      const update = updates.find((u) =>
+        Object.values(u.ExpressionAttributeNames ?? {}).includes(field),
+      );
+      const key = Object.keys(update?.ExpressionAttributeNames ?? {}).find(
+        (k) => update?.ExpressionAttributeNames?.[k] === field,
+      );
+      expect(update?.ExpressionAttributeValues?.[key?.replace("#c", ":v") ?? ""]).toEqual(expected);
+    }
+  },
+);
+
+test.each([0, 1, 25])(
+  "awards each team skill once with %i participants and records actual capped gains",
+  async (count) => {
+    const players = Array.from({ length: 25 }, (_, i) => ({ ...player, id: "p" + i, age: 34 }));
+    db.players.mockResolvedValue({ data: players });
+    db.manager.mockResolvedValue({ data: { ...manager, scrumCohesion: 19, halfbackLink: 99 } });
+    db.schedules.mockResolvedValue({
+      data: [
+        {
+          ...row,
+          id: "t",
+          trainingOptionId: "option",
+          startDay: 3,
+          weekNumber: 4,
+          durationDays: 1,
+          participantIds: players.slice(0, count).map((p) => p.id),
+        },
+      ],
+    });
+    db.options.mockResolvedValue({
+      data: [
+        {
+          ...row,
+          id: "option",
+          teamBenefit: { scrumCohesion: 4, halfbackLink: 9 },
+          durationDays: 1,
+        },
+      ],
+    });
+    await handler(event);
+    const items = db.commit.mock.calls[1][0];
+    const value = (model: string, field: string) => {
+      const update = items.find((i) => i.Update?.TableName === model)?.Update;
+      const token = Object.entries(update?.ExpressionAttributeNames ?? {}).find(
+        ([, name]) => name === field,
+      )?.[0];
+      return update?.ExpressionAttributeValues?.[token?.replace("#c", ":v") ?? ""];
+    };
+    expect(value("ManagerProfile", "scrumCohesion")).toEqual({ N: count ? "25" : "19" });
+    expect(value("ManagerProfile", "halfbackLink")).toEqual({ N: count ? "100" : "99" });
+    expect(value("ManagerProfile", "lastTrainedSkills")?.M?.scrumCohesion?.S).toBe(
+      count ? now : undefined,
+    );
+    expect(value("TrainingSchedule", "appliedTeamGains")?.M).toEqual(
+      count ? { scrumCohesion: { N: "6" }, halfbackLink: { N: "1" } } : {},
+    );
+  },
+);
+
+function partialEntry(durationDays: number, daysCompleted: number) {
+  return {
+    ...row,
+    id: "partial",
+    trainingOptionId: "option",
+    exerciseName: "Test",
+    weekNumber: 4,
+    startDay: 1,
+    laneIndex: 0,
+    trainingLanes: 1,
+    durationDays,
+    daysCompleted,
+    status: "in_progress",
+    participantIds: ["player", "mentor"],
+  };
+}
+function settlementValue(model: string, field: string) {
+  const items = db.commit.mock.calls.at(-1)?.[0] ?? [];
+  const update = items.find((item) => item.Update?.TableName === model)?.Update;
+  const name = Object.entries(update?.ExpressionAttributeNames ?? {}).find(
+    ([, v]) => v === field,
+  )?.[0];
+  return update?.ExpressionAttributeValues?.[name?.replace("#c", ":v") ?? ""];
+}
+test.each([
+  [2, 1, 3],
+  [3, 1, 2],
+  [3, 2, 4],
+  [4, 2, 3],
+  [5, 3, 4],
+])(
+  "stopped %i-day drill with %i days awards once without recharging energy",
+  async (duration, days, strength) => {
+    const entry = partialEntry(duration, days);
+    db.manager.mockResolvedValue({
+      data: {
+        ...manager,
+        scrumCohesion: 19,
+        pendingTrainingCredits: JSON.stringify([{ dueFrom: date, entry }]),
+      },
+    });
+    db.players.mockResolvedValue({
+      data: [
+        { ...player, strength: 50, age: 25, aggression: 45, managerAttunement: 50 },
+        { ...player, id: "mentor", age: 34 },
+      ],
+    });
+    db.options.mockResolvedValue({
+      data: [
+        {
+          ...row,
+          id: "option",
+          playerBenefit: {
+            strength: 4,
+            aggression: -2,
+            moraleBoost: 6,
+            playerSynergy: 1,
+            managerAttunement: 1,
+            energyCost: 24,
+          },
+          teamBenefit: { scrumCohesion: 6 },
+        },
+      ],
+    });
+    await handler(event);
+    expect(settlementValue("Player", "strength")?.N).toBe(String(50 + strength));
+    expect(settlementValue("Player", "aggression")?.N).toBe("44");
+    const rounded = Math.round(days / duration);
+    expect(settlementValue("Player", "managerAttunement")?.N).toBe(String(50 + rounded));
+    expect(settlementValue("Player", "morale")?.N).toBe(String(75 + strength));
+    expect(settlementValue("Player", "playerSynergies")?.M?.mentor?.N).toBe(
+      rounded ? "2" : undefined,
+    );
+    expect(settlementValue("Player", "lastTrainedAttributes")?.M?.strength?.S).toBe(
+      date + "T16:00:00.000Z",
+    );
+    expect(settlementValue("ManagerProfile", "lastTrainedSkills")?.M?.scrumCohesion?.S).toBe(
+      date + "T16:00:00.000Z",
+    );
+    expect(settlementValue("Player", "energy")?.N).toBe("48");
+    expect(settlementValue("ManagerProfile", "scrumCohesion")?.N).toBe(
+      String(19 + Math.round((9 * days) / duration)),
+    );
+    expect(settlementValue("ManagerProfile", "pendingTrainingCredits")?.S).toBe("[]");
+    expect(
+      db.commit.mock.calls[1][0].some((item) => item.Update?.TableName === "TrainingSchedule"),
+    ).toBe(false);
+    db.get.mockResolvedValue({ data: { ...journal, status: "completed" } });
+    await handler(event);
+    expect(db.commit).toHaveBeenCalledTimes(2);
+  },
+);
+
+test("a delayed successful completion supersedes a pending week-end credit", async () => {
+  const entry = partialEntry(3, 1);
+  db.manager.mockResolvedValue({
+    data: {
+      ...manager,
+      currentWeek: 5,
+      pendingTrainingCredits: JSON.stringify([{ dueFrom: "2026-12-28", entry }]),
+    },
+  });
+  db.get.mockResolvedValue({ data: journal });
+  db.schedules.mockResolvedValue({ data: [entry] });
+  db.options.mockResolvedValue({
+    data: [
+      {
+        ...row,
+        id: "option",
+        teamBenefit: { scrumCohesion: 6 },
+        playerBenefit: { energyCost: 12 },
+      },
+    ],
+  });
+  await handler(event);
+  expect(settlementValue("ManagerProfile", "scrumCohesion")?.N).toBe("76");
+  expect(settlementValue("Player", "energy")?.N).toBe("34");
+  expect(settlementValue("TrainingSchedule", "status")?.S).toBe("completed");
+  expect(settlementValue("ManagerProfile", "pendingTrainingCredits")?.S).toBe("[]");
+});
+
+test("an early match defers partial awards until the cutoff and midnight writes them before losses only once", async () => {
+  const early = date + "T14:00:00.000Z";
+  const pendingTrainingCredits = JSON.stringify([{ dueFrom: date, entry: partialEntry(3, 1) }]);
+  const profile = {
+    ...manager,
+    scrumCohesion: 50,
+    pendingTrainingCredits,
+    lastDecayCheckedGmtDate: "2026-12-22",
+  };
+  db.manager.mockResolvedValue({ data: profile });
+  db.players.mockResolvedValue({
+    data: [
+      {
+        ...player,
+        strength: 50,
+        age: 25,
+        handling: 50,
+        lastTrainedAttributes: { strength: "2026-12-16" },
+      },
+    ],
+  });
+  db.options.mockResolvedValue({
+    data: [
+      {
+        ...row,
+        id: "option",
+        teamBenefit: { scrumCohesion: 6 },
+        playerBenefit: { strength: 4, handling: 1, moraleBoost: 6 },
+      },
+    ],
+  });
+  db.get.mockResolvedValue({ data: { ...journal, plan: { ...journal.plan, at: early } } });
+  vi.setSystemTime(new Date(early));
+  await handler(event);
+  expect(settlementValue("Player", "strength")?.N).toBe("50");
+  const raw =
+    settlementValue("ManagerProfile", "pendingTrainingCredits")?.S ?? pendingTrainingCredits;
+  expect(JSON.parse(raw)).toHaveLength(1);
+  const settled = { ...profile, pendingTrainingCredits: raw, lastProcessedGmtDate: date };
+  db.profiles.mockResolvedValue({ data: [settled] });
+  db.manager.mockResolvedValue({ data: settled });
+  vi.setSystemTime(new Date(rollover.time));
+  await handler(rollover);
+  expect(settlementValue("Player", "strength")?.N).toBe("51");
+  expect(settlementValue("ManagerProfile", "scrumCohesion")?.N).toBe("51");
+  expect(settlementValue("ManagerProfile", "lastTrainedSkills")?.M?.scrumCohesion?.S).toBe(
+    date + "T16:00:00.000Z",
+  );
+  expect(settlementValue("Player", "morale")?.N).toBe("77");
+  expect(settlementValue("Player", "handling")?.N).toBe("49");
+  expect(settlementValue("Player", "lastTrainedAttributes")?.M?.handling).toBeUndefined();
+  expect(settlementValue("Player", "lastTrainedAttributes")?.M?.strength?.S).toBe(
+    date + "T16:00:00.000Z",
+  );
+  expect(settlementValue("ManagerProfile", "pendingTrainingCredits")?.S).toBe("[]");
+  expect(settlementValue("Player", "energy")).toBeUndefined();
+  db.manager.mockResolvedValue({
+    data: { ...settled, lastDecayCheckedGmtDate: date, pendingTrainingCredits: "[]" },
+  });
+  await handler(rollover);
+  expect(db.commit).toHaveBeenCalledTimes(2);
+});
+
+test("late first day after rollover retains a partial award for next week without applying it to the old day", async () => {
+  const entry = { ...partialEntry(3, 0), status: "scheduled", startDay: 3 };
+  db.manager.mockResolvedValue({ data: { ...manager, currentWeek: 5 } });
+  db.get.mockResolvedValue({ data: journal });
+  db.schedules.mockResolvedValue({ data: [entry] });
+  db.options.mockResolvedValue({
+    data: [{ ...row, id: "option", playerBenefit: { strength: 4, energyCost: 12 } }],
+  });
+  await handler(event);
+  expect(settlementValue("TrainingSchedule", "daysCompleted")?.N).toBe("1");
+  expect(settlementValue("Player", "strength")?.N).toBe("0");
+  expect(
+    JSON.parse(settlementValue("ManagerProfile", "pendingTrainingCredits")?.S ?? "[]"),
+  ).toMatchObject([{ dueFrom: "2026-12-28", entry: { daysCompleted: 1 } }]);
+});
+
+test.each([
+  [2, 1],
+  [3, 1],
+  [3, 2],
+])(
+  "a displaced %i-day drill with %i retained days settles all effects and energy once",
+  async (originalDurationDays, durationDays) => {
+    const entry = {
+      ...partialEntry(durationDays, 0),
+      status: "scheduled",
+      startDay: 4 - durationDays,
+      originalDurationDays,
+    };
+    db.schedules.mockResolvedValue({ data: [entry] });
+    db.players.mockResolvedValue({ data: [{ ...player, strength: 50, age: 25 }] });
+    db.options.mockResolvedValue({
+      data: [
+        {
+          ...row,
+          id: "option",
+          teamBenefit: { scrumCohesion: 4 },
+          playerBenefit: { energyCost: 12, strength: 4 },
+        },
+      ],
+    });
+    await handler(event);
+    expect(settlementValue("TrainingSchedule", "status")?.S).toBe("completed");
+    expect(settlementValue("TrainingSchedule", "daysCompleted")?.N).toBe(String(durationDays));
+    expect(settlementValue("ManagerProfile", "scrumCohesion")?.N).toBe("74");
+    expect(settlementValue("Player", "strength")?.N).toBe("56");
+    expect(settlementValue("Player", "energy")?.N).toBe("30");
+  },
+);

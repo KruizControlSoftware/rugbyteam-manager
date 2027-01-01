@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import robotHead from "@/assets/robot-head.svg?raw";
+import robotHead from "#/assets/images/robot-head.svg?raw";
 
 export const DEFAULT_AVATAR_128 = `data:image/svg+xml;utf8,${encodeURIComponent(robotHead)}`;
 

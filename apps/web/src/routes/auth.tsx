@@ -1,4 +1,6 @@
-import { FloatingNotice } from "@/components/ui/notice";
+import { FloatingNotice, ServerConfirmation } from "@/components/ui/notice";
+import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
+import { assertServiceResult } from "@/lib/manager-data";
 import { signedOutOrThrow } from "@/lib/auth-guard";
 import { useRecovery } from "@/components/RecoveryProvider";
 import { z } from "zod";
@@ -71,6 +73,28 @@ function AuthPage() {
   // Password reset step state ('REQUEST' -> 'CONFIRM')
   const [resetStep, setResetStep] = useState<"REQUEST" | "CONFIRM">("REQUEST");
 
+  // Keep the post-login call separate from authentication. A lost reply
+  // can safely retry the same daily journal without resubmitting credentials.
+  const [settling, setSettling] = useState(false);
+  async function enterDashboard() {
+    setSettling(true);
+    try {
+      const client = await loadAmplifyDataClient();
+      const { data, errors } = await client.mutations.settleTrainingOnLogin();
+      assertServiceResult(errors, "Could not confirm training after sign-in.", data === true);
+    } catch (error) {
+      if (recover(error, enterDashboard)) {
+        return;
+      }
+      // A training failure must not lock a signed-in manager out. The
+      // planner remains locked until the match or midnight retry succeeds.
+      setServerError("Training could not be confirmed. It will be retried at rollover.");
+    } finally {
+      setSettling(false);
+    }
+    await navigate({ to: "/", replace: true });
+  }
+
   // --- 1. LOGIN FORM ---
   const loginForm = useForm({
     defaultValues: { email: "", password: "" },
@@ -92,7 +116,7 @@ function AuthPage() {
 
         if (result.isSignedIn) {
           forgetRegistration(value.email);
-          await navigate({ to: "/", replace: true });
+          await enterDashboard();
         }
       } catch (error) {
         if (recover(error, () => loginForm.handleSubmit())) {
@@ -306,11 +330,31 @@ function AuthPage() {
     resetForm.reset({ email, code: "", newPassword: "" }, { keepDefaultValues: true });
   }
 
+  const signingIn = useStore(loginForm.store, (state) => state.isSubmitting);
+  const registering = useStore(registerForm.store, (state) => state.isSubmitting);
+  const resetting = useStore(resetForm.store, (state) => state.isSubmitting);
   const loginAttempt = useStore(loginForm.store, (state) => state.submissionAttempts);
   const registerAttempt = useStore(registerForm.store, (state) => state.submissionAttempts);
   const resetAttempt = useStore(resetForm.store, (state) => state.submissionAttempts);
   return (
     <div className="flex min-h-screen items-center justify-center px-4">
+      <ServerConfirmation
+        action={
+          settling
+            ? "Checking today’s training"
+            : busy === "confirm"
+              ? "Verifying email"
+              : busy === "resend"
+                ? "Sending verification code"
+                : signingIn
+                  ? "Signing in"
+                  : registering
+                    ? "Creating account"
+                    : resetting
+                      ? "Resetting password"
+                      : undefined
+        }
+      />
       <Card className="w-full max-w-md border-slate-800">
         <CardHeader className="text-center">
           <CardTitle className="text-2xl font-bold tracking-tight">Robo-Rugby Manager</CardTitle>

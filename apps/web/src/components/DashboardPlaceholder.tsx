@@ -9,6 +9,10 @@ const pages = {
     title: "Message Center",
     description: "Mail and message features are still to be discussed.",
   },
+  preferences: {
+    title: "Preferences",
+    description: "Your game preferences will appear here.",
+  },
   wiki: {
     title: "Wiki",
     description: "Guides to the game’s rules and mechanics will appear here.",

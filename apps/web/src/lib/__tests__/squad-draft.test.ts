@@ -1,3 +1,4 @@
+import { stubBrowserStorage } from "../../__tests__/browser-storage";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import {
   createDraftWriter,
@@ -20,14 +21,6 @@ afterEach(() => {
 });
 
 const key = "rugby:squad:club";
-function useTab(storage: Map<string, string>) {
-  vi.stubGlobal("localStorage", {
-    getItem: (id: string) => storage.get(id) ?? null,
-    setItem: (id: string, value: string) => storage.set(id, value),
-    removeItem: (id: string) => storage.delete(id),
-  });
-}
-
 test("refresh in a second private tab never republishes a cancelled edit", async () => {
   const first = new Map<string, string>();
   const second = new Map<string, string>();
@@ -38,21 +31,21 @@ test("refresh in a second private tab never republishes a cancelled edit", async
     server = nextDraft;
     return { data: true };
   });
-  useTab(first);
+  stubBrowserStorage(first);
   const original = createSquadDraftWriter("club", key, server);
   original.stage(edit);
   await original.flush();
   expect(first.has(key)).toBe(false);
-  useTab(second);
+  stubBrowserStorage(second);
   second.set(key, edit); // Private storage left by the old editor.
   const other = createSquadDraftWriter("club", key, server);
   other.stage(squadDraftSource(key, server));
   await other.flush();
   expect(save).toHaveBeenCalledTimes(1);
-  useTab(first);
+  stubBrowserStorage(first);
   original.stage(null);
   await original.flush();
-  useTab(second);
+  stubBrowserStorage(second);
   await other.flush(); // pagehide
   const reopened = createSquadDraftWriter("club", key, server);
   reopened.stage(squadDraftSource(key, server));
@@ -63,7 +56,7 @@ test("refresh in a second private tab never republishes a cancelled edit", async
 
 test("interrupted edits resume only against the same server revision", async () => {
   const storage = new Map<string, string>();
-  useTab(storage);
+  stubBrowserStorage(storage);
   const writer = createSquadDraftWriter("club", key, "open");
   writer.stage("changed");
   save.mockRejectedValueOnce(new Error("offline"));
@@ -81,7 +74,7 @@ test("interrupted edits resume only against the same server revision", async () 
 
 test("cancelling during a write clears the acknowledged edit without losing the cancellation on reload", async () => {
   const storage = new Map<string, string>();
-  useTab(storage);
+  stubBrowserStorage(storage);
   const writer = createSquadDraftWriter("club", key, "open");
   save.mockResolvedValue({ data: true });
   writer.stage("changed");

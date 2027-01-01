@@ -73,6 +73,7 @@ export const handler: Schema["createTrainingOptionForManager"]["functionHandler"
     description: input.description,
     level: input.level,
     eligible: input.eligible,
+    tacticalUnits: input.tacticalUnits,
     maxParticipants: input.maxParticipants,
     durationDays: input.durationDays,
     trainingLanes: input.trainingLanes,

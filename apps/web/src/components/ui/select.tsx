@@ -2,9 +2,92 @@ import * as React from "react";
 import { cn } from "cn";
 import { CheckIcon, ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import { Select as SelectPrimitive } from "radix-ui";
+import { AppMenu, AppMenuCheckboxItem, AppMenuRadioGroup } from "./app-menu";
 
 function Select({ ...props }: React.ComponentProps<typeof SelectPrimitive.Root>) {
   return <SelectPrimitive.Root data-slot="select" {...props} />;
+}
+
+// Adjacent filters share the non-modal menu so one click can switch between
+// them. Checkbox choices stay open while a radio choice closes the menu.
+type FilterChoice = { label: string; value: string; hint?: string };
+type FilterSelectProps = {
+  label: string;
+  className?: string;
+} & (
+  | {
+      multiple: true;
+      hint: string;
+      allLabel: string;
+      options: ReadonlyArray<string>;
+      value: ReadonlyArray<string>;
+      onValueChange: (values: Array<string>) => void;
+    }
+  | {
+      multiple?: false;
+      options: ReadonlyArray<FilterChoice>;
+      value: string;
+      onValueChange: (value: string) => void;
+    }
+);
+
+export function FilterSelect(props: FilterSelectProps) {
+  const summaryId = React.useId();
+  const current = props.multiple
+    ? undefined
+    : props.options.find((item) => item.value === props.value);
+  const summary = props.multiple
+    ? props.value.length > 1
+      ? props.value.length + " selected"
+      : (props.value[0] ?? props.allLabel)
+    : current?.label;
+  return (
+    <AppMenu
+      trigger={
+        <button
+          type="button"
+          className={cn("flex items-center justify-between gap-1", props.className)}
+          aria-label={props.label}
+          aria-describedby={summaryId}
+          aria-description={props.multiple ? props.hint : current?.hint}
+        >
+          <span id={summaryId} className="truncate">
+            {summary}
+          </span>
+          <ChevronDownIcon aria-hidden className="size-4 shrink-0 opacity-60" />
+        </button>
+      }
+    >
+      {props.multiple ? (
+        [props.allLabel, ...props.options].map((text, index) => {
+          const all = index === 0;
+          const checked = all ? !props.value.length : props.value.includes(text);
+          return (
+            <AppMenuCheckboxItem
+              key={text}
+              label={text}
+              checked={checked}
+              onChange={() =>
+                props.onValueChange(
+                  all
+                    ? []
+                    : checked
+                      ? props.value.filter((v) => v !== text)
+                      : [...props.value, text],
+                )
+              }
+            />
+          );
+        })
+      ) : (
+        <AppMenuRadioGroup
+          options={props.options}
+          value={props.value}
+          onValueChange={props.onValueChange}
+        />
+      )}
+    </AppMenu>
+  );
 }
 
 function SelectGroup({ ...props }: React.ComponentProps<typeof SelectPrimitive.Group>) {

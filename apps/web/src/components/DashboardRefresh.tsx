@@ -1,6 +1,7 @@
-import { createContext, useContext, useLayoutEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState } from "react";
 import type { ClubIdentity } from "@/lib/manager-data";
 import type { CachedDraft } from "@/lib/dashboard-draft";
+import type { TrainingPreview } from "@/lib/training-planner";
 import type { ReactNode } from "react";
 import { createDashboardResume } from "@/lib/dashboard-resume";
 import { createDashboardSave } from "@/lib/dashboard-save";
@@ -9,6 +10,7 @@ import { createAnnouncedMatches } from "@/lib/announced-matches";
 import { createDashboardRollover } from "@/lib/dashboard-rollover";
 import type { DashboardSnapshot, RolloverReady } from "@/lib/dashboard-rollover";
 import { useRecovery, useRecoveryPending } from "./RecoveryProvider";
+import { ServerConfirmation } from "./ui/notice";
 
 export const DashboardClub = createContext<ClubIdentity | null>(null);
 export function useDashboardClub() {
@@ -20,6 +22,10 @@ export function useDashboardClub() {
 }
 
 const Revision = createContext(0);
+const Refreshing = createContext(false);
+export function useDashboardRefreshing() {
+  return useContext(Refreshing);
+}
 const FixtureRevision = createContext(0);
 const Announcements = createContext<ReturnType<typeof createAnnouncedMatches> | null>(null);
 const Drafts = createContext<{
@@ -59,19 +65,36 @@ export function useLineupSave() {
   return save;
 }
 
-function useSaveOwner() {
+function useSaveOwner<Preview extends object = never>() {
   const beginWrite = useDashboardWrite();
   const recover = useRecovery();
   const [pending, setPending] = useState<string | null>(null);
-  const [owner] = useState(() => createDashboardSave(beginWrite, recover, setPending));
+  const [preview, setPreview] = useState<Preview>();
+  const [confirmation, setConfirmation] = useState<string>();
+  const [owner] = useState(() =>
+    createDashboardSave<Preview>(beginWrite, recover, setPending, setPreview, setConfirmation),
+  );
   useLayoutEffect(() => owner.mount(), [owner]);
-  return useMemo(() => ({ ...owner, pending }), [owner, pending]);
+  return useMemo(
+    () => ({ ...owner, pending, preview, confirmation }),
+    [owner, pending, preview, confirmation],
+  );
 }
 
-type SaveGroup = "profile" | "training" | "kickoff" | "match";
-const Saves = createContext<Record<SaveGroup, ReturnType<typeof useSaveOwner>> | null>(null);
+type SavePreviews = {
+  profile: never;
+  training: TrainingPreview;
+  kickoff: { time: string };
+  match: never;
+};
+const Saves = createContext<
+  | {
+      [K in keyof SavePreviews]: ReturnType<typeof useSaveOwner<SavePreviews[K]>>;
+    }
+  | null
+>(null);
 
-export function useDashboardSave(group: SaveGroup) {
+export function useDashboardSave<K extends keyof SavePreviews>(group: K) {
   const saves = useContext(Saves);
   if (!saves) {
     throw new Error("Please reload to verify the current club.");
@@ -83,12 +106,15 @@ export function DashboardSaveProvider({ children }: { children: ReactNode }) {
   const beginWrite = useDashboardWrite();
   const recover = useRecovery();
   const [isSaving, setSaving] = useState(false);
-  const [publication] = useState(() => createLineupPublication(beginWrite, recover, setSaving));
+  const [lineupConfirmation, setLineupConfirmation] = useState<string>();
+  const [publication] = useState(() =>
+    createLineupPublication(beginWrite, recover, setSaving, setLineupConfirmation),
+  );
   useLayoutEffect(() => publication.mount(), [publication]);
   const value = useMemo(() => ({ publication, isSaving }), [publication, isSaving]);
   const profile = useSaveOwner();
-  const training = useSaveOwner();
-  const kickoff = useSaveOwner();
+  const training = useSaveOwner<TrainingPreview>();
+  const kickoff = useSaveOwner<{ time: string }>();
   const match = useSaveOwner();
   const saves = useMemo(
     () => ({ profile, training, kickoff, match }),
@@ -96,6 +122,17 @@ export function DashboardSaveProvider({ children }: { children: ReactNode }) {
   );
   return (
     <Saves.Provider value={saves}>
+      <ServerConfirmation
+        action={[
+          lineupConfirmation,
+          profile.confirmation,
+          match.confirmation,
+          training.confirmation,
+          kickoff.confirmation,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+      />
       <LineupSave.Provider value={value}>{children}</LineupSave.Provider>
     </Saves.Provider>
   );
@@ -176,6 +213,11 @@ export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubId
     [snapshot, baseline, fields, recoverDraft],
   );
   const [resume] = useState(() => createDashboardResume<T | null>());
+  const [refreshing, setRefreshing] = useState(false);
+  const requestRefresh = useCallback(() => {
+    setRefreshing(true);
+    resume.request();
+  }, [resume]);
   const [fixtureRevision, setFixtureRevision] = useState(0);
   const [announcements] = useState(() =>
     createAnnouncedMatches(baseline.profile.id, resume.requestFixtures, () => {
@@ -194,6 +236,7 @@ export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubId
     return resume.watch({
       read: () => read(rollover.ready),
       apply(value) {
+        setRefreshing(false);
         rollover.checked(value);
         if (!value) {
           // A pending rollover skips the full read. A live match can still start.
@@ -204,6 +247,7 @@ export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubId
         setRevision((value) => value + 1);
       },
       failure(error, retry) {
+        setRefreshing(false);
         if (!recover(error, retry)) {
           recover(new Error("Please reload to verify the latest club data.", { cause: error }));
         }
@@ -218,7 +262,9 @@ export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubId
             <Announcements.Provider value={announcements}>
               <FixtureRevision.Provider value={fixtureRevision}>
                 <DashboardSaveProvider>
-                  {children(editors.active, resume.request)}
+                  <Refreshing.Provider value={refreshing}>
+                    {children(editors.active, requestRefresh)}
+                  </Refreshing.Provider>
                 </DashboardSaveProvider>
               </FixtureRevision.Provider>
             </Announcements.Provider>

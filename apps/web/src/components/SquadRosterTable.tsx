@@ -1,4 +1,5 @@
 import { PlayerTooltip } from "./SquadPlayerAttributes";
+import { PlayerAge } from "./PlayerAge";
 import { PlayerName, PlayerQuality } from "./PlayerName";
 import { BackToTop } from "./BackToTop";
 import type { RosterCategory } from "@/lib/roster";
@@ -7,6 +8,7 @@ import {
   playerAttributePriority,
   rosterAttributes,
   rosterCategories,
+  rosterColors,
   rosterGroup,
   rosterPosition,
   rosterPositionLabel,
@@ -61,7 +63,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { TextHint, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { CircleHelp, Search, TriangleAlert } from "lucide-react";
 
 interface SquadRosterTableProps {
@@ -83,11 +85,12 @@ type RosterRow = VirtualPlayer & {
   boundaryHits: ReadonlyArray<string>;
 };
 
+const rosterHelp =
+  "Today's training, regeneration and injury effects are projections and have no impact on today's matches.";
 const columnHelper = createColumnHelper<typeof features, RosterRow>();
 
 type StatusFilter = "ALL" | PlayerStatus;
 type SpecialityFilter = "ALL" | PositionGroup;
-const rosterColors = ["text-green-400", "text-blue-400", "text-orange-400"] as const;
 const categoryHints: Record<RosterCategory, string> = {
   ALL: "Show all 16 attributes for the players currently listed.",
   "Core Physical":
@@ -114,6 +117,7 @@ function getAttributeValue(player: VirtualPlayer, key: DisplayAttributeKey) {
   const value = player[key];
   return typeof value === "number" ? (
     <RatingValue
+      descriptiveTooltip
       value={value}
       attribute={key}
       player={player}
@@ -153,12 +157,12 @@ function RosterName({ player }: { player: VirtualPlayer }) {
         <button
           ref={trigger}
           type="button"
-          className="min-w-0 cursor-default text-left no-underline"
+          className="font-list min-w-0 cursor-default text-left no-underline"
         >
           <PlayerName player={player} compact />
         </button>
       </TooltipTrigger>
-      <TooltipContent className="flex items-center gap-1.5 bg-slate-950 text-slate-100">
+      <TooltipContent className="font-tooltip-description flex items-center gap-1.5 bg-slate-950 text-slate-100">
         {rosterPositionLabel(player)}
         {showTooltipStars && <PlayerQuality value={calculatePlayerQuality(player)} alwaysVisible />}
       </TooltipContent>
@@ -223,7 +227,9 @@ function AttributeHeader({
             <PriorityLabel columnWide priority={priorities.values().next().value} />
           )}
         </div>
-        <p className="mt-1 text-xs leading-relaxed text-slate-300">{rule.description}</p>
+        <p className="font-tooltip-description mt-1 text-xs leading-relaxed text-slate-300">
+          {rule.description}
+        </p>
       </TooltipContent>
     </Tooltip>
   );
@@ -295,7 +301,7 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
                       className="size-4 shrink-0 text-orange-400"
                     />
                   </TooltipTrigger>
-                  <TooltipContent>
+                  <TooltipContent className="font-tooltip-description">
                     The saved value reached a limit. The earlier value may be approximate for{" "}
                     {hits.join(", ")}.
                   </TooltipContent>
@@ -309,19 +315,25 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
         header: "Speciality",
         sortFn: (a, b) => rosterPositionOrder(a.original) - rosterPositionOrder(b.original),
         cell: (info) => (
-          <span className="inline-flex items-center rounded bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300">
-            {info.getValue()}
-          </span>
+          <TextHint text={rosterPositionLabel(info.row.original)}>
+            <span
+              tabIndex={0}
+              className="roster-badge inline-flex items-center rounded bg-slate-800 px-2 py-0.5 font-medium text-sky-300"
+            >
+              {info.getValue()}
+            </span>
+          </TextHint>
         ),
       }),
       columnHelper.accessor("age", {
         header: "Age",
+        cell: (info) => <PlayerAge age={info.getValue()} />,
       }),
       columnHelper.accessor("managerAttunement", {
         header: "Loyalty",
         sortDescFirst: true,
         cell: (info) => (
-          <RatingBadge value={info.getValue()} className="inline-flex items-center" />
+          <RatingBadge value={info.getValue()} className="roster-badge inline-flex items-center" />
         ),
       }),
       columnHelper.display({
@@ -385,24 +397,30 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div>
             <CardTitle className="flex items-center gap-1.5 text-xl font-bold">
-              Club Roster
+              <TextHint text={rosterHelp}>
+                <span>Club Roster</span>
+              </TextHint>
               <Tooltip open={helpOpen} onOpenChange={setHelpOpen}>
                 <TooltipTrigger asChild>
                   <button
                     type="button"
                     className="grid size-8 shrink-0 place-items-center text-sky-300 hover:text-sky-100"
                     aria-label="About the club roster"
+                    onPointerEnter={(event) => {
+                      if (event.pointerType === "mouse") {
+                        setHelpOpen(true);
+                      }
+                    }}
                     onClick={() => setHelpOpen(true)}
                   >
                     <CircleHelp className="size-5" />
                   </button>
                 </TooltipTrigger>
                 <TooltipContent
-                  className="max-w-[min(22rem,90vw)] bg-slate-950 text-slate-100"
+                  className="font-tooltip-description max-w-[min(22rem,90vw)] bg-slate-950 text-slate-100"
                   sideOffset={6}
                 >
-                  Today&apos;s training, regeneration and injury effects are projections and have no
-                  impact on today&apos;s matches.
+                  {rosterHelp}
                 </TooltipContent>
               </Tooltip>
             </CardTitle>
@@ -524,7 +542,7 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
                           {/* Changing the sort glyph must not resize either column. */}
                           <span
                             aria-hidden="true"
-                            className="w-3 shrink-0 text-center text-[10px] text-slate-500"
+                            className="w-3 shrink-0 text-center text-3xs text-slate-500"
                           >
                             {sorted === "asc" ? "▲" : sorted === "desc" ? "▼" : "⇅"}
                           </span>
@@ -557,7 +575,11 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
                                     : "max-w-[min(21rem,90vw)]"
                                 }`}
                               >
-                                {help}
+                                {typeof help === "string" ? (
+                                  <span className="font-tooltip-description">{help}</span>
+                                ) : (
+                                  help
+                                )}
                               </TooltipContent>
                             </Tooltip>
                           ) : (
@@ -570,13 +592,13 @@ export function SquadRosterTable({ players, possibleBoundaryHits }: SquadRosterT
                 ))}
               </TableHeader>
 
-              <TableBody>
+              <TableBody className="font-list roster-rows striped-rows">
                 {rows.map((row) => (
                   <TableRow key={row.id} className="border-slate-800 hover:bg-slate-800/50">
                     {row.getAllCells().map((cell) => (
                       <TableCell
                         key={cell.id}
-                        className="whitespace-nowrap text-xs tabular-nums text-slate-200"
+                        className="whitespace-nowrap tabular-nums text-slate-200"
                       >
                         {flexRender(cell.column.columnDef.cell, cell.getContext())}
                       </TableCell>
@@ -750,7 +772,7 @@ function SynergyMatrix({
                       </span>{" "}
                       <span className="whitespace-nowrap text-white">({mate.age})</span>
                     </div>
-                    <div className="text-[11px] text-slate-400">{rosterPositionLabel(mate)}</div>
+                    <div className="text-2xs text-slate-400">{rosterPositionLabel(mate)}</div>
                   </div>
                   <RatingBadge
                     value={level}

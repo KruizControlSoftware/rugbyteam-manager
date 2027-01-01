@@ -39,7 +39,7 @@ export function MatchFlowNotification({
       aria-label={title}
       className={`match-notice flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-1.5 py-1 text-xs font-semibold text-white sm:gap-3 sm:px-3 sm:text-sm ${palette}`}
     >
-      <TextHint text={teams}>
+      <TextHint functional text={teams}>
         <div className="flex min-w-0 flex-1 items-center justify-center gap-1">
           <span className="truncate">
             <TeamName name={match.homeTeamName} bot={match.homeIsBot} />
@@ -53,7 +53,7 @@ export function MatchFlowNotification({
       <span className="shrink-0 font-bold tabular-nums" aria-live="polite" aria-atomic="true">
         {score}
       </span>
-      <TextHint text={clock.label}>
+      <TextHint functional text={clock.label}>
         <span
           role="timer"
           aria-label={clock.label}

@@ -1,3 +1,4 @@
+import { CheckIcon } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
@@ -93,5 +94,65 @@ export function AppMenuItem({ children, hint }: { children: ReactElement; hint?:
         {children}
       </DropdownMenu.Item>
     </TextHint>
+  );
+}
+
+const choiceStyle =
+  "flex min-h-9 cursor-pointer items-center gap-2 rounded-md px-2 text-sm outline-none select-none data-[highlighted]:bg-sky-800";
+
+export function AppMenuCheckboxItem({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: () => void;
+}) {
+  return (
+    <DropdownMenu.CheckboxItem
+      checked={checked}
+      onSelect={(event) => event.preventDefault()}
+      onCheckedChange={onChange}
+      className={choiceStyle}
+    >
+      <span className="flex size-4 items-center justify-center rounded border border-slate-400">
+        <DropdownMenu.ItemIndicator>
+          <CheckIcon aria-hidden className="size-3.5" />
+        </DropdownMenu.ItemIndicator>
+      </span>
+      {label}
+    </DropdownMenu.CheckboxItem>
+  );
+}
+
+export function AppMenuRadioGroup({
+  options,
+  value,
+  onValueChange,
+}: {
+  options: ReadonlyArray<{ value: string; label: string; hint?: string }>;
+  value: string;
+  onValueChange: (value: string) => void;
+}) {
+  return (
+    <DropdownMenu.RadioGroup value={value} onValueChange={onValueChange}>
+      {options.map(({ value, label, hint }) => (
+        <DropdownMenu.RadioItem
+          key={value}
+          value={value}
+          className={choiceStyle}
+          aria-description={hint}
+          data-slot="select-item"
+        >
+          <span className="size-4">
+            <DropdownMenu.ItemIndicator>
+              <CheckIcon aria-hidden className="size-4" />
+            </DropdownMenu.ItemIndicator>
+          </span>
+          {label}
+        </DropdownMenu.RadioItem>
+      ))}
+    </DropdownMenu.RadioGroup>
   );
 }

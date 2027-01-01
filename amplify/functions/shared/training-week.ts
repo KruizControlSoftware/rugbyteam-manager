@@ -3,7 +3,9 @@ import type { generateClient } from "aws-amplify/data";
 import { z } from "zod";
 import {
   TrainingScheduleEntrySchema,
-  canFitInCell,
+  hasPartialTraining,
+  readTrainingCredits,
+  trainingSlotsOverlap,
   sharesTrainingDay,
 } from "@rugbyteam-manager/schemas";
 import type { TrainingScheduleEntry } from "@rugbyteam-manager/schemas";
@@ -31,6 +33,10 @@ export function trainingManager(row: Row | undefined) {
     id,
     owner,
     week: Number(row.currentWeek?.N ?? 1),
+    processed: row.lastProcessedGmtDate?.S,
+    pendingCredits: row.pendingTrainingCredits?.S,
+    nextPlan: row.nextTrainingPlan?.S,
+    weekStart: row.lastTrainingWeekStart?.S,
     revision: row.trainingRevision?.S ?? "initial",
     ids: row.trainingScheduleIds?.L?.map((attr) => z.string().min(1).parse(attr.S)),
   };
@@ -76,6 +82,11 @@ export async function readBooking(manager: TrainingManager, id: string) {
     startDay: Number(row.startDay?.N),
     laneIndex: Number(row.laneIndex?.N),
     durationDays: Number(row.durationDays?.N),
+    laneMasks: row.laneMasks?.S,
+    originalStartDay: row.originalStartDay?.N ? Number(row.originalStartDay.N) : undefined,
+    originalDurationDays: row.originalDurationDays?.N
+      ? Number(row.originalDurationDays.N)
+      : undefined,
     trainingLanes: Number(row.trainingLanes?.N),
     daysCompleted: Number(row.daysCompleted?.N ?? 0),
     status: row.status?.S,
@@ -117,9 +128,7 @@ export function checkBooking(
   others: ReadonlyArray<TrainingScheduleEntry>,
   entry: TrainingScheduleEntry,
 ) {
-  if (
-    !canFitInCell(others, entry.startDay, entry.laneIndex, entry.durationDays, entry.trainingLanes)
-  ) {
+  if (others.some((other) => trainingSlotsOverlap(entry, other))) {
     throw new Error("One or more training slots are occupied. Please reload.");
   }
   if (
@@ -138,8 +147,17 @@ export function changeWeek(
   revision: string,
   ids: Array<string>,
   at: string,
-  weekStart?: string,
-  advance = false,
+  {
+    weekStart,
+    advance,
+    plan,
+    ended = [],
+  }: {
+    weekStart?: string;
+    advance?: boolean;
+    plan?: { raw: string; settledDate: string };
+    ended?: ReadonlyArray<Booking>;
+  } = {},
 ): TransactWriteItem {
   const fields: Row = {
     trainingRevision: valueOf(revision),
@@ -149,11 +167,30 @@ export function changeWeek(
   if (weekStart) {
     fields.lastTrainingWeekStart = valueOf(weekStart);
   }
+  if (plan || (advance && manager.nextPlan)) {
+    fields.nextTrainingPlan = valueOf(plan?.raw);
+  }
   if (advance) {
     fields.currentWeek = valueOf(manager.week + 1);
     fields.currentTrainingDay = valueOf(1);
   }
+  const credits = ended.filter(hasPartialTraining).map((entry) => ({
+    dueFrom: weekStart ?? at.slice(0, 10),
+    entry: TrainingScheduleEntrySchema.parse(entry),
+  }));
+  if (credits.length) {
+    fields.pendingTrainingCredits = valueOf(
+      JSON.stringify([...readTrainingCredits(manager.pendingCredits), ...credits]),
+    );
+  }
   const update = fieldsForUpdate(fields);
+  // A concurrent settlement can consume credits without changing the schedule revision.
+  if (credits.length && manager.pendingCredits) {
+    update.ExpressionAttributeValues[":credits"] = valueOf(manager.pendingCredits);
+  }
+  if (plan) {
+    update.ExpressionAttributeValues[":settled"] = valueOf(plan.settledDate);
+  }
   const first = manager.revision === "initial";
   if (!first) {
     update.ExpressionAttributeValues[":prior"] = valueOf(manager.revision);
@@ -173,7 +210,13 @@ export function changeWeek(
         " AND " +
         (first
           ? "(attribute_not_exists(trainingRevision) OR attribute_type(trainingRevision, :nullType))"
-          : "trainingRevision = :prior"),
+          : "trainingRevision = :prior") +
+        (plan ? " AND lastProcessedGmtDate = :settled" : "") +
+        (credits.length
+          ? manager.pendingCredits
+            ? " AND pendingTrainingCredits = :credits"
+            : " AND (attribute_not_exists(pendingTrainingCredits) OR attribute_type(pendingTrainingCredits, :nullType))"
+          : ""),
       ExpressionAttributeNames: { ...update.ExpressionAttributeNames, "#owner": "owner" },
       ExpressionAttributeValues: {
         ...update.ExpressionAttributeValues,
@@ -228,6 +271,11 @@ export function putBooking(
         startDay: valueOf(entry.startDay),
         laneIndex: valueOf(entry.laneIndex),
         durationDays: valueOf(entry.durationDays),
+        ...(entry.laneMasks && { laneMasks: valueOf(entry.laneMasks) }),
+        ...(entry.originalStartDay && { originalStartDay: valueOf(entry.originalStartDay) }),
+        ...(entry.originalDurationDays && {
+          originalDurationDays: valueOf(entry.originalDurationDays),
+        }),
         trainingLanes: valueOf(entry.trainingLanes),
         participantIds: { L: entry.participantIds.map(valueOf) },
         daysCompleted: valueOf(0),

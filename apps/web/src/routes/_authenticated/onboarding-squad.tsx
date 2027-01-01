@@ -1,4 +1,4 @@
-import { FloatingNotice } from "@/components/ui/notice";
+import { FloatingNotice, ServerConfirmation } from "@/components/ui/notice";
 import { clubScope } from "@/lib/manager-data";
 import { assertServiceResult } from "@/lib/manager-data";
 import { BackToTop } from "@/components/BackToTop";
@@ -768,6 +768,17 @@ function OnboardingSquadWizard() {
       {...guard.events}
       className="min-h-screen min-h-dvh select-none px-3 py-3 text-slate-100 sm:px-4 sm:py-4"
     >
+      <ServerConfirmation
+        action={
+          isFinalizing
+            ? "Locking squad"
+            : generation === "saving"
+              ? "Generating squad"
+              : savingPlayer
+                ? "Saving player"
+                : undefined
+        }
+      />
       <div className="pointer-events-none fixed inset-x-3 top-3 z-40 mx-auto max-w-lg space-y-2">
         {recovery && (
           <RecoveryDialog
@@ -938,7 +949,7 @@ function OnboardingSquadWizard() {
                 </div>
 
                 <div className="rounded-lg border border-slate-700 bg-card-deep px-4 py-1.5 text-right">
-                  <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                  <div className="text-2xs uppercase tracking-wider text-slate-400">
                     Available Points
                   </div>
                   <div className="text-lg font-bold tabular-nums text-emerald-400">
@@ -1010,7 +1021,9 @@ function OnboardingSquadWizard() {
                           </Label>
                         </TooltipTrigger>
                         <TooltipContent className="max-w-xs select-none border-slate-700 bg-slate-950 text-xs text-slate-200">
-                          {PLAYER_ATTRIBUTE_RULES.height.description}
+                          <span className="font-tooltip-description">
+                            {PLAYER_ATTRIBUTE_RULES.height.description}
+                          </span>
                         </TooltipContent>
                       </Tooltip>
                       <span className="text-xs text-slate-400">50 pts / tier</span>
@@ -1076,13 +1089,15 @@ function OnboardingSquadWizard() {
                                     </div>
                                   </TooltipTrigger>
                                   <TooltipContent className="max-w-xs select-none border-slate-700 bg-slate-950 text-xs text-slate-200">
-                                    {rule.description}{" "}
+                                    <span className="font-tooltip-description">
+                                      {rule.description}
+                                    </span>{" "}
                                     <PriorityLabel
                                       priority={playerAttributePriority(draftTemplate, key)}
                                     />
                                   </TooltipContent>
                                 </Tooltip>
-                                <div className="text-[11px] text-slate-400">
+                                <div className="text-2xs text-slate-400">
                                   Base{" "}
                                   <RatingValue
                                     player={draftTemplate}
@@ -1139,7 +1154,7 @@ function OnboardingSquadWizard() {
                                   type="button"
                                   variant="secondary"
                                   size="sm"
-                                  className="h-7 px-1.5 text-[11px]"
+                                  className="h-7 px-1.5 text-2xs"
                                   aria-label={`Increase ${rule.label} by 5`}
                                   disabled={isSaving || !canIncreaseFive}
                                   onClick={() =>
@@ -1348,11 +1363,13 @@ function OnboardingSquadWizard() {
                       className="flex min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-700 bg-card-deep p-3 text-left text-xs transition-colors hover:border-sky-300 hover:bg-card-raised focus-visible:border-sky-300 focus-visible:outline-2 focus-visible:outline-sky-300 disabled:cursor-default disabled:opacity-50"
                     >
                       <span className="min-w-0 flex-1">
-                        <span className={`block wrap-anywhere font-semibold ${reviewColors[role]}`}>
+                        <span
+                          className={`font-name block wrap-anywhere font-semibold ${reviewColors[role]}`}
+                        >
                           <span className="sr-only">Edit {role} </span>#{idx + 1}{" "}
                           <PlayerName player={{ ...p, ...template }} />
                         </span>
-                        <span className="mt-0.5 block text-pretty leading-5 text-slate-300">
+                        <span className="mt-0.5 block font-sans text-pretty leading-5 text-slate-300">
                           {position} • {HEIGHT_LABELS[p.height]} •{" "}
                           <span className="whitespace-nowrap">Age {p.age}</span> •{" "}
                           <span className="whitespace-nowrap">

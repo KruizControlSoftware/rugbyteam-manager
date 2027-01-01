@@ -1,3 +1,4 @@
+import { stubBrowserStorage } from "../../__tests__/browser-storage";
 import { clubScope } from "../manager-data";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { calculateTeamSkillsPointsSpent } from "@rugbyteam-manager/schemas";
@@ -32,11 +33,7 @@ function open(pool = 1000) {
 
 beforeEach(() => {
   local.clear();
-  vi.stubGlobal("localStorage", {
-    getItem: (name: string) => local.get(name) ?? null,
-    setItem: (name: string, value: string) => local.set(name, value),
-    removeItem: (name: string) => local.delete(name),
-  });
+  stubBrowserStorage(local);
   stored = "null";
   save.mockReset().mockImplementation(({ managerProfileId, expectedDraft, nextDraft, action }) => {
     expect(managerProfileId).toBe("club");
@@ -121,7 +118,7 @@ test("an untouched form is read-only on the server and a private browser restore
   await first.flush();
   expect(save.mock.calls[0][0].action).toBe("chemistry");
   expect(local.has(key)).toBe(false);
-  vi.stubGlobal("localStorage", undefined);
+  stubBrowserStorage(null);
   const second = open();
   expect(second.skills).toEqual(allocation);
   expect(calculateTeamSkillsPointsSpent(second.skills)).toBe(640);

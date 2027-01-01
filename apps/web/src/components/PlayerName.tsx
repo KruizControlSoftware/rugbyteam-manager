@@ -79,7 +79,7 @@ export function LineupDragPreview({
     // A starter may already be playing outside his original template position.
     const template = calculatePlayerQuality(player, null);
     return (
-      <span className="text-xs tabular-nums sm:text-sm">
+      <span className="font-tooltip-functional text-xs tabular-nums sm:text-sm">
         <QualityChange change={projected - current} /> (
         <QualityChange player change={projected - template} />)
       </span>
@@ -90,8 +90,10 @@ export function LineupDragPreview({
     rosterPositionCode(player);
   return (
     <>
-      <span className="truncate">{player.name}</span>
-      <span className="shrink-0 font-mono text-xs text-sky-300">({code ?? "Custom"})</span>
+      <span className="font-name truncate">{player.name}</span>
+      <span className="font-name shrink-0 font-mono text-xs text-sky-300">
+        ({code ?? "Custom"})
+      </span>
       <PlayerQuality value={calculatePlayerQuality(player)} alwaysVisible />
     </>
   );

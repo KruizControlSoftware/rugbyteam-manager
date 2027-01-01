@@ -1,7 +1,9 @@
 import type { Retry } from "./recovery";
 
-type DashboardSave = {
+type DashboardSave<Preview> = {
   key: string;
+  confirmation?: string;
+  preview?: Preview;
   policy: "retry" | "reload";
   write: (active: () => boolean) => Promise<void>;
   refresh?: () => Promise<void> | void;
@@ -10,16 +12,18 @@ type DashboardSave = {
 
 // Keep the lock and dialog with the club, even if the initiating panel leaves.
 // Each independent group has its own recovery owner so failures queue separately.
-export function createDashboardSave(
+export function createDashboardSave<Preview = never>(
   beginWrite: () => () => void,
   recover: (error: unknown, retry?: Retry) => boolean,
   setPending: (key: string | null) => void,
+  showPreview?: (preview: Preview | undefined) => void,
+  showConfirmation?: (action: string | undefined) => void,
 ) {
   let mounted = false;
   let pending: string | null = null;
   const active = () => mounted;
 
-  function run(job: DashboardSave) {
+  function run(job: DashboardSave<Preview>) {
     if (!mounted || pending !== null) {
       return;
     }
@@ -37,9 +41,19 @@ export function createDashboardSave(
       const endWrite = beginWrite();
       let waiting = false;
       try {
+        // A preview is scoped to the attempt. The lock lasts through recovery.
+        showPreview?.(job.preview);
         if (!saved) {
-          await job.write(active);
-          saved = true;
+          // A blocked retry or a read after acknowledgement is not a pending write.
+          showConfirmation?.(job.confirmation);
+          try {
+            await job.write(active);
+            saved = true;
+          } finally {
+            if (mounted) {
+              showConfirmation?.(undefined);
+            }
+          }
         }
         if (mounted) {
           await job.refresh?.();
@@ -62,6 +76,9 @@ export function createDashboardSave(
       } finally {
         running = false;
         endWrite();
+        if (mounted) {
+          showPreview?.(undefined);
+        }
         if (!waiting) {
           done = true;
           pending = null;

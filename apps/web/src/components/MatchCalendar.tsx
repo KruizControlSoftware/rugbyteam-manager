@@ -90,7 +90,10 @@ function CalendarTeamName({ name, mine, bot }: { name: string; mine: boolean; bo
           textTrigger
           label={name + ", AI controlled"}
           description={
-            <>{shortened && <span className="block font-semibold">{name}</span>}AI controlled</>
+            <>
+              {shortened && <span className="block font-semibold">{name}</span>}
+              <span className="font-tooltip-description">AI controlled</span>
+            </>
           }
         >
           <TeamName name={label} bot />
@@ -99,7 +102,7 @@ function CalendarTeamName({ name, mine, bot }: { name: string; mine: boolean; bo
     );
   }
   return (
-    <TextHint text={shortened ? name : undefined}>
+    <TextHint functional text={shortened ? name : undefined}>
       <span
         className={mine ? "font-bold text-yellow-300" : undefined}
         aria-label={shortened ? name : undefined}
@@ -239,7 +242,7 @@ function CalendarDay({
       }
       onPointerLeave={multiple ? () => changeList(false) : undefined}
     >
-      <div className="absolute top-0 left-2 flex h-8 items-center gap-1 text-[11px] font-medium text-slate-400 tabular-nums">
+      <div className="absolute top-0 left-2 flex h-8 items-center gap-1 text-2xs font-medium text-slate-400 tabular-nums">
         {label}
         {multiple && (
           <Tooltip open={showList} onOpenChange={changeList} disableHoverableContent>
@@ -278,7 +281,7 @@ function CalendarDay({
       )}
       {prompt && (
         <span
-          className={`grid place-items-center px-1 text-center text-[11px] leading-tight text-gray-300 italic ${fixtures.length ? "mt-1" : "h-full"}`}
+          className={`grid place-items-center px-1 text-center text-2xs leading-tight text-gray-300 italic ${fixtures.length ? "mt-1" : "h-full"}`}
         >
           {prompt}
         </span>
@@ -421,7 +424,7 @@ export function MatchCalendar({
                       />
                     )}
                     {!day && week[column - 1]?.isMonthEnd && (
-                      <span className="grid h-[var(--day-height)] place-items-center text-[11px] text-gray-300 italic">
+                      <span className="grid h-[var(--day-height)] place-items-center text-2xs text-gray-300 italic">
                         Next Season
                       </span>
                     )}

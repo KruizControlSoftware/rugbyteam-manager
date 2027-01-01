@@ -1,8 +1,10 @@
 import { TextHint } from "@/components/ui/tooltip";
+import { PendingNotice } from "@/components/ui/notice";
 import { useRecovery } from "@/components/RecoveryProvider";
 import { Menu } from "lucide-react";
 import { AppMenu, AppMenuItem, AppMenuSeparator } from "./ui/app-menu";
 import type { ReactNode } from "react";
+import { useState } from "react";
 import { Link, useRouterState } from "@tanstack/react-router";
 import { signOut } from "aws-amplify/auth";
 const navigation = [
@@ -19,12 +21,12 @@ const navigation = [
   {
     label: "Squad",
     view: "squad",
-    hint: "View your club roster, compare player attributes and see how well each player works with his club-mates.",
+    hint: "View your club roster, compare player attributes and review team chemistry and tactical mastery.",
   },
   {
     label: "Planning",
     view: "planning",
-    hint: "Choose your matchday lineup, plan your weekly training & review your team’s skills and set triggers for automated behaviour during attended and unattended matches.",
+    hint: "Choose your matchday lineup, plan weekly training and set triggers for automated behaviour during attended and unattended matches.",
   },
   {
     label: "Leaderboard",
@@ -42,13 +44,22 @@ export default function Header({
   children?: ReactNode;
 }) {
   const recover = useRecovery();
+  const [loggingOut, setLoggingOut] = useState(false);
+  const navigating = useRouterState({
+    select: (state) =>
+      state.status === "pending" &&
+      state.resolvedLocation &&
+      state.location.href !== state.resolvedLocation.href,
+  });
   const currentHref = useRouterState({ select: (state) => state.location.href });
   const currentView = new URLSearchParams(currentHref.split("?")[1] ?? "").get("view") ?? "home";
 
   async function handleSignOut() {
+    setLoggingOut(true);
     try {
       await signOut();
     } catch (error) {
+      setLoggingOut(false);
       if (!recover(error, handleSignOut)) {
         recover(new Error("Reload to verify the current session."));
       }
@@ -60,6 +71,15 @@ export default function Header({
 
   return (
     <header className="sticky top-0 z-50 border-b border-slate-800 bg-slate-950/95 px-3 text-slate-100 backdrop-blur-lg sm:px-6">
+      {loggingOut && <PendingNotice message="Logging out…" />}
+      {navigating && !loggingOut && (
+        <div
+          role="status"
+          className="absolute inset-x-0 bottom-0 h-0.5 bg-sky-400 motion-safe:animate-pulse"
+        >
+          <span className="sr-only">Loading page…</span>
+        </div>
+      )}
       <nav
         aria-label="Primary navigation"
         className="dashboard-nav relative mx-auto flex min-h-14 max-w-7xl flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1.5"
@@ -127,7 +147,7 @@ export default function Header({
                 <path d="M8 10h11M8 15h7M28 12v10a3 3 0 0 1-3 3h-1v4l-5-4h-5" />
               </svg>
               {unreadMailAndMessageCount > 0 && (
-                <span className="absolute -right-2 -top-2 min-w-5 rounded-full bg-rose-500 px-1 text-center text-[10px] font-bold leading-5 text-white shadow">
+                <span className="absolute -right-2 -top-2 min-w-5 rounded-full bg-rose-500 px-1 text-center text-3xs font-bold leading-5 text-white shadow">
                   {unreadMailAndMessageCount > 99 ? "99+" : unreadMailAndMessageCount}
                 </span>
               )}
@@ -137,8 +157,9 @@ export default function Header({
             trigger={
               <button
                 type="button"
-                aria-description="Open the user menu to manage your account, edit your profile, consult the Wiki, ask for support or log out."
+                aria-description="Open the user menu to manage your account, edit your profile, open Preferences, consult the Wiki, ask for support or log out."
                 aria-label="Open user menu"
+                disabled={loggingOut}
                 className="grid size-11 shrink-0 place-items-center rounded-full outline-none ring-sky-400 focus-visible:ring-2 data-[state=open]:ring-2"
               >
                 <img
@@ -157,6 +178,15 @@ export default function Header({
             <AppMenuItem hint="Edit your manager alias, preferred language, club colours and avatar.">
               <Link to="/" search={{ view: "profile" }}>
                 Profile
+              </Link>
+            </AppMenuItem>
+            <AppMenuItem hint="Open your game preferences.">
+              <Link
+                to="/"
+                search={{ view: "preferences" }}
+                aria-current={currentView === "preferences" ? "page" : undefined}
+              >
+                Preferences
               </Link>
             </AppMenuItem>
             <AppMenuSeparator />

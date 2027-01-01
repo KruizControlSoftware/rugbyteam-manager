@@ -34,6 +34,7 @@ import {
   PriorityLabel,
   RatingValue,
 } from "@/components/ui/rating";
+import type { PlayerRatingKey } from "@/lib/roster";
 import { playerAttributePriority, rosterPositionLabel } from "@/lib/roster";
 import { PlayerName } from "./PlayerName";
 import { DEFAULT_TOOLTIP_DELAY, TextHint } from "./ui/tooltip";
@@ -116,6 +117,7 @@ type OpponentPlayer = { name: string; ratings: OpponentRatings };
 type PlayerPreviewProps = {
   player: VirtualPlayer | OpponentPlayer;
   trainingBars?: ReadonlyArray<TrainingBar>;
+  drillEffects?: ReadonlySet<PlayerRatingKey>;
 };
 
 export function OpponentName({
@@ -143,7 +145,7 @@ function TrainingAttribute({ player, bar: b }: { player: VirtualPlayer; bar: Tra
 
   return (
     <div>
-      <div className="flex flex-wrap justify-between gap-x-1 text-[10px]">
+      <div className="flex flex-wrap justify-between gap-x-1 text-3xs">
         <span className="flex items-center gap-1">
           <AttributeIcon attribute={b.key} />
           {b.label}
@@ -184,11 +186,17 @@ function TrainingAttribute({ player, bar: b }: { player: VirtualPlayer; bar: Tra
   );
 }
 
-function PlayerDetailsRow({ player }: Pick<PlayerPreviewProps, "player">) {
+function PlayerDetailsRow({
+  player,
+  drillEffects,
+}: Pick<PlayerPreviewProps, "player" | "drillEffects">) {
   return (
-    <dl className="flex flex-wrap justify-between gap-x-1 gap-y-1 border-b border-slate-700 pb-1.5 text-[11px] leading-4">
+    <dl className="flex flex-wrap justify-between gap-x-1 gap-y-1 border-b border-slate-700 pb-1.5 text-2xs leading-4">
       {(["constitution", "energy", "morale"] as const).map((attribute) => (
-        <div key={attribute}>
+        <div
+          key={attribute}
+          className={drillEffects && !drillEffects.has(attribute) ? "opacity-60" : undefined}
+        >
           <dt className="text-slate-300">{PLAYER_ATTRIBUTE_RULES[attribute].label}</dt>
           <dd className="whitespace-nowrap font-medium">
             {"ratings" in player ? (
@@ -212,7 +220,7 @@ function PlayerDetailsRow({ player }: Pick<PlayerPreviewProps, "player">) {
 }
 
 // The attribute list describes the original template. Quality follows the field role.
-export function SquadPlayerAttributes({ player, trainingBars }: PlayerPreviewProps) {
+export function SquadPlayerAttributes({ player, trainingBars, drillEffects }: PlayerPreviewProps) {
   const preview = useRef<HTMLDivElement>(null);
   const legend = useHoverPanel();
   const [side, setSide] = useState<ReturnType<typeof legendSide>>("right");
@@ -239,9 +247,17 @@ export function SquadPlayerAttributes({ player, trainingBars }: PlayerPreviewPro
   return (
     <Popover.Root open={legend.open} onOpenChange={showLegend}>
       <Popover.Anchor asChild>
-        <div ref={preview} className="space-y-1.5 font-normal tabular-nums">
+        <div ref={preview} className="font-tooltip-functional space-y-1.5 font-normal tabular-nums">
           <div className="flex items-start justify-between gap-1 border-b border-slate-700 pb-1.5">
-            <div className="min-w-0">
+            <div
+              className="min-w-0"
+              onPointerEnter={(event) => {
+                if (event.pointerType === "mouse" && !pinned) {
+                  showLegend(true, false, legend.open ? 0 : DEFAULT_TOOLTIP_DELAY);
+                }
+              }}
+              onPointerLeave={pinned ? undefined : legend.leave}
+            >
               <strong className="block wrap-anywhere text-slate-100">
                 {"ratings" in player ? (
                   <OpponentName player={player} />
@@ -249,10 +265,12 @@ export function SquadPlayerAttributes({ player, trainingBars }: PlayerPreviewPro
                   <PlayerName player={player} inTooltip />
                 )}
               </strong>
-              <div className="flex flex-wrap gap-x-2 text-[11px] text-slate-300">
+              <div className="flex flex-wrap gap-x-2 text-2xs text-slate-300">
                 <span className="text-sky-200">{rosterPositionLabel(selection)}</span>
-                <span>Age {"ratings" in player ? player.ratings.age : player.age}</span>
-                <span>
+                <span className={drillEffects ? "opacity-60" : undefined}>
+                  Age {"ratings" in player ? player.ratings.age : player.age}
+                </span>
+                <span className={drillEffects ? "opacity-60" : undefined}>
                   Height{" "}
                   {"ratings" in player ? player.ratings.height : HEIGHT_LABELS[player.height]}
                 </span>
@@ -263,7 +281,7 @@ export function SquadPlayerAttributes({ player, trainingBars }: PlayerPreviewPro
               className="inline-flex size-7 shrink-0 items-center justify-center rounded text-yellow-300 hover:bg-yellow-400/10 focus-visible:outline-2 focus-visible:outline-yellow-300"
               onPointerEnter={(event) => {
                 if (event.pointerType === "mouse" && !pinned) {
-                  showLegend(true, false, legend.open ? 0 : DEFAULT_TOOLTIP_DELAY);
+                  showLegend(true);
                 }
               }}
               onPointerLeave={pinned ? undefined : legend.leave}
@@ -276,7 +294,7 @@ export function SquadPlayerAttributes({ player, trainingBars }: PlayerPreviewPro
               <Info aria-hidden="true" className="size-4" />
             </Popover.Trigger>
           </div>
-          <PlayerDetailsRow player={player} />
+          <PlayerDetailsRow player={player} drillEffects={drillEffects} />
           <div
             className={trainingBars?.length ? "space-y-1" : "grid grid-cols-4 gap-x-1 gap-y-1.5"}
           >
@@ -289,8 +307,11 @@ export function SquadPlayerAttributes({ player, trainingBars }: PlayerPreviewPro
               const priority = playerAttributePriority(selection, key);
               const colour = "ratings" in player ? player.ratings.skills[key] : undefined;
               return (
-                <TextHint key={key} text={label}>
-                  <span aria-description={label} className="flex min-w-0 flex-col">
+                <TextHint functional key={key} text={label}>
+                  <span
+                    aria-description={label}
+                    className={`flex min-w-0 flex-col ${drillEffects && !drillEffects.has(key) ? "opacity-60" : ""}`}
+                  >
                     <span className="flex items-center gap-1">
                       <AttributeIcon attribute={key} />
                       {"ratings" in player ? (
@@ -306,7 +327,7 @@ export function SquadPlayerAttributes({ player, trainingBars }: PlayerPreviewPro
                         </>
                       )}
                     </span>
-                    <span className="text-[10px] leading-tight">
+                    <span className="text-3xs leading-tight">
                       <PriorityLabel priority={priority} />
                     </span>
                   </span>
@@ -326,7 +347,7 @@ export function SquadPlayerAttributes({ player, trainingBars }: PlayerPreviewPro
           onCloseAutoFocus={(event) => event.preventDefault()}
           onPointerEnter={legend.cancel}
           onPointerLeave={pinned ? undefined : legend.leave}
-          className="z-[120] grid max-h-[var(--radix-popover-content-available-height)] w-max max-w-[calc(100vw-1rem)] gap-1.5 overflow-y-auto rounded-md border border-slate-600 bg-slate-950 p-2.5 text-xs text-slate-100 shadow-xl"
+          className="font-tooltip-functional z-[120] grid max-h-[var(--radix-popover-content-available-height)] w-max max-w-[calc(100vw-1rem)] gap-1.5 overflow-y-auto rounded-md border border-slate-600 bg-slate-950 p-2.5 text-xs text-slate-100 shadow-xl"
         >
           {attributes.map((key) => (
             <span key={key} className="flex items-center gap-2">
@@ -347,6 +368,7 @@ export function PlayerTooltip({
   children,
   suspended,
   trainingBars,
+  drillEffects,
   hint,
 }: Partial<PlayerPreviewProps> & {
   children: ReactElement;
@@ -357,7 +379,7 @@ export function PlayerTooltip({
   const panel = useHoverPanel(suspended);
   const pointerChoice = useRef(false);
   const hasContent = !!player || !!hint;
-  const action = 'button[aria-description]:not([role="combobox"])';
+  const action = 'button[aria-description]:not([role="combobox"]), [data-player-preview-exclude]';
   const dismiss = () => panel.show(false);
   return (
     <Popover.Root open={hasContent && panel.open} onOpenChange={panel.show}>
@@ -445,12 +467,24 @@ export function PlayerTooltip({
             onPointerEnter={panel.cancel}
             onPointerLeave={panel.leave}
             onFocusCapture={panel.cancel}
-            className="z-[110] max-h-[var(--radix-popover-content-available-height)] w-[min(18rem,calc(100vw-1rem))] overflow-y-auto rounded-md border border-slate-600 bg-slate-950 p-2.5 text-left text-xs text-slate-100 shadow-xl select-none"
+            className="font-tooltip-functional z-[110] max-h-[var(--radix-popover-content-available-height)] w-[min(18rem,calc(100vw-1rem))] overflow-y-auto rounded-md border border-slate-600 bg-slate-950 p-2.5 text-left text-xs text-slate-100 shadow-xl select-none"
           >
             {hint && (
-              <p className={player ? "mb-2 border-b border-slate-700 pb-2" : undefined}>{hint}</p>
+              <p className={player ? "mb-2 border-b border-slate-700 pb-2" : undefined}>
+                {typeof hint === "string" ? (
+                  <span className="font-tooltip-description">{hint}</span>
+                ) : (
+                  hint
+                )}
+              </p>
             )}
-            {player && <SquadPlayerAttributes player={player} trainingBars={trainingBars} />}
+            {player && (
+              <SquadPlayerAttributes
+                player={player}
+                trainingBars={trainingBars}
+                drillEffects={drillEffects}
+              />
+            )}
           </Popover.Content>
         </Popover.Portal>
       )}

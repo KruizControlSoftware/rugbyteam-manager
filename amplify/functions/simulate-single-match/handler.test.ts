@@ -1650,10 +1650,11 @@ test("a live swap changes Quality by role and restores the outgoing player's own
   }
   const before = db.create.mock.calls[0][0].initialStateJson;
   const after = db.update.mock.calls.at(-1)?.[0].currentStateJson;
-  expect(quality(before, "home-11")).toBe(22);
-  expect(quality(before, "home-16")).toBe(80);
-  expect(quality(after, "home-11")).toBe(80);
-  expect(quality(after, "home-16")).toBe(22);
+  // Four capped prop skills carry 6/30 of the winger weight and 24/31 of the prop weight.
+  expect(quality(before, "home-11")).toBe(20);
+  expect(quality(before, "home-16")).toBe(77);
+  expect(quality(after, "home-11")).toBe(77);
+  expect(quality(after, "home-16")).toBe(20);
 });
 
 test("a late substitution restores the correct order for two dependent player swaps", async () => {

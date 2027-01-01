@@ -1,7 +1,7 @@
 import { normalizeKitColor } from "@rugbyteam-manager/schemas";
 import { useId, useRef } from "react";
-import jerseyArtwork from "@/assets/rugby-jersey.svg?raw";
-import shortsArtwork from "@/assets/rugby-shorts.svg?raw";
+import jerseyArtwork from "#/assets/images/rugby-jersey.svg?raw";
+import shortsArtwork from "#/assets/images/rugby-shorts.svg?raw";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
@@ -66,7 +66,7 @@ function KitColorControl({
           className="absolute inset-0 cursor-pointer rounded-md bg-transparent hover:ring-2 hover:ring-sky-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-300 disabled:cursor-not-allowed"
         />
       </div>
-      <p id={`${id}-value`} className="text-[11px] font-mono text-slate-400 sm:text-xs">
+      <p id={`${id}-value`} className="text-2xs font-mono text-slate-400 sm:text-xs">
         {color}
       </p>
     </div>

@@ -38,7 +38,11 @@ import { getManagerSeasonView } from "./functions/get-manager-season-view/resour
 import { getTodayMatchState } from "./functions/get-today-match-state/resource";
 import { deleteManagerProfile } from "./functions/delete-manager-profile/resource";
 import { reconcileManagerLogins } from "./functions/reconcile-manager-logins/resource";
-import { managerIdentityFields } from "./functions/reconcile-manager-logins/fields";
+import {
+  aliasScanAttributes,
+  managerAliasPartitionKey,
+  managerIdentityFields,
+} from "./functions/reconcile-manager-logins/fields";
 import { deleteTrainingSchedule } from "./functions/delete-training-schedule/resource";
 import { createTrainingOption } from "./functions/create-training-option/resource";
 import { createTrainingSchedule } from "./functions/create-training-schedule/resource";
@@ -179,7 +183,7 @@ const managerAliases = new dynamodb.Table(
   Stack.of(backend.createInitialSquad.resources.lambda),
   "ManagerAliases",
   {
-    partitionKey: { name: "id", type: dynamodb.AttributeType.STRING },
+    partitionKey: { name: managerAliasPartitionKey, type: dynamodb.AttributeType.STRING },
     billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
     removalPolicy: RemovalPolicy.DESTROY,
   },
@@ -271,7 +275,7 @@ function projectedRead(attributes: Array<string>) {
     StringEqualsIfExists: { "dynamodb:Select": "SPECIFIC_ATTRIBUTES" },
   };
 }
-tableAccess(loginCheck, "ManagerAlias", ["Scan"], projectedRead(["managerProfileId"]));
+tableAccess(loginCheck, "ManagerAlias", ["Scan"], projectedRead(aliasScanAttributes));
 tableAccess(loginCheck, "ManagerProfile", ["GetItem"], projectedRead(managerIdentityFields));
 tableAccess(loginCheck, "ManagerProfile", ["UpdateItem"], {
   ...projectedRead([...managerIdentityFields, "updatedAt"]),
@@ -401,7 +405,11 @@ tableAccess(backend.updateTrainingParticipants, "TrainingSchedule", [
   "UpdateItem",
   "ConditionCheckItem",
 ]);
-tableAccess(backend.deleteTrainingSchedule, "TrainingSchedule", ["GetItem", "DeleteItem"]);
+tableAccess(backend.deleteTrainingSchedule, "TrainingSchedule", [
+  "GetItem",
+  "DeleteItem",
+  "ConditionCheckItem",
+]);
 tableAccess(backend.deleteTrainingSchedule, "DailySettlement", ["GetItem", "UpdateItem"]);
 tableAccess(backend.deleteTrainingSchedule, "WeeklyCycleRun", ["GetItem", "UpdateItem"]);
 tableAccess(backend.weeklyTrainingCycle, "TrainingSchedule", [
@@ -615,18 +623,6 @@ for (const claimFunction of [backend.claimDailyChallenge, backend.claimFriendlyM
   );
   matchSimulatorStateMachine.grantStartExecution(claimFunction.resources.lambda);
 }
-// Keep retries tied to the original 23:59 UTC run, even after midnight.
-const dailySchedules = backend.dailyNeglectDecay.resources.lambda.node
-  .findAll()
-  .filter(CfnResource.isCfnResource)
-  .filter((resource) => resource.cfnResourceType === scheduler.CfnSchedule.CFN_RESOURCE_TYPE_NAME);
-if (dailySchedules.length !== 1) {
-  throw new Error("Expected one daily settlement schedule.");
-}
-dailySchedules[0].addPropertyOverride(
-  "Target.Input",
-  JSON.stringify({ time: "<aws.scheduler.scheduled-time>" }),
-);
 backend.dailyNeglectDecay.resources.lambda.grantInvoke(
   backend.dailyMatchDispatcher.resources.lambda,
 );
@@ -679,6 +675,7 @@ const createMidnightTask = (
 ): tasks.LambdaInvoke => {
   const task = new tasks.LambdaInvoke(midnightJobsStack, id, {
     lambdaFunction,
+    queryLanguage: sfn.QueryLanguage.JSONATA,
     payload,
     payloadResponseOnly: true,
     retryOnServiceExceptions: false,
@@ -764,6 +761,39 @@ const monthlyChoice = new sfn.Choice(midnightJobsStack, "IsFirstOfMonth")
   .when(isFirstOfMonth, monthlyRolloverTask.next(trainingChoice))
   .otherwise(trainingChoice);
 
+// Keep the GMT date stable across page retries. Only a cursor and a failure
+// flag cross task boundaries. No roster or manager identifiers in the workflow.
+const lossesPage = new tasks.LambdaInvoke(midnightJobsStack, "ApplyDailyPlayerLosses", {
+  lambdaFunction: backend.dailyNeglectDecay.resources.lambda,
+  queryLanguage: sfn.QueryLanguage.JSONATA,
+  payloadResponseOnly: true,
+  retryOnServiceExceptions: false,
+  payload: sfn.TaskInput.fromObject({
+    trigger: "midnight",
+    time: "{% $states.input.scheduledTime %}",
+    nextToken: "{% $exists($states.input.nextToken) ? $states.input.nextToken : null %}",
+    retry: "{% $states.context.State.RetryCount %}",
+    failed: "{% $states.input.failed = true %}",
+  }),
+});
+lossesPage.addRetry({
+  errors: ["States.ALL"],
+  interval: Duration.seconds(45),
+  backoffRate: 2,
+  maxAttempts: 3,
+});
+// Only advance the season after every page finished yesterday's training
+// and decay. Preserve the scheduled time across all retries and pages.
+lossesPage.next(
+  new sfn.Choice(midnightJobsStack, "MorePlayerLosses")
+    .when(sfn.Condition.jsonata("{% $states.input.nextToken != null %}"), lossesPage)
+    .when(
+      sfn.Condition.jsonata("{% $states.input.failed = true %}"),
+      new sfn.Fail(midnightJobsStack, "TrainingSettlementFailed"),
+    )
+    .otherwise(monthlyChoice),
+);
+
 const midnightSeasonStateMachine = new sfn.StateMachine(
   midnightJobsStack,
   "MidnightSeasonJobsStateMachine",
@@ -771,7 +801,7 @@ const midnightSeasonStateMachine = new sfn.StateMachine(
     stateMachineName: "rugbyteam-manager-midnight-season-jobs",
     stateMachineType: sfn.StateMachineType.STANDARD,
     queryLanguage: sfn.QueryLanguage.JSONATA,
-    definitionBody: sfn.DefinitionBody.fromChainable(monthlyChoice),
+    definitionBody: sfn.DefinitionBody.fromChainable(lossesPage),
     timeout: Duration.hours(2),
     logs: {
       destination: midnightJobsLogGroup,
@@ -787,6 +817,7 @@ for (const lambdaFunction of [
   backend.recomputeLeagueStandings.resources.lambda,
   backend.weeklyCupDraw.resources.lambda,
   loginCheck.resources.lambda,
+  backend.dailyNeglectDecay.resources.lambda,
 ]) {
   lambdaFunction.grantInvoke(midnightSeasonStateMachine);
 }

@@ -100,7 +100,7 @@ export function MatchTooltip({
             event.preventDefault();
             setOpen(true);
           }}
-          className={`focus-visible:ring-2 focus-visible:ring-sky-300 focus-visible:ring-inset ${textTrigger ? "[text-align:inherit]" : "grid size-8 shrink-0 place-items-center rounded-full @sm:size-9"}`}
+          className={`focus-visible:ring-2 focus-visible:ring-sky-300 focus-visible:ring-inset ${textTrigger ? "[font-family:inherit] [text-align:inherit]" : "grid size-8 shrink-0 place-items-center rounded-full @sm:size-9"}`}
         >
           {children}
         </button>

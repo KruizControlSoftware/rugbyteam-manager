@@ -136,28 +136,29 @@ export function SeasonReviewModal({
                   {row.isBot && <BotAvatar />}
                 </h2>
                 <p className="shrink-0 text-right text-sm font-bold">
-                  {row.tablePoints} <span className="font-normal text-slate-400">Pts</span>
+                  {row.tablePoints}{" "}
+                  <span className="font-name font-normal text-slate-400">Pts</span>
                 </p>
               </div>
               <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-4">
                 <div>
-                  <dt className="text-slate-400">Played</dt>
+                  <dt className="font-name text-slate-400">Played</dt>
                   <dd className="mt-0.5 font-medium">{row.played}</dd>
                 </div>
                 <div>
-                  <dt className="text-slate-400">Won · Drawn · Lost</dt>
+                  <dt className="font-name text-slate-400">Won · Drawn · Lost</dt>
                   <dd className="mt-0.5 font-medium">
                     {row.won} · {row.drawn} · {row.lost}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-slate-400">Points for · against</dt>
+                  <dt className="font-name text-slate-400">Points for · against</dt>
                   <dd className="mt-0.5 font-medium">
                     {row.pointsFor} · {row.pointsAgainst}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-slate-400">Bonus points</dt>
+                  <dt className="font-name text-slate-400">Bonus points</dt>
                   <dd className="mt-0.5 font-medium">{row.bonusPoints}</dd>
                 </div>
               </dl>

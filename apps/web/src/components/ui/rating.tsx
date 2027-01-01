@@ -42,7 +42,7 @@ export function PriorityLabel({
   }
   const { label, color } = priorityLabels[priority];
   return (
-    <span className={`font-sans font-semibold ${color}`}>
+    <span className={`font-tooltip-functional font-semibold ${color}`}>
       {columnWide ? `All ${label}` : label}
     </span>
   );
@@ -108,13 +108,19 @@ export function playerRatingStyle(
 }
 
 // Require the player's template for every player attribute, including editor drafts.
-type RatingValueProps = { value: number; className?: string; suffix?: string } & (
+type RatingValueProps = {
+  value: number;
+  className?: string;
+  suffix?: string;
+  descriptiveTooltip?: boolean;
+} & (
   | { player: PlayerTemplateSelection; attribute: PlayerRatingKey; inTooltip?: boolean }
   | { player?: never; attribute: TeamSkillKey; inTooltip?: never }
 );
 
 export function RatingValue({
   value,
+  descriptiveTooltip = false,
   attribute,
   player,
   inTooltip,
@@ -129,7 +135,7 @@ export function RatingValue({
   const number = `${value}${suffix}`;
   if (!player || priority === 0) {
     return (
-      <TextHint text={label}>
+      <TextHint functional={!descriptiveTooltip} text={label}>
         <span className={style} aria-description={label}>
           {number}
         </span>
@@ -145,7 +151,7 @@ export function RatingValue({
     return (
       <>
         {priority ? <PriorityLabel priority={priority} /> : rating}{" "}
-        <TextHint text={priority ? label : undefined}>
+        <TextHint functional text={priority ? label : undefined}>
           <span className={style} aria-description={priority ? label : undefined}>
             {number}
           </span>
@@ -161,7 +167,11 @@ export function RatingValue({
           {number}
         </span>
       </TooltipTrigger>
-      <TooltipContent sideOffset={5} collisionPadding={8} className="bg-slate-950 text-slate-100">
+      <TooltipContent
+        sideOffset={5}
+        collisionPadding={8}
+        className={`bg-slate-950 text-slate-100 ${descriptiveTooltip ? "font-tooltip-description" : ""}`}
+      >
         {priority ? label : rating}
         {priority ? (
           <>
@@ -183,9 +193,7 @@ export function RatingBadge({
   const { label, band } = getRating(value, attribute);
   const { text, badge } = (monochrome ? monochromePalette : palette)[band];
   return (
-    <span
-      className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${text} ${badge} ${className}`}
-    >
+    <span className={`rounded-full px-2 py-0.5 text-2xs font-medium ${text} ${badge} ${className}`}>
       {label}
     </span>
   );

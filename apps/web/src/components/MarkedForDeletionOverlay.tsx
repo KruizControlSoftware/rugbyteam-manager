@@ -34,6 +34,7 @@ export function MarkedForDeletionOverlay({
     setError(null);
     return account.run({
       key: "undo",
+      confirmation: "Cancelling account deletion",
       policy: "reload",
       async write(active) {
         const client = await loadAmplifyDataClient();
@@ -67,7 +68,7 @@ export function MarkedForDeletionOverlay({
       aria-labelledby="profile-deletion-title"
     >
       <section className="w-full max-w-md rounded-xl border border-orange-400/50 bg-slate-900 p-6 text-center text-slate-100 shadow-2xl">
-        <h2 id="profile-deletion-title" className="mb-3 text-lg font-semibold">
+        <h2 id="profile-deletion-title" className="font-heading mb-3 text-lg font-semibold">
           Profile deletion scheduled
         </h2>
         {started ? (

@@ -124,6 +124,9 @@ const schema = a
         currentTrainingDay: a.integer().default(1),
         lineupRevision: a.integer().authorization((allow) => [allow.owner().to(["read"])]),
         trainingRevision: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        pendingTrainingRest: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        pendingTrainingCredits: a.string().authorization((allow) => [allow.owner().to(["read"])]),
+        nextTrainingPlan: a.string().authorization((allow) => [allow.owner().to(["read"])]),
         lastProcessedGmtDate: a.string(), // e.g. '2026-12-13' (0:00 GMT daily check)
         lastDecayCheckedGmtDate: a.string(),
         division: a.integer().default(1), // 1 = Highest Tier
@@ -389,6 +392,7 @@ const schema = a
         description: a.string().required(),
         level: a.string().required(), // 'Team' | 'Group' | 'Individual'
         eligible: a.string().required(), // 'active' | 'all'
+        tacticalUnits: a.string().required().array(),
         maxParticipants: a.integer().required(), // 1..25 or 1..35
         durationDays: a.integer().required(), // 1..5
         trainingLanes: a.integer().required(), // 1..3
@@ -425,7 +429,11 @@ const schema = a
         durationDays: a.integer().required(), // 1..5
         trainingLanes: a.integer().required(), // 1..3
         participantIds: a.json().required(), // string[]
+        originalStartDay: a.integer(),
+        originalDurationDays: a.integer(),
+        laneMasks: a.string(),
         daysCompleted: a.integer().default(0),
+        appliedTeamGains: a.json(),
         status: a.string().default("scheduled"),
         cleanupStartedAt: a.datetime(),
         expiresAt: a.integer(),
@@ -902,9 +910,16 @@ const schema = a
       .authorization((allow) => [allow.authenticated()])
       .handler(a.handler.function(updateUserProfile)),
 
+    settleTrainingOnLogin: a
+      .mutation()
+      .returns(a.boolean())
+      .authorization((allow) => [allow.authenticated()])
+      .handler(a.handler.function(dailyNeglectDecay)),
+
     removeOwnedTrainingSchedule: a
       .mutation()
       .arguments({
+        settledTrainingDate: a.date(),
         managerProfileId: a.id().required(),
         trainingScheduleId: a.id().required(),
         expectedRevision: a.string().required(),
@@ -923,6 +938,7 @@ const schema = a
         description: a.string().required(),
         level: a.string().required(),
         eligible: a.string().required(),
+        tacticalUnits: a.string().required().array(),
         maxParticipants: a.integer().required(),
         durationDays: a.integer().required(),
         trainingLanes: a.integer().required(),
@@ -936,6 +952,7 @@ const schema = a
     createTrainingScheduleForManager: a
       .mutation()
       .arguments({
+        settledTrainingDate: a.date(),
         expectedRevision: a.string().required(),
         managerProfileId: a.id().required(),
         trainingOptionId: a.id().required(),
@@ -954,6 +971,7 @@ const schema = a
     updateTrainingParticipants: a
       .mutation()
       .arguments({
+        settledTrainingDate: a.date(),
         expectedRevision: a.string().required(),
         expectedUpdatedAt: a.datetime().required(),
         managerProfileId: a.id().required(),

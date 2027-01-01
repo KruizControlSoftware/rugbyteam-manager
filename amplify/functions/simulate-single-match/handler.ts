@@ -1,3 +1,4 @@
+import { updateMatchMentors } from "./mentors";
 import { latestTactics, LIVE_MATCH_WINDOW_MS } from "@rugbyteam-manager/schemas/match-tactics";
 import type { SavedTactic } from "@rugbyteam-manager/schemas/match-tactics";
 import { savedTactic } from "../shared/match-tactics";
@@ -182,6 +183,7 @@ function swapPlayers(team: MatchTeamState, outId: string, inId: string) {
   outgoing.lineupSlot = incoming.lineupSlot;
   incoming.position = position;
   incoming.lineupSlot = slot;
+  updateMatchMentors(team.players);
   return true;
 }
 
@@ -334,7 +336,8 @@ interface MatchPlayerState {
   status: string;
   positionGroup: string;
   lineupSlot: number | null;
-  attributes: object;
+  age?: number;
+  attributes: { discipline?: unknown; composure?: unknown };
   position: { x: number; y: number; onField: boolean };
 }
 
@@ -450,6 +453,7 @@ const STARTER_COORDINATES: ReadonlyArray<readonly [number, number]> = [
 ];
 
 interface MatchPlayerSnapshot {
+  age?: number;
   id: unknown;
   name: unknown;
   status: unknown;
@@ -477,6 +481,7 @@ interface MatchPlayerSnapshot {
 }
 
 interface MatchPlayerSource {
+  age?: unknown;
   slot?: unknown;
   id?: unknown;
   name?: unknown;
@@ -514,6 +519,7 @@ function isMatchPlayerSource(value: unknown): value is MatchPlayerSource {
 function readPlayerSnapshot(player: MatchPlayerSource): MatchPlayerSnapshot {
   return {
     id: player.id,
+    age: typeof player.age === "number" ? player.age : undefined,
     name: player.name,
     status: player.status,
     positionGroup: player.positionGroup,
@@ -675,11 +681,12 @@ function placeRoster(
 ): Array<MatchPlayerState> {
   // Extra seats affect rendering only. Unassigned players keep their null slot.
   let nextSeat = MAX_ACTIVE_PLAYERS + 1;
-  return roster.map((player) => {
+  const players = roster.map((player) => {
     const slot = typeof player.lineupSlot === "number" ? player.lineupSlot : null;
     const position = placePlayer(slot ?? nextSeat++, homeSide);
     return {
       playerId: String(player.id ?? ""),
+      age: player.age,
       name: String(player.name ?? "Player"),
       status: String(player.status ?? "active"),
       positionGroup: String(player.positionGroup ?? ""),
@@ -710,6 +717,8 @@ function placeRoster(
       position,
     };
   });
+  updateMatchMentors(players);
+  return players;
 }
 
 async function publishMatchEvent(

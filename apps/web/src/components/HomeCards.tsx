@@ -1,6 +1,7 @@
 import { TextHint } from "@/components/ui/tooltip";
 import type { ReactNode } from "react";
 import { Button } from "./ui/button";
+import { useDashboardRefreshing } from "./DashboardRefresh";
 import {
   cupSignals,
   DataHint,
@@ -132,8 +133,13 @@ function EventRow({
     <div className={"col-span-2 grid grid-cols-subgrid items-baseline " + spacing}>
       <dt className="font-medium text-slate-300">{label}</dt>
       <dd className="min-w-0 wrap-anywhere">
-        {children}
-        {signals && <DataHint field={label} signals={signals} note={note} />}
+        {signals ? (
+          <DataHint field={label} signals={signals} note={note}>
+            {children}
+          </DataHint>
+        ) : (
+          children
+        )}
       </dd>
     </div>
   );
@@ -145,15 +151,17 @@ function Departures({ label, players }: { label: string; players: ReadonlyArray<
     <EventRow label={label}>
       {!players.length ? (
         <>
-          None
-          <DataHint field={label} signals={signals} />
+          <DataHint field={label} signals={signals}>
+            None
+          </DataHint>
         </>
       ) : (
         <ul className="grid gap-1">
           {players.map((player) => (
             <li key={player.id}>
-              <DepartingPlayer player={player} />
-              <DataHint field={label + " · " + player.name} signals={signals} />
+              <DataHint field={label + " · " + player.name} signals={signals}>
+                <DepartingPlayer player={player} />
+              </DataHint>
             </li>
           ))}
         </ul>
@@ -186,8 +194,9 @@ function Fixtures({
   if (!today.length) {
     return (
       <>
-        {checked ? "None" : "Checking fixtures…"}
-        <DataHint field="Today's Fixtures" signals={fixtureSignals()} />
+        <DataHint field="Today's Fixtures" signals={fixtureSignals()}>
+          {checked ? "None" : "Checking fixtures…"}
+        </DataHint>
       </>
     );
   }
@@ -200,19 +209,13 @@ function Fixtures({
         const label = competitions[m.competitionType].label;
         return (
           <li key={m.id} className="flex items-start gap-1.5">
-            <TextHint text={label}>
+            <TextHint functional text={label}>
               <span className="mt-0.5 w-5 shrink-0">
                 <CompetitionIcon type={m.competitionType} />
                 <span className="sr-only">{label}</span>
               </span>
             </TextHint>
             <span className="min-w-0">
-              <time className="font-semibold tabular-nums" dateTime={time.toISOString()}>
-                {localClock(time)}
-              </time>
-              {" · "}
-              {opponent} ({home ? "Home" : "Away"})
-              {m.status === "live" ? " · Live" : m.status === "completed" ? " · Played" : ""}
               <DataHint
                 field={label + " · " + opponent}
                 note={
@@ -221,7 +224,14 @@ function Fixtures({
                     : undefined
                 }
                 signals={fixtureSignals(m)}
-              />
+              >
+                <time className="font-semibold tabular-nums" dateTime={time.toISOString()}>
+                  {localClock(time)}
+                </time>
+                {" · "}
+                {opponent} ({home ? "Home" : "Away"})
+                {m.status === "live" ? " · Live" : m.status === "completed" ? " · Played" : ""}
+              </DataHint>
             </span>
           </li>
         );
@@ -276,6 +286,7 @@ function UpcomingEvents({
   events,
 }: HomeProps & { events: ReturnType<typeof upcomingEvents> }) {
   const { cup, currentCup, today, remaining, possible, showChallenge, showFriendlies } = events;
+  const friendlyAllowance = `You have ${remaining} left out of the ${possible} you had at the start of today (GMT).`;
   // Rollover draws the new Championship and opening Cup fixtures together.
   const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
   const drawDate = (
@@ -359,7 +370,8 @@ function UpcomingEvents({
           {showFriendlies && (
             <EventRow label="Friendlies" signals={menuSignals}>
               <Button
-                aria-description={`Choose an opponent for a Friendly. You have ${remaining} left out of the ${possible} you had at the start of today (GMT). Your five weekly slots reset every Monday at 00:00 GMT. Only matches you start count.`}
+                data-hint-value={friendlyAllowance}
+                aria-description={`Choose an opponent for a Friendly. ${friendlyAllowance} Your five weekly slots reset every Monday at 00:00 GMT. Only matches you start count.`}
                 size="sm"
                 className={matchButton}
                 onClick={() => openMatch("friendly")}
@@ -468,6 +480,7 @@ function SeasonDetails({
 }
 
 export function HomeCards(props: HomeProps) {
+  const refreshing = useDashboardRefreshing();
   const { status, club, matches, now, log, refresh } = props;
   const events = upcomingEvents(props);
   const { cup, currentCup, today, showChallenge, showFriendlies } = events;
@@ -498,10 +511,11 @@ export function HomeCards(props: HomeProps) {
               <SeasonDetails status={status} cup={cup} matches={matches} club={club} />
             ) : (
               <p>
-                {log.fixtures?.resolvedAt === null
-                  ? "Season data unavailable."
-                  : "Checking results…"}
-                <DataHint field="Season data" signals={matchSignals} />
+                <DataHint field="Season data" signals={matchSignals}>
+                  {log.fixtures?.resolvedAt === null
+                    ? "Season data unavailable."
+                    : "Checking results…"}
+                </DataHint>
               </p>
             )}
           </CardContent>
@@ -516,8 +530,10 @@ export function HomeCards(props: HomeProps) {
               type="button"
               className="min-h-11 rounded-md border border-sky-400 bg-sky-900 px-4 text-sm hover:border-sky-200"
               onClick={refresh}
+              disabled={refreshing}
+              aria-busy={refreshing}
             >
-              Refresh Data
+              {refreshing ? "Refreshing…" : "Refresh Data"}
             </button>
           )}
         </CardHeader>
@@ -533,8 +549,9 @@ export function HomeCards(props: HomeProps) {
           )}
           {active.map(({ key, message }) => (
             <p className="text-amber-200" key={key}>
-              {message}
-              <DataHint field="System Status" signals={[key]} />
+              <DataHint field="System Status" signals={[key]}>
+                {message}
+              </DataHint>
             </p>
           ))}
           {resolved.length > 0 && (

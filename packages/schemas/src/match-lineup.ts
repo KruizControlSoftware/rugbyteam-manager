@@ -16,6 +16,16 @@ export function templatePosition(
   return player.templateApplied === false ? null : (player.templatePosition ?? null);
 }
 
+// Training uses the published lineup. Bench slots 16–25 have no field role.
+export function trainingPosition(
+  player: Pick<LineupPlayer, "status" | "lineupSlot" | "templatePosition" | "templateApplied">,
+) {
+  const slot = player.lineupSlot;
+  return player.status === "active" && slot && slot >= 1 && slot <= 15
+    ? slot
+    : templatePosition(player);
+}
+
 // A bulk save gives all players the same timestamp. Initial IDs end in a numeric slot.
 type CreatedPlayer = Pick<LineupPlayer, "createdAt" | "id">;
 export function byCreationOrder(a: CreatedPlayer, b: CreatedPlayer) {

@@ -408,7 +408,7 @@ test("page departure and unmount cancel delayed checks and remove listeners", as
 });
 
 test("clean edits adopt remote changes, local edits survive unrelated changes and conflicts block", () => {
-  vi.stubGlobal("localStorage", undefined);
+  vi.stubGlobal("window", {});
   const editor = dashboardEditor(
     { id: "manager", createdAt: "2026-01-01T10:00:00.000Z" },
     "teamName",
@@ -427,11 +427,13 @@ test("clean edits adopt remote changes, local edits survive unrelated changes an
 
 test("returning bypasses the same day's cached ranking and prunes old keys", () => {
   const removeItem = vi.fn();
-  vi.stubGlobal("localStorage", {
-    length: 1,
-    key: () => "ranking:yesterday",
-    getItem: () => '["old"]',
-    removeItem,
+  vi.stubGlobal("window", {
+    localStorage: {
+      length: 1,
+      key: () => "ranking:yesterday",
+      getItem: () => '["old"]',
+      removeItem,
+    },
   });
   expect(readDailyCache("ranking:", "ranking:today", z.array(z.string()), true)).toBeUndefined();
   expect(removeItem).toHaveBeenCalledWith("ranking:yesterday");

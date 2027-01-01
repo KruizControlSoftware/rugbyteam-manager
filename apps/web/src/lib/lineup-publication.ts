@@ -48,8 +48,15 @@ export function createLineupPublication(
   beginWrite: () => () => void,
   recover: (error: unknown, retry?: Retry) => boolean,
   setSaving: (saving: boolean) => void,
+  showConfirmation?: (action: string | undefined) => void,
 ) {
-  const save = createDashboardSave(beginWrite, recover, (key) => setSaving(key !== null));
+  const save = createDashboardSave(
+    beginWrite,
+    recover,
+    (key) => setSaving(key !== null),
+    undefined,
+    showConfirmation,
+  );
   return {
     mount: save.mount,
     busy: save.busy,
@@ -57,6 +64,7 @@ export function createLineupPublication(
       let expectedDraft: string | null | undefined;
       return save.run({
         key: "lineup",
+        confirmation: "Saving lineup",
         policy: "retry",
         async write(active) {
           // null is a valid draft version. Never replace it after a lost reply.
