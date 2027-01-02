@@ -11,14 +11,22 @@ const ageHints = {
   Sage: "The Sage (Ages 34+): Severe physical decay (especially Speed and Stamina). However, they possess near-maxed mental attributes and grant passive buffs to teammates.",
 };
 
-export function PlayerAge({ age, className }: { age: number; className?: string }) {
+export function PlayerAge({
+  age,
+  className,
+  tabIndex = 0,
+}: {
+  age: number;
+  className?: string;
+  tabIndex?: number;
+}) {
   return (
     <TextHint text={ageHints[trainingAgeGroup(age)]}>
       <span
         className={className}
         aria-label={"Age " + age}
         data-player-preview-exclude=""
-        tabIndex={0}
+        tabIndex={tabIndex}
       >
         {age}
       </span>

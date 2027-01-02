@@ -1000,7 +1000,6 @@ const schema = a
     allow.resource(weeklyTrainingCycle),
     allow.resource(monthlySeasonRollover),
     allow.resource(initializeFirstSeason),
-    allow.resource(recordManagerHeartbeat),
     allow.resource(simulateSingleMatch),
     allow.resource(dailyMatchDispatcher),
     allow.resource(recomputeLeagueStandings),

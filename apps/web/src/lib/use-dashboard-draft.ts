@@ -16,6 +16,12 @@ type DraftOptions = {
   onReplace?: () => void;
 };
 
+function storageWarning(editor: ReturnType<typeof dashboardEditor>) {
+  return editor.atRisk()
+    ? "This browser couldn’t store your draft. Closing or reloading this tab could lose your unsaved changes."
+    : undefined;
+}
+
 export function useDashboardDraft(
   id: string,
   field: DashboardField,
@@ -43,8 +49,23 @@ export function useDashboardDraft(
   const timer = useRef<number | undefined>(undefined);
   const explicit = useRef(false);
   const pending = editor.pending();
+  const atRisk = editor.atRisk();
   const review = editor.review();
   const beginWrite = useDashboardWrite(pending);
+
+  useEffect(() => {
+    if (!atRisk) {
+      return;
+    }
+    const warn = (event: BeforeUnloadEvent) => {
+      if (editor.atRisk()) {
+        event.preventDefault();
+        event.returnValue = true;
+      }
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [atRisk, editor]);
 
   useEffect(() => {
     fields.set(key, { editor, snapshot: version });
@@ -61,7 +82,7 @@ export function useDashboardDraft(
       }
     } catch (error) {
       editor.setBlocked(true);
-      recover(error, undefined, field);
+      recover(error, undefined, field, storageWarning(editor));
     }
   }, [fields, version, key, saved, raw, base, editor, recover, field, onReplace]);
 
@@ -83,11 +104,12 @@ export function useDashboardDraft(
             editor.setBlocked(false);
             return synchronize();
           };
-          if (!recover(error, retry, field)) {
+          if (!recover(error, retry, field, storageWarning(editor))) {
             recover(
               new Error("Please reload to check your draft.", { cause: error }),
               undefined,
               field,
+              storageWarning(editor),
             );
           }
         }
@@ -135,7 +157,7 @@ export function useDashboardDraft(
         render();
       } catch (error) {
         editor.setBlocked(true);
-        recover(error, undefined, field);
+        recover(error, undefined, field, storageWarning(editor));
       }
     },
     set: (next: string) => {

@@ -12,6 +12,7 @@ const db = vi.hoisted(() => ({
   get: vi.fn(),
   create: vi.fn(),
 }));
+vi.mock("../shared/onboarding-store", () => ({ read: db.profile }));
 vi.mock("aws-amplify", () => ({ Amplify: { configure: vi.fn() } }));
 vi.mock("@aws-amplify/backend/function/runtime", () => ({
   getAmplifyDataClientConfig: async () => ({}),
@@ -20,7 +21,6 @@ vi.mock("$amplify/env/get-manager-match-history", () => ({ env: {} }));
 vi.mock("aws-amplify/data", () => ({
   generateClient: () => ({
     models: {
-      ManagerProfile: { get: db.profile },
       MatchHistory: {
         get: db.get,
         create: db.create,
@@ -31,7 +31,7 @@ vi.mock("aws-amplify/data", () => ({
   }),
 }));
 const client = generateClient<Schema>();
-const event = { identity: { sub: "owner" }, arguments: { managerProfileId: "club" } };
+const event = { identity: { sub: "club" }, arguments: { managerProfileId: "club" } };
 const game = {
   id: "game",
   status: "completed" as const,
@@ -66,7 +66,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-12-31T23:59:59Z"));
   vi.resetAllMocks();
-  db.profile.mockResolvedValue({ data: { owner: "owner::name" } });
+  db.profile.mockResolvedValue({ id: { S: "club" }, owner: { S: "club::name" } });
   for (const list of [db.history, db.home, db.away]) {
     list.mockResolvedValue({ data: [] });
   }
@@ -193,7 +193,13 @@ test("verifies the caller before each page and filters unrelated results", async
   await expect(handler({ ...event, identity: { sub: "" } })).rejects.toThrow("Unauthorized");
   expect(db.profile).not.toHaveBeenCalled();
   await expect(handler({ ...event, identity: { sub: "own" } })).rejects.toThrow("Not authorized");
+  expect(db.profile).not.toHaveBeenCalled();
+  for (const owner of ["other::club", "club::name::extra", "name"]) {
+    db.profile.mockResolvedValueOnce({ id: { S: "club" }, owner: { S: owner } });
+    await expect(handler(event)).rejects.toThrow("Not authorized");
+  }
   expect(db.history).not.toHaveBeenCalled();
+  db.profile.mockResolvedValueOnce({ id: { S: "club" }, owner: { S: "club" } });
   db.history.mockResolvedValue({ data: [{ ...saved, managerProfileId: "other" }] });
   db.away.mockResolvedValue({ data: [{ ...game, homeTeamId: "unrelated" }] });
   expect(await handler(event)).toEqual([]);

@@ -24,7 +24,11 @@ vi.mock("aws-amplify/data", () => ({
   generateClient: () => ({ models: { Player: { listPlayersByManagerProfileId: store.list } } }),
 }));
 
-const profile = { owner: { S: "owner::name" }, isSquadInitialized: { BOOL: true } };
+const profile = {
+  id: { S: "club" },
+  owner: { S: "club::name" },
+  isSquadInitialized: { BOOL: true },
+};
 const roster = Array.from({ length: 35 }, (_, i) => ({
   id: "player" + i,
   owner: profile.owner.S,
@@ -34,7 +38,7 @@ const roster = Array.from({ length: 35 }, (_, i) => ({
 const assignments = roster
   .slice(0, 25)
   .map((player, i) => ({ playerId: player.id, lineupSlot: i + 1, previousSlot: null }));
-function save(rows = assignments, expectedRevision = 0, sub = "owner") {
+function save(rows = assignments, expectedRevision = 0, sub = "club") {
   return handler({
     identity: { sub },
     arguments: { managerProfileId: "club", expectedRevision, assignments: JSON.stringify(rows) },
@@ -115,7 +119,7 @@ function publish(
   expectedDraft: string | null = null,
 ) {
   return handler({
-    identity: { sub: "owner" },
+    identity: { sub: "club" },
     arguments: {
       managerProfileId: "club",
       expectedRevision: 3,
@@ -228,7 +232,7 @@ test("even with the full roster, a client cannot publish a vacant jersey or an e
     const rows = assignments.map((row, i) => (i === 2 ? { ...row, lineupSlot: slot } : row));
     await expect(
       handler({
-        identity: { sub: "owner" },
+        identity: { sub: "club" },
         arguments: {
           managerProfileId: "club",
           expectedRevision: 0,
@@ -268,7 +272,7 @@ test("allows a smaller bench after retirement only when the entire A-side is pre
   expect(await save(assignments.slice(0, 20))).toBe(true);
 });
 
-const getLineup = (sub = "owner") =>
+const getLineup = (sub = "club") =>
   handler({
     fieldName: "getManagerLineup",
     identity: { sub },
@@ -285,7 +289,7 @@ test("only the owner can load a published lineup and its matching private draft"
     ...roster.map(({ id, status }, index) => ({
       id: { S: id },
       status: { S: status },
-      owner: profile.owner,
+      owner: { S: index % 2 ? "club" : "club::name" },
       managerProfileId: { S: "club" },
       lineupSlot: index < 25 ? { N: String(25 - index) } : { NULL: true },
     })),
@@ -345,7 +349,7 @@ test("the lineup transaction consumes the exact draft version and keeps a marker
     }),
   });
   await handler({
-    identity: { sub: "owner" },
+    identity: { sub: "club" },
     arguments: {
       managerProfileId: "club",
       expectedRevision: 0,
@@ -360,4 +364,80 @@ test("the lineup transaction consumes the exact draft version and keeps a marker
     ":draft": { S: expectedDraft },
     ":marker": { S: '{"revision":"abc"}' },
   });
+});
+
+test.each(["club", "club::name"])(
+  "publish and verify a mixed squad with stored manager owner %s",
+  async (owner) => {
+    const rows = publishedSide();
+    const club = {
+      ...profile,
+      owner: { S: owner },
+      playersRolledCount: { N: "25" },
+      lineupRevision: { N: "3" },
+    };
+    const owners = new Map(
+      rows.map(({ playerId }, i) => [playerId, i % 2 ? "club" : "club::name"]),
+    );
+    store.together.mockResolvedValue([
+      club,
+      ...rows.map(({ playerId, previousSlot }) => ({
+        id: { S: playerId },
+        managerProfileId: club.id,
+        owner: { S: owners.get(playerId) },
+        status: { S: "active" },
+        lineupSlot: { N: String(previousSlot) },
+      })),
+    ]);
+    store.read
+      .mockResolvedValueOnce({ ...club, owner: { S: owner === "club" ? "club::name" : "club" } })
+      .mockResolvedValueOnce({ ...club, lineupRevision: { N: "4" } });
+    store.commit.mockRejectedValueOnce(new Error("lost reply"));
+    rows[0].lineupSlot = 2;
+    rows[1].lineupSlot = 1;
+    expect(await publish(rows.reverse())).toBe(true);
+    expect(store.commit).toHaveBeenCalledTimes(2);
+    for (const [items] of store.commit.mock.calls) {
+      for (const item of items.slice(1)) {
+        const operation = item.ConditionCheck ?? item.Update;
+        const id = operation?.Key?.id.S ?? "";
+        expect(operation?.ConditionExpression).toContain("#owner = :owner");
+        expect(operation?.ExpressionAttributeValues?.[":owner"]).toEqual({
+          S: id === "club" ? owner : owners.get(id),
+        });
+      }
+    }
+    expect(store.commit.mock.calls[0][0].filter((item) => item.Update)).toHaveLength(3);
+    expect(store.commit.mock.calls[1][0].every((item) => item.ConditionCheck)).toBe(true);
+  },
+);
+
+test.each(["other::club", "club::", "club::name::extra", "club-more", "", undefined])(
+  "refuses a corrupt or unrelated stored owner %s",
+  async (owner) => {
+    store.read.mockResolvedValueOnce(
+      owner === undefined ? { id: profile.id } : { ...profile, owner: { S: owner } },
+    );
+    await expect(getLineup()).rejects.toThrow("Not authorized");
+    expect(store.list).not.toHaveBeenCalled();
+    store.together.mockResolvedValue([
+      profile,
+      ...roster.map(({ id, status }, index) => ({
+        id: { S: id },
+        status: { S: status },
+        managerProfileId: profile.id,
+        owner: index === 0 ? { S: owner } : profile.owner,
+      })),
+    ]);
+    await expect(save()).rejects.toThrow("squad has changed");
+    expect(store.commit).not.toHaveBeenCalled();
+  },
+);
+
+test("rejects a caller with a different manager key even when the owner field matches them", async () => {
+  store.read.mockResolvedValue({ ...profile, owner: { S: "other::name" } });
+  await expect(getLineup("other")).rejects.toThrow("Not authorized");
+  await expect(save(assignments, 0, "other")).rejects.toThrow("Not authorized");
+  expect(store.read).not.toHaveBeenCalled();
+  expect(store.commit).not.toHaveBeenCalled();
 });

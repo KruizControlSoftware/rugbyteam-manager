@@ -38,7 +38,7 @@ const choice = {
   expectedRevision: 0,
   expectedEffectiveDateGmt: monday,
 };
-const save = (args: Partial<typeof choice> = {}, sub = "manager") =>
+const save = (args: Partial<typeof choice> = {}, sub = "club") =>
   handler({
     identity: { sub },
     arguments: { ...choice, ...args },
@@ -80,7 +80,7 @@ beforeEach(() => {
   }
   profile = {
     ...key("club"),
-    owner: valueOf("manager::name"),
+    owner: valueOf("club::name"),
     isSquadInitialized: valueOf(true),
     preferredMatchTimeGmt: valueOf("19:00"),
   };
@@ -111,6 +111,30 @@ test("a legacy manager stages a change at revision zero without changing a fixtu
   );
 });
 
+test.each(["club", "club::name"])(
+  "the save condition preserves the exact stored owner %s",
+  async (owner) => {
+    profile.owner = valueOf(owner);
+    await save();
+    expect(db.commit.mock.calls[0][0][1].Update?.ExpressionAttributeValues?.[":owner"]).toEqual(
+      valueOf(owner),
+    );
+  },
+);
+test("invalid owners cannot stage or acknowledge a preference", async () => {
+  for (const owner of ["name", "other::club", "club::", "club::name::extra"]) {
+    profile.owner = valueOf(owner);
+    await expect(save()).rejects.toThrow("unavailable");
+  }
+  expect(db.commit).not.toHaveBeenCalled();
+  profile.owner = valueOf("club");
+  db.commit.mockImplementationOnce(async () => {
+    stage();
+    profile.owner = valueOf("other");
+    throw new Error("lost reply");
+  });
+  await expect(save()).rejects.toThrow("updated elsewhere");
+});
 test("a slow Saturday request cannot silently slip into the Sunday window", async () => {
   vi.setSystemTime(new Date("2026-12-27T00:00:00Z"));
   await expect(save()).rejects.toThrow("reload");
@@ -152,7 +176,8 @@ test("a failed request retried after another edit or change back cannot undo the
 });
 
 test("only an active owner can submit a whole-hour choice", async () => {
-  await expect(save({}, "mana")).rejects.toThrow();
+  await expect(save({}, "name")).rejects.toThrow();
+  expect(db.read).not.toHaveBeenCalled();
   await expect(save({ preferredMatchTimeGmt: "17:30" })).rejects.toThrow();
   await expect(save({ expectedRevision: -1 })).rejects.toThrow();
   profile.deletionDate = valueOf("2027-02-01");

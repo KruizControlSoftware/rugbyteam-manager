@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
-import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
+import type { BatchGetItemCommand, TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { handler } from "./handler";
+import type * as store from "../shared/onboarding-store";
 
 const db = vi.hoisted(() => ({
   manager: vi.fn(),
@@ -14,13 +15,17 @@ const db = vi.hoisted(() => ({
   match: vi.fn(),
   journals: vi.fn(),
   get: vi.fn(),
-  read: vi.fn(),
+  read: vi.fn<typeof store.read>(),
+  storedManager: vi.fn<typeof store.read>(),
+  batch: vi.fn<(command: BatchGetItemCommand) => Promise<object>>(),
   commit: vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>(),
 }));
-vi.mock(import("../shared/onboarding-store"), async (original) => ({
-  ...(await original()),
+vi.mock("../shared/onboarding-store", async (original) => ({
+  ...(await original<typeof store>()),
   commit: db.commit,
-  read: db.read,
+  db: { send: db.batch },
+  read: (model: string, id: string, fields?: Array<string>) =>
+    fields ? db.storedManager(model, id, fields) : db.read(model, id),
 }));
 vi.mock("aws-amplify", () => ({ Amplify: { configure: vi.fn() } }));
 vi.mock("@aws-amplify/backend/function/runtime", () => ({
@@ -49,7 +54,7 @@ const date = "2026-12-23";
 const now = date + "T23:59:00.000Z";
 const manager = {
   id: "club",
-  owner: "user",
+  owner: "club",
   isSquadInitialized: true,
   currentWeek: 4,
   updatedAt: now,
@@ -64,8 +69,17 @@ const journal = {
   updatedAt: now,
   plan: { kind: "atomic", at: now, week: 4 },
 };
-const row = { managerProfileId: "club", owner: "user", updatedAt: now };
+const row = { managerProfileId: "club", owner: "club", updatedAt: now };
 const player = { ...row, id: "player", status: "active", energy: 30, morale: 75, constitution: 60 };
+
+function storedRow(id: string, owner = manager.owner) {
+  return {
+    id: { S: id },
+    managerProfileId: { S: manager.id },
+    owner: { S: owner },
+    updatedAt: { S: now },
+  };
+}
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -74,6 +88,7 @@ beforeEach(() => {
     "Player",
     "ManagerProfile",
     "TrainingSchedule",
+    "TrainingOption",
     "ProfileDeletionRun",
     "DailySettlement",
   ]) {
@@ -83,6 +98,15 @@ beforeEach(() => {
     list.mockResolvedValue({ data: [] });
   }
   db.manager.mockResolvedValue({ data: manager });
+  db.storedManager.mockResolvedValue({ id: { S: manager.id }, owner: { S: manager.owner } });
+  db.batch.mockImplementation(async ({ input }) => {
+    const [model, request] = Object.entries(input.RequestItems ?? {})[0];
+    return {
+      Responses: {
+        [model]: request.Keys?.map(({ id }) => storedRow(String(id.S))),
+      },
+    };
+  });
   db.players.mockResolvedValue({ data: [player] });
   db.get.mockResolvedValue({ data: null });
   db.deletion.mockResolvedValue({ data: null });
@@ -168,7 +192,7 @@ test("settlement reads the committed keys and guards the week even when the inde
   db.read
     .mockResolvedValueOnce({
       id: { S: "club" },
-      owner: { S: "user" },
+      owner: { S: "club" },
       isSquadInitialized: { BOOL: true },
       currentWeek: { N: "4" },
       trainingRevision: { S: "latest" },
@@ -177,7 +201,7 @@ test("settlement reads the committed keys and guards the week even when the inde
     .mockResolvedValueOnce({
       id: { S: "booking" },
       managerProfileId: { S: "club" },
-      owner: { S: "user" },
+      owner: { S: "club::booking" },
       updatedAt: { S: now },
       weekNumber: { N: "4" },
       startDay: { N: "3" },
@@ -200,6 +224,8 @@ test("settlement reads the committed keys and guards the week even when the inde
   expect(items.find((i) => i.Update?.TableName === "TrainingSchedule")?.Update?.Key).toEqual({
     id: { S: "booking" },
   });
+  const booking = items.find((i) => i.Update?.TableName === "TrainingSchedule")?.Update;
+  expect(booking?.ExpressionAttributeValues?.[":owner"]?.S).toBe("club::booking");
 });
 
 test("a partially applied legacy plan reuses its absolute values without adding recovery twice", async () => {
@@ -842,12 +868,142 @@ test("midnight charges a settled day once using published roles, including a res
 
 const login = { fieldName: "settleTrainingOnLogin", identity: { sub: "club" }, arguments: {} };
 
+test.each([login, event, rollover])(
+  "uses each stored owner for journal and effect writes under %j",
+  async (trigger) => {
+    if (trigger === rollover) {
+      vi.setSystemTime(new Date(rollover.time));
+    }
+    db.profiles.mockResolvedValue({ data: [manager] });
+    db.manager.mockResolvedValue({ data: { ...manager, owner: "username" } });
+    db.storedManager.mockResolvedValue({ id: { S: "club" }, owner: { S: "club::username" } });
+    db.players.mockResolvedValue({ data: [player, { ...player, id: "second" }] });
+    db.schedules.mockResolvedValue({
+      data: [{ ...partialEntry(2, 1), startDay: 2, participantIds: [player.id] }],
+    });
+    db.options.mockResolvedValue({
+      data: [{ ...row, id: "option", teamBenefit: { scrumCohesion: 3 } }],
+    });
+    const records = new Map([
+      ["Player", [storedRow("second", "club::username"), storedRow("player")]],
+      ["TrainingSchedule", [storedRow("partial", "club::username")]],
+      ["TrainingOption", [storedRow("option")]],
+    ]);
+    db.batch.mockImplementation(async ({ input }) => {
+      const model = Object.keys(input.RequestItems ?? {})[0];
+      return { Responses: { [model]: records.get(model) } };
+    });
+    await handler(trigger);
+    expect(db.storedManager).toHaveBeenCalledWith("ManagerProfile", "club", ["id", "owner"]);
+    expect(
+      db.commit.mock.calls[0][0][1].ConditionCheck?.ExpressionAttributeValues?.[":owner"],
+    ).toEqual({
+      S: "club::username",
+    });
+    const guards = db.commit.mock.calls[1][0].flatMap(({ Update }) =>
+      Update?.ExpressionAttributeValues?.[":owner"]
+        ? [[Update.Key?.id.S, Update.ExpressionAttributeValues[":owner"].S]]
+        : [],
+    );
+    expect(guards).toEqual([
+      ["player", "club"],
+      ["second", "club::username"],
+      ["partial", "club::username"],
+      ["club", "club::username"],
+    ]);
+    expect(settlementValue("ManagerProfile", "scrumCohesion")?.N).toBe(
+      trigger === rollover ? "72" : "73",
+    );
+  },
+);
+
+test("midnight losses preserve the exact profile and player owner formats", async () => {
+  vi.setSystemTime(new Date(rollover.time));
+  db.profiles.mockResolvedValue({ data: [manager] });
+  db.manager.mockResolvedValue({ data: { ...manager, lastProcessedGmtDate: date } });
+  db.storedManager.mockResolvedValue({ id: { S: "club" }, owner: { S: "club::username" } });
+  db.players.mockResolvedValue({ data: [{ ...player, strength: 50, age: 25 }] });
+  await expect(handler(rollover)).resolves.toMatchObject({ failed: false });
+  const items = db.commit.mock.calls[0][0];
+  expect(items[1].Update?.ExpressionAttributeValues?.[":owner"]?.S).toBe("club");
+  expect(items[2].Update?.ExpressionAttributeValues?.[":owner"]?.S).toBe("club::username");
+  expect(settlementValue("Player", "strength")?.N).toBe("49");
+});
+
+test.each(["Player", "TrainingSchedule", "TrainingOption"])(
+  "refuses a foreign stored %s even when AppSync shows the correct club",
+  async (model) => {
+    db.get.mockResolvedValue({ data: journal });
+    db.schedules.mockResolvedValue({ data: [partialEntry(2, 1)] });
+    db.options.mockResolvedValue({ data: [{ ...row, id: "option" }] });
+    db.batch.mockImplementation(async ({ input }) => {
+      const [table, request] = Object.entries(input.RequestItems ?? {})[0];
+      const owner = model === table ? "other::club" : "club";
+      return {
+        Responses: { [table]: request.Keys?.map(({ id }) => storedRow(String(id.S), owner)) },
+      };
+    });
+    await expect(handler(login)).rejects.toThrow("another club");
+    expect(db.commit).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["club-other", "other::club", "club::", "club::name::extra", undefined])(
+  "rejects a missing or invalid stored manager owner %s during midnight processing",
+  async (owner) => {
+    vi.setSystemTime(new Date(rollover.time));
+    db.profiles.mockResolvedValue({ data: [manager] });
+    db.storedManager.mockResolvedValue({
+      id: { S: "club" },
+      owner: owner ? { S: owner } : { NULL: true },
+    });
+    await expect(handler({ ...rollover, retry: 3 })).resolves.toMatchObject({ failed: true });
+    expect(db.commit).not.toHaveBeenCalled();
+    expect(db.players).not.toHaveBeenCalled();
+  },
+);
+
+test("retries only unprocessed ownership keys with the original field restrictions", async () => {
+  db.players.mockResolvedValue({ data: [player, { ...player, id: "second" }] });
+  const keys = [{ id: { S: "second" } }];
+  db.batch.mockResolvedValueOnce({
+    Responses: { Player: [storedRow(player.id)] },
+    UnprocessedKeys: { Player: { Keys: keys } },
+  });
+  await handler(login);
+  expect(db.batch).toHaveBeenCalledTimes(2);
+  const request = db.batch.mock.calls[1][0].input.RequestItems?.Player;
+  expect(request?.ConsistentRead).toBe(true);
+  expect(request?.Keys).toEqual(keys);
+  expect(Object.values(request?.ExpressionAttributeNames ?? {})).toEqual([
+    "id",
+    "owner",
+    "managerProfileId",
+    "updatedAt",
+  ]);
+  expect(db.commit).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  [],
+  [storedRow("unrequested")],
+  [storedRow("player"), storedRow("player")],
+  [{ ...storedRow("player"), managerProfileId: { S: "other" } }],
+  [{ ...storedRow("player"), updatedAt: { S: "newer" } }],
+])("never commits incomplete or mismatched squad reads %#", async (...players) => {
+  db.get.mockResolvedValue({ data: journal });
+  db.batch.mockResolvedValue({ Responses: { Player: players } });
+  await expect(handler(login)).rejects.toThrow();
+  expect(db.commit).not.toHaveBeenCalled();
+});
+
 test("only the signed-in club can process training and only after the server cutoff", async () => {
   vi.setSystemTime(new Date(date + "T15:59:59Z"));
   await expect(handler({ ...login, arguments: { time: now } })).resolves.toBe(true);
   expect(db.manager).not.toHaveBeenCalled();
   vi.setSystemTime(new Date(date + "T16:00:00Z"));
   await expect(handler({ ...login, identity: null })).rejects.toThrow("Unauthorized");
+  db.storedManager.mockResolvedValueOnce({ id: { S: "club" }, owner: { S: "other::club" } });
   await expect(handler({ ...login, arguments: { managerProfileId: "other" } })).rejects.toThrow(
     "another club",
   );
@@ -1039,14 +1195,20 @@ function settlementValue(model: string, field: string) {
   return update?.ExpressionAttributeValues?.[name?.replace("#c", ":v") ?? ""];
 }
 test.each([
-  [2, 1, 3],
-  [3, 1, 2],
-  [3, 2, 4],
-  [4, 2, 3],
-  [5, 3, 4],
+  // Duration, completed days, rounded gain from +6, rounded loss from −2.
+  [2, 1, 3, 1],
+  [3, 1, 2, 1],
+  [3, 2, 4, 1],
+  [4, 1, 2, 1],
+  [4, 2, 3, 1],
+  [4, 3, 5, 2],
+  [5, 1, 1, 0],
+  [5, 2, 2, 1],
+  [5, 3, 4, 1],
+  [5, 4, 5, 2],
 ])(
   "stopped %i-day drill with %i days awards once without recharging energy",
-  async (duration, days, strength) => {
+  async (duration, days, strength, aggressionLoss) => {
     const entry = partialEntry(duration, days);
     db.manager.mockResolvedValue({
       data: {
@@ -1080,7 +1242,7 @@ test.each([
     });
     await handler(event);
     expect(settlementValue("Player", "strength")?.N).toBe(String(50 + strength));
-    expect(settlementValue("Player", "aggression")?.N).toBe("44");
+    expect(settlementValue("Player", "aggression")?.N).toBe(String(45 - aggressionLoss));
     const rounded = Math.round(days / duration);
     expect(settlementValue("Player", "managerAttunement")?.N).toBe(String(50 + rounded));
     expect(settlementValue("Player", "morale")?.N).toBe(String(75 + strength));
@@ -1106,6 +1268,58 @@ test.each([
     expect(db.commit).toHaveBeenCalledTimes(2);
   },
 );
+
+test("login recovers a cancelled drill from a planned journal after a player conflict", async () => {
+  const entry = {
+    ...partialEntry(2, 1),
+    trainingOptionId: "builtin-8-pack-scrum-live-machine",
+    exerciseName: "8-Pack Scrum Live Machine",
+    trainingLanes: 2,
+    startDay: 2,
+  };
+  const yesterday = "2026-12-22";
+  const pending = { ...journal, plan: { ...journal.plan, login: true, matchDay: false } };
+  db.get.mockResolvedValue({ data: pending });
+  db.manager.mockResolvedValue({
+    data: {
+      ...manager,
+      owner: manager.id,
+      lastProcessedGmtDate: yesterday,
+      lastDecayCheckedGmtDate: yesterday,
+      pendingTrainingCredits: JSON.stringify([{ dueFrom: yesterday, entry }]),
+    },
+  });
+  const starter = { ...player, owner: manager.id, lineupSlot: 1, age: 25, strength: 50 };
+  const mentor = { ...starter, id: "mentor", lineupSlot: 2, age: 34 };
+  db.players
+    .mockResolvedValueOnce({ data: [{ ...starter, strength: 40 }, mentor] })
+    .mockResolvedValue({ data: [starter, mentor] });
+  db.commit.mockRejectedValueOnce(
+    Object.assign(new Error("player changed"), { name: "TransactionCanceledException" }),
+  );
+  db.read.mockResolvedValue({ status: { S: "planned" } });
+
+  await expect(handler(login)).resolves.toBe(true);
+  expect(db.players).toHaveBeenCalledTimes(2);
+  expect(settlementValue("Player", "strength")?.N).toBe("52");
+  expect(settlementValue("Player", "energy")?.N).toBe("42");
+  expect(settlementValue("Player", "playerSynergies")?.M?.mentor?.N).toBe("2");
+  expect(settlementValue("ManagerProfile", "scrumCohesion")?.N).toBe("73");
+  expect(settlementValue("ManagerProfile", "pendingTrainingCredits")?.S).toBe("[]");
+  const writes = db.commit.mock.calls[1][0].filter((item) => item.Update);
+  expect(writes.map((item) => item.Update?.TableName)).toEqual([
+    "Player",
+    "Player",
+    "ManagerProfile",
+    "DailySettlement",
+  ]);
+  expect(writes.at(-1)?.Update?.Key).toEqual({ id: { S: journal.id } });
+  expect(writes.at(-1)?.Update?.ExpressionAttributeValues?.[":completed"]?.S).toBe("completed");
+
+  db.get.mockResolvedValue({ data: { ...pending, status: "completed" } });
+  await expect(handler(login)).resolves.toBe(true);
+  expect(db.commit).toHaveBeenCalledTimes(2);
+});
 
 test("a delayed successful completion supersedes a pending week-end credit", async () => {
   const entry = partialEntry(3, 1);

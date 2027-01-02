@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { isClubOwner } from "../../../../amplify/functions/shared/club-owner";
 
 // A response can contain partial data alongside service errors. Keep the
 // structured errors so recovery can distinguish a lost connection from a conflict.
@@ -17,6 +18,16 @@ type DashboardSection = "squad" | "training options" | "weekly training schedule
 export class ManagerDataError extends Error {
   constructor(section: DashboardSection, cause?: unknown) {
     super(`We couldn't load your ${section}. Please reload this page to try again.`, { cause });
+  }
+}
+
+export function ownsProfile(userId: string, profile: { id: string; owner?: unknown }) {
+  return profile.id === userId && isClubOwner(userId, profile.owner);
+}
+
+export class ManagerAccessError extends Error {
+  constructor(cause: unknown) {
+    super("Please reload to verify the current manager.", { cause });
   }
 }
 

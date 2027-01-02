@@ -2,6 +2,8 @@ import { z } from "zod";
 import { kickoffChangeDate, MatchTimeGmtSchema } from "@rugbyteam-manager/schemas";
 import type { Schema } from "../../data/resource";
 import { commit, guardDeletion, valueOf } from "../shared/onboarding-store";
+import { matchSubject } from "../shared/match-identity";
+import { isClubOwner } from "../shared/club-owner";
 import { changeKickoff, readKickoff, staleKickoff } from "../shared/kickoff-preference";
 import type { Kickoff } from "../shared/kickoff-preference";
 
@@ -16,19 +18,18 @@ export async function handler(event: {
   identity?: unknown;
   arguments: Parameters<Schema["updatePreferredMatchTime"]["functionHandler"]>[0]["arguments"];
 }) {
-  const caller = z.object({ sub: z.string().min(1) }).safeParse(event.identity);
-  if (!caller.success) {
-    throw new Error("Unauthorized");
-  }
+  const sub = matchSubject(event.identity);
   const {
     managerProfileId: id,
     preferredMatchTimeGmt: time,
     expectedRevision,
     expectedEffectiveDateGmt: date,
   } = request.parse(event.arguments);
-  const { sub } = caller.data;
+  if (id !== sub) {
+    throw new Error("This manager profile is unavailable. Please reload.");
+  }
   const current = await readKickoff(id);
-  if (!current || (current.owner !== sub && !current.owner.startsWith(sub + "::"))) {
+  if (!current || !isClubOwner(sub, current.owner)) {
     throw new Error("This manager profile is unavailable. Please reload.");
   }
 

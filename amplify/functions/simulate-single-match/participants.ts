@@ -1,6 +1,6 @@
 import type { generateClient } from "aws-amplify/data";
 import type { Schema } from "../../data/resource";
-import { ownsTeam } from "../shared/match-identity";
+import { readMatchOwners } from "../shared/match-owners";
 
 type Client = ReturnType<typeof generateClient<Schema>>;
 type Match = Schema["Match"]["type"];
@@ -82,7 +82,7 @@ async function participant(client: Client, match: IdentifiedMatch, home: boolean
   if (
     profile.id !== id ||
     typeof profile.owner !== "string" ||
-    !ownsTeam(id, profile.owner) ||
+    !profile.owner.trim() ||
     profile.isSquadInitialized !== true ||
     profile.deletionStartedAt
   ) {
@@ -108,11 +108,17 @@ export async function loadParticipants(client: Client, match: IdentifiedMatch) {
     throw participantFailure(error);
   });
   const clubs = sides.filter((side) => side.rosterSource === "club");
-  return {
-    sides,
-    accountTeamIds: clubs.map((club) => club.id),
-    owners: clubs.map((club) => club.owner),
-  };
+  const accountTeamIds = clubs.map((club) => club.id);
+  const owners = await readMatchOwners(accountTeamIds);
+  for (const [i, club] of clubs.entries()) {
+    // AppSync can project either component of a combined owner. Only the
+    // stored owner may be used for a notification or a subscription.
+    const stored = owners[i];
+    if (club.owner !== stored && club.owner !== club.id && stored !== club.id + "::" + club.owner) {
+      throw participantFailure();
+    }
+  }
+  return { sides, accountTeamIds, owners };
 }
 
 interface SavedSide {

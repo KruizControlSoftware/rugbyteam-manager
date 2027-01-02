@@ -1,7 +1,10 @@
+import { onboardingPlayerFields } from "./functions/shared/onboarding-fields";
 import { defineBackend } from "@aws-amplify/backend";
 import { auth } from "./auth/resource";
 import { data } from "./data/resource";
 import { restrictDataAccess } from "./data/function-access";
+import { verifyManagerProfileReads } from "./data/manager-profile-response";
+import { deliveryLimit, monitorJobs, rolloverLimit } from "./job-monitoring";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as tasks from "aws-cdk-lib/aws-stepfunctions-tasks";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
@@ -32,11 +35,23 @@ import { POST_MATCH_RETRY_ERROR } from "./functions/shared/match-settlement";
 import { weeklyTrainingCycle } from "./functions/weekly-training-cycle/resource";
 import { recomputeLeagueStandings } from "./functions/recompute-league-standings/resource";
 import { weeklyCupDraw } from "./functions/weekly-cup-draw/resource";
-import { lineupClubFields, lineupPlayerFields } from "./functions/shared/lineup-fields";
+import {
+  lineupClubFields,
+  lineupPlayerFields,
+  matchOwnerFields,
+  seasonProfileFields,
+  heartbeatFields,
+  matchControlFields,
+} from "./functions/shared/lineup-fields";
 import { saveManagerLineup } from "./functions/save-manager-lineup/resource";
 import { getManagerSeasonView } from "./functions/get-manager-season-view/resource";
 import { getTodayMatchState } from "./functions/get-today-match-state/resource";
 import { deleteManagerProfile } from "./functions/delete-manager-profile/resource";
+import {
+  cleanupFields,
+  deletionFields,
+  deletionRunFields,
+} from "./functions/shared/deletion-fields";
 import { reconcileManagerLogins } from "./functions/reconcile-manager-logins/resource";
 import {
   aliasScanAttributes,
@@ -101,6 +116,7 @@ const backend = defineBackend({
 });
 
 restrictDataAccess(backend.data.resources.graphqlApi, backend);
+verifyManagerProfileReads(backend.data.resources.cfnResources.cfnResolvers);
 
 // Profile updates inspect and copy a staged object, then remove obsolete keys.
 // Neither worker needs bucket listing, version access or permanent avatar reads.
@@ -257,7 +273,21 @@ tableAccess(backend.createInitialSquad, "ManagerAlias", ["PutItem"], inTransacti
 tableAccess(backend.updateUserProfile, "ManagerAlias", ["PutItem", "DeleteItem"], inTransaction);
 tableAccess(backend.updateUserProfile, "ManagerProfile", ["UpdateItem"], inTransaction);
 tableAccess(backend.deleteManagerProfile, "ManagerAlias", ["DeleteItem"], inTransaction);
-tableAccess(backend.deleteManagerProfile, "ManagerProfile", ["GetItem"]);
+for (const fn of [backend.scheduleProfileDeletion, backend.cancelProfileDeletion]) {
+  tableAccess(fn, "ManagerProfile", ["GetItem"], projectedRead(deletionFields));
+}
+tableAccess(
+  backend.deleteManagerProfile,
+  "ManagerProfile",
+  ["GetItem"],
+  projectedRead(cleanupFields),
+);
+tableAccess(
+  backend.deleteManagerProfile,
+  "ProfileDeletionRun",
+  ["GetItem"],
+  projectedRead(deletionRunFields),
+);
 tableAccess(backend.deleteManagerProfile, "ManagerProfile", ["DeleteItem"], inTransaction);
 tableAccess(
   backend.deleteManagerProfile,
@@ -281,11 +311,36 @@ tableAccess(loginCheck, "ManagerProfile", ["UpdateItem"], {
   ...projectedRead([...managerIdentityFields, "updatedAt"]),
   StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
 });
-tableAccess(
+for (const fn of [
   backend.createInitialSquad,
+  backend.updateUserProfile,
+  backend.createTrainingOption,
+  backend.getManagerMatchHistory,
+  backend.getTodayMatchState,
+]) {
+  tableAccess(fn, "ManagerProfile", ["GetItem"], projectedRead(matchOwnerFields));
+}
+tableAccess(
+  backend.getManagerSeasonView,
   "ManagerProfile",
   ["GetItem"],
-  projectedRead(["id", "owner"]),
+  projectedRead(seasonProfileFields),
+);
+tableAccess(
+  backend.recordManagerHeartbeat,
+  "ManagerProfile",
+  ["GetItem"],
+  projectedRead(heartbeatFields),
+);
+tableAccess(backend.recordManagerHeartbeat, "ManagerProfile", ["UpdateItem"], {
+  ...projectedRead([...heartbeatFields, "lastActiveAtIso", "updatedAt"]),
+  StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
+});
+tableAccess(
+  backend.createTrainingOption,
+  "TrainingOption",
+  ["GetItem"],
+  projectedRead(["id", "managerProfileId", "owner", "updatedAt"]),
 );
 tableAccess(
   backend.updateUserProfile,
@@ -317,6 +372,13 @@ for (const fn of [backend.createPlayer, backend.initializeFirstSeason]) {
   tableAccess(fn, "ProfileDeletionRun", ["ConditionCheckItem"]);
 }
 tableAccess(backend.createPlayer, "Player", ["GetItem", "PutItem", "UpdateItem"]);
+tableAccess(backend.createPlayer, "Player", ["ConditionCheckItem"], inTransaction);
+tableAccess(
+  backend.initializeFirstSeason,
+  "Player",
+  ["GetItem"],
+  transactionRead(onboardingPlayerFields),
+);
 tableAccess(backend.initializeFirstSeason, "Player", ["UpdateItem", "ConditionCheckItem"]);
 tableAccess(backend.initializeFirstSeason, "Allocation", ["GetItem", "PutItem"]);
 tableAccess(backend.initializeFirstSeason, "GlobalRanking", [
@@ -347,7 +409,7 @@ tableAccess(backend.saveManagerLineup, "Player", ["UpdateItem", "ConditionCheckI
 
 // Read the same slot assignments for the owner, opponent previews and kick-off.
 // No access to private drafts through these additional grants.
-function lineupRead(fields: Array<string>) {
+function transactionRead(fields: Array<string>) {
   return {
     ...projectedRead(fields),
     StringEquals: { "dynamodb:EnclosingOperation": "TransactGetItems" },
@@ -360,24 +422,41 @@ for (const fn of [
   backend.claimDailyChallenge,
   backend.saveManagerLineup,
 ]) {
-  tableAccess(fn, "Player", ["GetItem"], lineupRead(lineupPlayerFields));
+  tableAccess(fn, "Player", ["GetItem"], transactionRead(lineupPlayerFields));
 }
 // Claim and save handlers already have GetItem on ManagerProfile.
+tableAccess(
+  backend.getMatchMenuAvailability,
+  "ManagerProfile",
+  ["GetItem"],
+  transactionRead(matchOwnerFields),
+);
+for (const fn of [backend.getMatchSession, backend.submitMatchCommand]) {
+  tableAccess(fn, "ManagerProfile", ["GetItem"], transactionRead(matchControlFields));
+}
 tableAccess(
   backend.simulateSingleMatch,
   "ManagerProfile",
   ["GetItem"],
-  lineupRead(lineupClubFields),
+  transactionRead(lineupClubFields),
 );
 // A ranked club may still be awaiting the squad-state index backfill.
 tableAccess(
   backend.getFriendlyMatchOptions,
   "ManagerProfile",
   ["GetItem"],
-  lineupRead([...lineupClubFields, "teamName"]),
+  transactionRead([...lineupClubFields, "teamName"]),
 );
 
 tableAccess(backend.dailyNeglectDecay, "Player", ["UpdateItem"]);
+for (const model of ["Player", "TrainingSchedule", "TrainingOption"]) {
+  tableAccess(
+    backend.dailyNeglectDecay,
+    model,
+    ["BatchGetItem"],
+    projectedRead(["id", "owner", "managerProfileId", "updatedAt"]),
+  );
+}
 tableAccess(backend.dailyNeglectDecay, "DailySettlement", ["GetItem", "PutItem", "UpdateItem"]);
 tableAccess(backend.dailyNeglectDecay, "TrainingSchedule", ["GetItem", "UpdateItem"]);
 
@@ -393,6 +472,7 @@ for (const fn of [
 }
 for (const fn of [backend.createTrainingSchedule, backend.updateTrainingParticipants]) {
   tableAccess(fn, "TrainingOption", ["GetItem", "ConditionCheckItem"]);
+  tableAccess(fn, "Player", ["BatchGetItem"], projectedRead(["id", "owner", "managerProfileId"]));
   tableAccess(fn, "Player", ["ConditionCheckItem"]);
 }
 tableAccess(backend.createTrainingSchedule, "TrainingSchedule", [
@@ -431,7 +511,19 @@ tableAccess(monthly, "MonthlyRolloverRun", ["GetItem", "UpdateItem"]);
 tableAccess(monthly, "ManagerProfile", ["GetItem", "UpdateItem", "ConditionCheckItem"]);
 tableAccess(monthly, "ProfileDeletionRun", ["ConditionCheckItem"]);
 tableAccess(monthly, "Player", ["UpdateItem", "DeleteItem"]);
+tableAccess(
+  monthly,
+  "Player",
+  ["BatchGetItem"],
+  projectedRead(["id", "owner", "managerProfileId", "updatedAt"]),
+);
 tableAccess(monthly, "TrainingSchedule", ["UpdateItem", "DeleteItem"]);
+tableAccess(
+  monthly,
+  "TrainingSchedule",
+  ["GetItem"],
+  projectedRead(["id", "managerProfileId", "weekNumber", "owner", "updatedAt", "cleanupStartedAt"]),
+);
 tableAccess(monthly, "Match", ["GetItem"]);
 tableAccess(monthly, "MatchSession", ["BatchGetItem"], {
   "ForAllValues:StringEquals": { "dynamodb:Attributes": ["id", "status"] },
@@ -802,7 +894,7 @@ const midnightSeasonStateMachine = new sfn.StateMachine(
     stateMachineType: sfn.StateMachineType.STANDARD,
     queryLanguage: sfn.QueryLanguage.JSONATA,
     definitionBody: sfn.DefinitionBody.fromChainable(lossesPage),
-    timeout: Duration.hours(2),
+    timeout: rolloverLimit,
     logs: {
       destination: midnightJobsLogGroup,
       level: sfn.LogLevel.ERROR,
@@ -846,7 +938,7 @@ new scheduler.CfnSchedule(midnightJobsStack, "MidnightSeasonSchedule", {
     retryPolicy: {
       // Avoid replaying an old midnight event on the following UTC date; that
       // would make the job payload's date disagree with the handlers' UTC clock.
-      maximumEventAgeInSeconds: 10_800,
+      maximumEventAgeInSeconds: deliveryLimit.toSeconds(),
       maximumRetryAttempts: 5,
     },
     deadLetterConfig: { arn: midnightJobFailureQueue.queueArn },
@@ -878,3 +970,12 @@ failedExecutionRule.addTarget(
     }),
   }),
 );
+
+monitorJobs(midnightJobsStack, {
+  midnightArn: midnightSeasonStateMachine.stateMachineArn,
+  simulatorArn: matchSimulatorStateMachine.stateMachineArn,
+  dispatcherName: backend.dailyMatchDispatcher.resources.lambda.functionName,
+  failureRuleName: failedExecutionRule.ruleName,
+  jobQueueName: midnightJobFailureQueue.queueName,
+  deliveryQueueName: failedEventDeliveryQueue.queueName,
+});

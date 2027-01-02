@@ -1,9 +1,11 @@
+import { isClubOwner } from "../shared/club-owner";
 import { isOwnedAvatarPath } from "../shared/avatar-path";
 import { commitWithAlias, staleProfile } from "../shared/manager-alias";
 import {
   fieldsForUpdate,
   key,
   notDeleting,
+  read,
   scan,
   table,
   valueOf,
@@ -42,6 +44,22 @@ const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env)
 Amplify.configure(resourceConfig, libraryOptions);
 const client = generateClient<Schema>();
 const s3Client = new S3Client({});
+
+async function profileForEdit(id: string) {
+  // AppSync can return just the username for an owner stored as sub::username.
+  // Authenticate and condition every write on the exact value in DynamoDB.
+  const [{ data, errors }, stored] = await Promise.all([
+    client.models.ManagerProfile.get({ id }),
+    read("ManagerProfile", id, ["id", "owner"]),
+  ]);
+  if (errors?.length) {
+    throw new Error(errors[0]?.message ?? "Could not load the manager profile.");
+  }
+  if (!data || data.id !== id || stored?.id?.S !== id || !stored.owner?.S) {
+    return;
+  }
+  return { ...data, owner: stored.owner.S };
+}
 
 const CONDITIONAL_PROFILE_UPDATE = `
   mutation ConditionalUserProfileUpdate(
@@ -429,7 +447,10 @@ export const handler = (async (event: {
     throw new Error("Unauthorized");
   }
   const userSub = identity.sub;
-  const managerProfileId = String(event.arguments.managerProfileId);
+  const managerProfileId = event.arguments.managerProfileId;
+  if (managerProfileId !== userSub) {
+    throw new Error("Not authorized to update this manager profile.");
+  }
   const stagedAvatarKey = event.arguments.avatarKey ? String(event.arguments.avatarKey) : undefined;
   if (stagedAvatarKey && !isOwnedAvatarPath(stagedAvatarKey, userSub, "avatar-staging")) {
     throw new Error("The selected avatar does not belong to the signed-in user.");
@@ -464,17 +485,11 @@ export const handler = (async (event: {
       : undefined;
   const details = TeamOnboardingSchema.partial().parse(detailsInput);
 
-  const { data: initialProfile, errors } = await client.models.ManagerProfile.get({
-    id: managerProfileId,
-  });
-  if (errors?.length) {
-    throw new Error(errors[0]?.message ?? "Could not load the manager profile.");
-  }
+  const initialProfile = await profileForEdit(managerProfileId);
   if (
     !initialProfile ||
-    typeof initialProfile.owner !== "string" ||
     typeof initialProfile.alias !== "string" ||
-    !(initialProfile.owner === userSub || initialProfile.owner.startsWith(`${userSub}::`))
+    !isClubOwner(userSub, initialProfile.owner)
   ) {
     throw new Error("Not authorized to update this manager profile.");
   }
@@ -574,16 +589,10 @@ export const handler = (async (event: {
   );
 
   try {
-    const { data: profile, errors: rereadErrors } = await client.models.ManagerProfile.get({
-      id: managerProfileId,
-    });
-    if (rereadErrors?.length) {
-      throw new Error(rereadErrors[0]?.message ?? "Could not reload the manager profile.");
-    }
+    const profile = await profileForEdit(managerProfileId);
     if (
       !profile ||
       profile.avatarUpdateLeaseToken !== leaseToken ||
-      typeof profile.owner !== "string" ||
       typeof profile.alias !== "string" ||
       profile.owner !== initialProfile.owner ||
       profile.deletionDate ||
@@ -630,6 +639,7 @@ export const handler = (async (event: {
     };
     const leaseCondition: ProfileCondition = {
       and: [
+        { owner: { eq: profile.owner } },
         { avatarUpdateLeaseToken: { eq: leaseToken } },
         { deletionDate: { attributeExists: false } },
         { deletionStartedAt: { attributeExists: false } },
@@ -718,7 +728,12 @@ export const handler = (async (event: {
           avatarUpdateLeaseToken: null,
           avatarUpdateLeaseUntilEpochSeconds: null,
         },
-        { avatarUpdateLeaseToken: { eq: leaseToken } },
+        {
+          and: [
+            { owner: { eq: initialProfile.owner } },
+            { avatarUpdateLeaseToken: { eq: leaseToken } },
+          ],
+        },
       );
     } catch {
       // Lease expires automatically; never mask the original update error.

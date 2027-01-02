@@ -53,6 +53,7 @@ const db = vi.hoisted(() => ({
   profile: vi.fn(),
   rank: vi.fn(),
   transaction: vi.fn<(request: Pick<TransactWriteItemsCommand, "input">) => Promise<void>>(),
+  owners: vi.fn<(keys: Array<string>) => Promise<object>>(),
   lineup: vi.fn<(keys: Array<string>) => Promise<object>>(),
   players: vi.fn(),
   bot: vi.fn(),
@@ -105,9 +106,13 @@ vi.mock("@aws-sdk/client-dynamodb", async (original) => {
         }
         if ("TransactItems" in request.input) {
           if (isLineupRead(request.input)) {
-            return db.lineup(
-              request.input.TransactItems?.map((item) => item.Get?.Key?.id.S ?? "") ?? [],
-            );
+            const items = request.input.TransactItems ?? [];
+            const ids = items.map((item) => item.Get?.Key?.id.S ?? "");
+            return !Object.values(items[0]?.Get?.ExpressionAttributeNames ?? {}).includes(
+              "isSquadInitialized",
+            )
+              ? db.owners(ids)
+              : db.lineup(ids);
           }
           return db.transaction({ input: request.input });
         }
@@ -209,6 +214,7 @@ beforeEach(() => {
   db.players.mockResolvedValue({ data: [] });
   vi.stubEnv("ONBOARDING_Player", "players");
   vi.stubEnv("ONBOARDING_ManagerProfile", "profiles");
+  db.owners.mockImplementation(async (ids) => ownerRead(ids));
   db.lineup.mockImplementation(async (keys) => lineupRead(keys));
   db.bot.mockImplementation(async ({ id }: { id: string }) => ({
     data: { id, roster: generateBotRosterFromHumanBounds([], 1) },
@@ -1478,10 +1484,10 @@ function lineupRead([team, ...ids]: Array<string>, slots = new Map<string, numbe
           lineupRevision: { N: "2" },
         },
       },
-      ...ids.map((id) => ({
+      ...ids.map((id, i) => ({
         Item: {
           id: { S: id },
-          owner: { S: team },
+          owner: { S: i % 2 ? team : team + "::name" },
           managerProfileId: { S: team },
           status: { S: members.get(id) ?? "active" },
           lineupSlot: slots.get(id) ? { N: String(slots.get(id)) } : { NULL: true },
@@ -1490,6 +1496,19 @@ function lineupRead([team, ...ids]: Array<string>, slots = new Map<string, numbe
     ],
   };
 }
+
+test("kick-off rejects a foreign player in a correctly linked squad", async () => {
+  botFixture(false);
+  db.players.mockResolvedValue({ data: humanRoster("away") });
+  db.lineup.mockImplementation(async (keys) => {
+    const saved = lineupRead(keys);
+    saved.Responses[1].Item.owner = { S: "home::away" };
+    return saved;
+  });
+  await expect(handler(event)).rejects.toMatchObject({ name: MATCH_WORKER_RETRY_ERROR });
+  expect(db.create).not.toHaveBeenCalled();
+  expect(db.publish).not.toHaveBeenCalled();
+});
 
 test.each([
   { label: "valid-looking hybrid", stale: [2, 1, 4, 3] },
@@ -2123,15 +2142,52 @@ test.each(["missing", "wrong club", "transport"])(
   },
 );
 
+function ownerRead(ids: Array<string>, away = "away") {
+  return {
+    Responses: ids.map((id) => ({
+      Item: { id: { S: id }, owner: { S: id === "away" ? away : id } },
+    })),
+  };
+}
+
+test("unrelated stored owner stops settlement and event delivery even when a projected username matches", async () => {
+  persistedMatch();
+  db.owners.mockImplementation(async (ids) => ownerRead(ids, "elsewhere::away"));
+  await expect(handler(event)).rejects.toMatchObject({ name: MATCH_WORKER_RETRY_ERROR });
+  expect(db.invoke).not.toHaveBeenCalled();
+  expect(db.create).not.toHaveBeenCalled();
+  expect(db.publish).not.toHaveBeenCalled();
+});
+
+test.each(["away", "manager", "away::manager"])(
+  "every live event retains exactly the two stored owners with a projected value of %s",
+  async (owner) => {
+    db.owners.mockImplementation(async (ids) => ownerRead(ids, "away::manager"));
+    persistedMatch();
+    db.profile.mockImplementation(({ id }: { id: string }) => ({
+      data: { ...clubProfile(id), owner: id === "away" ? owner : id },
+    }));
+    await handler(event);
+    expect(db.publish.mock.calls.length).toBeGreaterThan(1);
+    for (const [update] of db.publish.mock.calls) {
+      expect(update.owners).toEqual(["home", "away::manager"]);
+    }
+  },
+);
+
 test("a mixed Cup match publishes, records history and releases only the manager club", async () => {
   botFixture(false);
+  db.owners.mockImplementation(async (ids) => ownerRead(ids, "away::manager"));
   db.profile.mockResolvedValueOnce({ data: null }).mockResolvedValueOnce({
     data: { ...clubProfile("away"), owner: "away::manager" },
   });
   await handler(event);
   expect(db.history).toHaveBeenCalledTimes(1);
   expect(db.history.mock.calls[0][1]).toBe("away");
-  expect(db.publish.mock.calls[0][0].owners).toEqual(["away::manager"]);
+  expect(db.publish).toHaveBeenCalled();
+  for (const [update] of db.publish.mock.calls) {
+    expect(update.owners).toEqual(["away::manager"]);
+  }
   expect(db.complete).toHaveBeenCalledWith(
     expect.anything(),
     ["away"],

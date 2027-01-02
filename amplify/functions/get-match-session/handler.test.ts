@@ -1,3 +1,4 @@
+import type { readTogether } from "../shared/read-together";
 import { beforeEach, expect, test, vi } from "vite-plus/test";
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { attributes } from "../shared/match-admission";
@@ -8,11 +9,13 @@ const db = vi.hoisted(() => ({
   session: vi.fn(),
   match: vi.fn(),
   profile: vi.fn(),
+  control: vi.fn<typeof readTogether>(),
   submit: vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>(),
   notify: vi.fn(),
   previousCommand: vi.fn(),
   commands: vi.fn(),
 }));
+vi.mock(import("../shared/read-together"), () => ({ readTogether: db.control }));
 vi.mock("../shared/onboarding-store", async (original) => ({
   ...(await original<object>()),
   commit: db.submit,
@@ -68,6 +71,9 @@ function request(sub: string, id: string) {
 }
 beforeEach(() => {
   vi.resetAllMocks();
+  db.control.mockImplementation(async ([{ id }]) => [
+    { id: { S: id }, owner: { S: id + "::account" } },
+  ]);
   db.profile.mockImplementation(async ({ id }) => ({
     data: { id, owner: id + "::account", training: "private-training" },
   }));
@@ -463,4 +469,38 @@ test("reopening the match restores only the manager's cooldown", async () => {
     canManage: false,
     instructionAt: null,
   });
+});
+
+test.each(["home", "home::account"])(
+  "session and Watch use only stored control fields with owner %s",
+  async (owner) => {
+    db.control.mockResolvedValue([{ id: { S: "home" }, owner: { S: owner } }]);
+    db.match.mockResolvedValue({ data: watchFixture });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(watchKickoff);
+    try {
+      await expect(read(request("home", "home"))).resolves.toMatchObject({ matchId: "fixture" });
+      await expect(send(watch("window-1", true, 1))).resolves.toMatchObject({ accepted: true });
+      expect(db.control).toHaveBeenCalledTimes(2);
+      expect(db.control).toHaveBeenCalledWith([
+        {
+          model: "ManagerProfile",
+          id: "home",
+          fields: ["id", "owner", "deletionDate", "deletionStartedAt"],
+        },
+      ]);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
+
+test("a projected name cannot authorize a different stored owner or restore a deleting team's control", async () => {
+  db.control.mockResolvedValue([{ id: { S: "home" }, owner: { S: "away::home" } }]);
+  await expect(read(request("home", "home"))).rejects.toThrow("Not authorized");
+  await expect(send(watch("window-1", true, 1))).rejects.toThrow("Not authorized");
+  db.control.mockResolvedValue([
+    { id: { S: "home" }, owner: { S: "home::account" }, deletionDate: { S: "2027-01-31" } },
+  ]);
+  await expect(send(request("home", "home"))).rejects.toThrow("cannot issue");
+  expect(db.submit).not.toHaveBeenCalled();
 });

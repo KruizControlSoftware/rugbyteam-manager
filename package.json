@@ -1,11 +1,11 @@
 {
   "name": "rugbyteam-manager",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "scripts": {
     "ready": "vp check && vp run -r test && vp run -r build",
-    "dev": "vp run website#dev",
+    "dev": "vp run -F @rugbyteam-manager/web dev",
     "prepare": "vp config"
   },
   "dependencies": {
@@ -23,6 +23,8 @@
   "devDependencies": {
     "@aws-amplify/backend": "catalog:",
     "@aws-amplify/backend-cli": "catalog:",
+    "@aws-sdk/client-cloudformation": "catalog:",
+    "@aws-sdk/client-iam": "catalog:",
     "@cloudflare/oxlint-config": "^0.2.0",
     "@types/node": "catalog:",
     "aws-cdk-lib": "2.268.0",

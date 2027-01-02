@@ -13,16 +13,18 @@ import type { Schema } from "../../data/resource";
 import { listAllPages } from "./list-all-pages";
 import { fieldsForUpdate, key, notDeleting, read, table, valueOf } from "./onboarding-store";
 import type { Row } from "./onboarding-store";
+import { isTrainingOwner, staleTraining } from "./training-ownership";
+
+export { staleTraining };
 
 export type DataClient = ReturnType<typeof generateClient<Schema>>;
-export const staleTraining = "The training schedule was updated elsewhere. Please reload.";
 
 export function trainingManager(row: Row | undefined) {
   const id = row?.id?.S;
   const owner = row?.owner?.S;
   if (
     !id ||
-    !owner ||
+    !isTrainingOwner(id, owner) ||
     !row.isSquadInitialized?.BOOL ||
     row.deletionDate?.S ||
     row.deletionStartedAt?.S
@@ -59,20 +61,37 @@ export function participants(raw: unknown) {
 }
 
 export async function readBooking(manager: TrainingManager, id: string) {
-  const row = await read("TrainingSchedule", id);
+  return parseBooking(manager, id, await read("TrainingSchedule", id));
+}
+
+type BookingManager = Pick<TrainingManager, "id" | "week" | "owner">;
+
+function bookingIdentity(manager: BookingManager, id: string, row: Row) {
   // The old weekly job omitted owner. Only accept that specific key form,
   // and still verify the manager link and week on the record and in the write.
-  const legacyCopy =
-    !row?.owner && id.startsWith("weekly-" + manager.id + "-" + manager.week + "-");
+  const legacyCopy = !row.owner && id.startsWith("weekly-" + manager.id + "-" + manager.week + "-");
   if (
-    !row ||
+    row.id?.S !== id ||
     row.managerProfileId?.S !== manager.id ||
-    (!legacyCopy && row.owner?.S !== manager.owner) ||
+    (!legacyCopy && !isTrainingOwner(manager.id, row.owner?.S)) ||
     Number(row.weekNumber?.N) !== manager.week ||
     row.cleanupStartedAt?.S
   ) {
     throw new Error(staleTraining);
   }
+  return {
+    id,
+    legacyCopy,
+    owner: row.owner?.S ?? manager.owner,
+    updatedAt: z.string().min(1).parse(row.updatedAt?.S),
+  };
+}
+
+export function parseBooking(manager: TrainingManager, id: string, row: Row | undefined) {
+  if (!row) {
+    throw new Error(staleTraining);
+  }
+  const identity = bookingIdentity(manager, id, row);
   const parsed = TrainingScheduleEntrySchema.parse({
     id,
     managerProfileId: manager.id,
@@ -94,10 +113,8 @@ export async function readBooking(manager: TrainingManager, id: string) {
   });
   return {
     ...parsed,
-    legacyCopy,
+    ...identity,
     cleanupStartedAt: null,
-    owner: manager.owner,
-    updatedAt: z.string().min(1).parse(row.updatedAt?.S),
   };
 }
 export type Booking = Awaited<ReturnType<typeof readBooking>>;
@@ -229,10 +246,11 @@ export function changeWeek(
   };
 }
 
-export function bookingCheck(manager: TrainingManager, row: Booking) {
-  const owner = row.legacyCopy
-    ? "(attribute_not_exists(#owner) OR #owner = :owner)"
-    : "#owner = :owner";
+export function bookingCheck(
+  manager: Pick<TrainingManager, "id" | "week">,
+  row: ReturnType<typeof bookingIdentity>,
+) {
+  const owner = row.legacyCopy ? "attribute_not_exists(#owner)" : "#owner = :owner";
   return {
     TableName: table("TrainingSchedule"),
     Key: key(row.id),
@@ -243,11 +261,60 @@ export function bookingCheck(manager: TrainingManager, row: Booking) {
     ExpressionAttributeNames: { "#owner": "owner" },
     ExpressionAttributeValues: {
       ":club": valueOf(manager.id),
-      ":owner": valueOf(manager.owner),
+      ...(!row.legacyCopy && { ":owner": valueOf(row.owner) }),
       ":week": valueOf(manager.week),
       ":version": valueOf(row.updatedAt),
     },
   };
+}
+
+// AppSync may shorten the owner. Load just the original identity fields for
+// callers that already have a versioned booking from the index.
+function readBookingFields(id: string) {
+  return read("TrainingSchedule", id, [
+    "id",
+    "managerProfileId",
+    "weekNumber",
+    "owner",
+    "updatedAt",
+    "cleanupStartedAt",
+  ]);
+}
+
+export async function indexedBooking(
+  manager: BookingManager,
+  booking: { id: string; updatedAt: string },
+) {
+  const row = await readBookingFields(booking.id);
+  if (!row) {
+    return;
+  }
+  const identity = bookingIdentity(manager, booking.id, row);
+  if (identity.updatedAt !== booking.updatedAt) {
+    throw new Error(staleTraining);
+  }
+  return identity;
+}
+
+export async function deleteFutureCopy(
+  manager: TrainingManager,
+  copy: { id: string; updatedAt: string },
+  expectedWeek?: number,
+) {
+  const row = await readBookingFields(copy.id);
+  const week = Number(row?.weekNumber?.N);
+  if (
+    !row ||
+    !Number.isSafeInteger(week) ||
+    week <= manager.week ||
+    (expectedWeek !== undefined && week !== expectedWeek) ||
+    !copy.id.startsWith(`weekly-${manager.id}-${week}-`) ||
+    copy.updatedAt !== row.updatedAt?.S
+  ) {
+    throw new Error(staleTraining);
+  }
+  const future = { ...manager, week };
+  return { Delete: bookingCheck(future, bookingIdentity(future, copy.id, row)) };
 }
 
 export function putBooking(

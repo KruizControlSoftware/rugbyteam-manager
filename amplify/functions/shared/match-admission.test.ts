@@ -1,3 +1,4 @@
+import type { readTogether } from "./read-together";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { SFNClient } from "@aws-sdk/client-sfn";
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
@@ -9,6 +10,7 @@ import { admitFixture, completeMatch } from "./match-admission";
 import { startMatchWorkflow } from "./start-ad-hoc-match";
 
 const mocks = vi.hoisted(() => ({
+  together: vi.fn<typeof readTogether>(),
   read: vi.fn<(model: string, id: string) => Promise<Row | undefined>>(),
   commit: vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>(),
   start: vi.fn<(request: { name: string; input: string }) => Promise<void>>(),
@@ -17,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   rank: vi.fn(),
   positions: vi.fn(),
 }));
+vi.mock(import("./read-together"), () => ({ readTogether: mocks.together }));
 vi.mock(import("./onboarding-store"), async (original) => ({
   ...(await original()),
   commit: mocks.commit,
@@ -114,6 +117,9 @@ beforeEach(() => {
   for (const model of ["Match", "ManagerProfile", "GlobalRanking", "ProfileDeletionRun"]) {
     vi.stubEnv("ONBOARDING_" + model, model);
   }
+  mocks.together.mockImplementation(async (items) =>
+    items.map(({ id }) => ({ id: { S: id }, owner: { S: id + "::username" } })),
+  );
   mocks.fixtures.mockResolvedValue({ data: [] });
   mocks.rank.mockResolvedValue({ data: { ranking: 4 } });
   mocks.positions.mockResolvedValue({ data: [{ teamId: "visitors", ranking: 3 }] });
@@ -500,3 +506,29 @@ test("changed ranks at admission cannot launch a worker or fall back to another 
   await expect(play("challenge")).rejects.toThrow("reload");
   expect(mocks.start).not.toHaveBeenCalled();
 });
+
+test.each(["friendly", "challenge"] as const)(
+  "%s guards the reservation with the stored combined owner when the API returns only a username",
+  async (mode) => {
+    mocks.profile.mockImplementation(async ({ id }: { id: string }) => ({
+      data: { id, teamName: id, owner: "username", isSquadInitialized: true },
+    }));
+    await play(mode);
+    const own = mocks.commit.mock.calls[0][0].find(
+      (item) => item.Update?.Key?.id.S === "one",
+    )?.Update;
+    expect(own?.ConditionExpression).toContain("#owner = :owner");
+    expect(own?.ExpressionAttributeValues?.[":owner"]).toEqual({ S: "one::username" });
+    expect(mocks.start).toHaveBeenCalledOnce();
+  },
+);
+
+test.each(["friendly", "challenge"] as const)(
+  "%s rejects a foreign stored owner before reserving either team",
+  async (mode) => {
+    mocks.together.mockResolvedValueOnce([{ id: { S: "one" }, owner: { S: "other::one" } }]);
+    await expect(play(mode)).rejects.toThrow("verify");
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(mocks.start).not.toHaveBeenCalled();
+  },
+);

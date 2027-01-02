@@ -12,7 +12,10 @@ import {
   getInitialTrainingPointsPool,
 } from "@rugbyteam-manager/schemas";
 import { env } from "$amplify/env/create-player";
-import { saveProgress } from "./progress";
+import { isClubOwner } from "../shared/club-owner";
+import { onboardingPlayerCheck, verifyOnboardingPlayers } from "../shared/onboarding-roster";
+import type { Row } from "../shared/onboarding-store";
+import { progressConflict, saveProgress } from "./progress";
 import { generateInitialPlayers } from "./generate";
 import { listAllPages } from "../shared/list-all-pages";
 import {
@@ -34,17 +37,13 @@ const client = generateClient<Schema>();
 const conflict =
   "The squad has changed. Reload this window to check the saved players before continuing.";
 
-async function savedPlayer(id: string, owner: string, managerProfileId: string) {
-  const { data, errors } = await client.models.Player.get({ id });
-  if (
-    errors?.length ||
-    !data ||
-    data.owner !== owner ||
-    data.managerProfileId !== managerProfileId
-  ) {
-    throw new Error(conflict);
-  }
-  return { ...data, owner };
+function ownedPlayer(row: Row | undefined, id: string, club: string) {
+  return (
+    row?.id?.S === id &&
+    row.managerProfileId?.S === club &&
+    isClubOwner(club, row.owner?.S) &&
+    !!row.updatedAt?.S
+  );
 }
 
 type PlayerArgs = Parameters<Schema["createCustomPlayer"]["functionHandler"]>[0]["arguments"];
@@ -88,12 +87,25 @@ export async function handler(event: {
   ) {
     throw new Error("Unauthorized");
   }
-  const profile = await read("ManagerProfile", managerProfileId);
-  const owner = profile?.owner?.S;
-  if (!owner || !(owner === identity.sub || owner.startsWith(identity.sub + "::"))) {
+  if (identity.sub !== managerProfileId) {
     throw new Error("Not authorized to save this player.");
   }
-  if (event.fieldName === "saveOnboardingProgress" && "action" in event.arguments && profile) {
+  const profile = await read("ManagerProfile", managerProfileId);
+  const owner = profile?.owner?.S;
+  if (profile?.id?.S !== managerProfileId || !isClubOwner(managerProfileId, owner)) {
+    throw new Error("Not authorized to save this player.");
+  }
+  const loadRoster = async (failure = conflict) =>
+    verifyOnboardingPlayers(
+      managerProfileId,
+      await listAllPages(
+        (nextToken) =>
+          client.models.Player.listPlayersByManagerProfileId({ managerProfileId, nextToken }),
+        failure,
+      ),
+      failure,
+    );
+  if (event.fieldName === "saveOnboardingProgress" && "action" in event.arguments) {
     return saveProgress({
       id: managerProfileId,
       owner,
@@ -101,18 +113,14 @@ export async function handler(event: {
       expectedDraft,
       action: event.arguments.action,
       nextDraft: event.arguments.nextDraft,
-      loadRoster: () =>
-        listAllPages(
-          (nextToken) =>
-            client.models.Player.listPlayersByManagerProfileId({ managerProfileId, nextToken }),
-          conflict,
-        ),
+      loadRoster: () => loadRoster(progressConflict),
     });
   }
   if (
-    profile?.deletionDate?.S ||
-    profile?.isPlayersLocked?.BOOL ||
-    profile?.isSquadInitialized?.BOOL
+    profile.deletionDate?.S ||
+    profile.deletionStartedAt?.S ||
+    profile.isPlayersLocked?.BOOL ||
+    profile.isSquadInitialized?.BOOL
   ) {
     throw new Error("This squad is no longer editable.");
   }
@@ -144,16 +152,16 @@ export async function handler(event: {
   };
 
   const verifyRoster = async (expectedCount: number) => {
-    if (!expectedDraft || profile?.onboardingPlayerDraft?.S !== expectedDraft) {
+    if (
+      !expectedDraft ||
+      profile.onboardingPlayerDraft?.S !== expectedDraft ||
+      (profile.rosterCount && profile.rosterCount.N !== String(expectedCount))
+    ) {
       throw new Error(conflict);
     }
     // Bootstrap previously started squads once. Subsequent writes use the transactional count.
     if (!profile.rosterCount) {
-      const existing = await listAllPages(
-        (nextToken) =>
-          client.models.Player.listPlayersByManagerProfileId({ managerProfileId, nextToken }),
-        conflict,
-      );
+      const existing = await loadRoster();
       if (
         existing.length !== expectedCount ||
         existing.filter((p) => p.status === "active").length !==
@@ -161,7 +169,9 @@ export async function handler(event: {
       ) {
         throw new Error(conflict);
       }
+      return existing;
     }
+    return [];
   };
 
   const saveRoster = async (
@@ -182,7 +192,7 @@ export async function handler(event: {
           ConditionExpression:
             "#owner = :owner AND " +
             notDeleting +
-            " AND (attribute_not_exists(isPlayersLocked) OR isPlayersLocked = :no) AND isSquadInitialized = :no AND onboardingPlayerDraft = :draft AND (attribute_not_exists(rosterCount) OR rosterCount = :count)",
+            " AND attribute_not_exists(deletionStartedAt) AND (attribute_not_exists(isPlayersLocked) OR isPlayersLocked = :no) AND isSquadInitialized = :no AND onboardingPlayerDraft = :draft AND (attribute_not_exists(rosterCount) OR rosterCount = :count)",
           ExpressionAttributeNames: { "#owner": "owner" },
           ExpressionAttributeValues: {
             ":next": valueOf(nextCount),
@@ -219,7 +229,10 @@ export async function handler(event: {
     } catch (error) {
       const current = await read("ManagerProfile", managerProfileId);
       if (
-        current?.owner?.S !== owner ||
+        current?.id?.S !== managerProfileId ||
+        !isClubOwner(managerProfileId, current.owner?.S) ||
+        current.deletionDate?.S ||
+        current.deletionStartedAt?.S ||
         current.rosterCount?.N !== String(TOTAL_INITIAL_SQUAD_SIZE)
       ) {
         throw new Error(conflict, { cause: error });
@@ -250,51 +263,79 @@ export async function handler(event: {
   // A slot, unlike the player name or a per-click UUID, survives lost replies and independent tabs.
   const id = playerId || initialId(managerProfileId, expectedCount);
   const fields = playerFields(input);
-  async function alreadySaved() {
-    const row = await read("Player", id);
+  const matches = (row: Row) => {
     return (
-      row !== undefined &&
-      row.owner?.S === owner &&
-      row?.managerProfileId?.S === managerProfileId &&
+      ownedPlayer(row, id, managerProfileId) &&
       Object.entries(fields).every(
         ([name, value]) => JSON.stringify(row[name]) === JSON.stringify(value),
       )
     );
-  }
-  if (!playerId && (await alreadySaved())) {
-    return savedPlayer(id, owner, managerProfileId);
-  }
-  await verifyRoster(expectedCount);
-  const update = fieldsForUpdate({ ...fields, updatedAt: now });
-  const playerWrite: TransactWriteItem = playerId
-    ? {
-        Update: {
-          TableName: table("Player"),
-          Key: key(id),
-          ...update,
-          ConditionExpression:
-            "#owner = :owner AND managerProfileId = :club AND #status = :status AND age = :age",
-          ExpressionAttributeNames: {
-            ...update.ExpressionAttributeNames,
-            "#owner": "owner",
-            "#status": "status",
-          },
-          ExpressionAttributeValues: {
-            ...update.ExpressionAttributeValues,
-            ":owner": { S: owner },
-            ":club": { S: managerProfileId },
-            ":status": fields.status,
-            ":age": fields.age,
-          },
-        },
-      }
-    : putPlayer(id, fields);
-  try {
-    await saveRoster(expectedCount, expectedCount + (playerId ? 0 : 1), [playerWrite]);
-  } catch (error) {
-    if (!(await alreadySaved())) {
-      throw new Error(conflict, { cause: error });
+  };
+  async function savedPlayer(row: Row) {
+    const { data, errors } = await client.models.Player.get({ id });
+    if (
+      errors?.length ||
+      data?.id !== id ||
+      data.managerProfileId !== managerProfileId ||
+      data.updatedAt !== row.updatedAt.S
+    ) {
+      throw new Error(conflict);
     }
+    return { ...data, owner: row.owner.S };
   }
-  return savedPlayer(id, owner, managerProfileId);
+
+  const previous = await read("Player", id);
+  if (!playerId && previous && matches(previous)) {
+    return savedPlayer(previous);
+  }
+  if (playerId && (!previous || !ownedPlayer(previous, id, managerProfileId))) {
+    throw new Error(conflict);
+  }
+  const existing = await verifyRoster(expectedCount);
+  if (playerId && !profile.rosterCount && !existing.some((p) => p.id === id)) {
+    throw new Error(conflict);
+  }
+  if (playerId && previous && matches(previous)) {
+    return savedPlayer(previous);
+  }
+  const update = fieldsForUpdate({ ...fields, updatedAt: now });
+  const playerWrite: TransactWriteItem =
+    playerId && previous
+      ? {
+          Update: {
+            TableName: table("Player"),
+            Key: key(id),
+            ...update,
+            ConditionExpression:
+              "#owner = :owner AND managerProfileId = :club AND #status = :status AND age = :age AND updatedAt = :version",
+            ExpressionAttributeNames: {
+              ...update.ExpressionAttributeNames,
+              "#owner": "owner",
+              "#status": "status",
+            },
+            ExpressionAttributeValues: {
+              ...update.ExpressionAttributeValues,
+              ":owner": previous.owner,
+              ":version": previous.updatedAt,
+              ":club": { S: managerProfileId },
+              ":status": fields.status,
+              ":age": fields.age,
+            },
+          },
+        }
+      : putPlayer(id, fields);
+  const checks = existing
+    .filter((p) => p.id !== id)
+    .map((p) => ({ ConditionCheck: onboardingPlayerCheck(p) }));
+  let failure: unknown;
+  try {
+    await saveRoster(expectedCount, expectedCount + (playerId ? 0 : 1), [playerWrite, ...checks]);
+  } catch (error) {
+    failure = error;
+  }
+  const saved = await read("Player", id);
+  if (!saved || !matches(saved)) {
+    throw new Error(conflict, { cause: failure });
+  }
+  return savedPlayer(saved);
 }

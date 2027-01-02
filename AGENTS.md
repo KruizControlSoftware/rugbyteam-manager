@@ -143,6 +143,13 @@ Do not run separate lint or type checks concurrently with Amplify synthesis.
 This approval does not cover manual game data changes, starting matches,
 teardown or other environments.
 
+Until revoked, the user also authorises disposable verification checks in
+Frankfurt `rugbytest` without asking again, including temporary sign-ins,
+isolated test data and labelled events. Suppress invitation emails. Track
+test resources, clean them up even after failures and verify their removal.
+Keep existing users, clubs, matches and unrelated resources untouched.
+Report any incomplete cleanup promptly.
+
 <!-- BEGIN AWS Agent Toolkit rules -->
 
 # AWS Guidance for the new AWS experience
@@ -231,6 +238,19 @@ question. Follow the AWS skill lookup above first. Use a minimal read-only ident
 check in the selected Region. Report unavailable checks and continue independent local
 work. Keep live signups, game writes, deployments and teardown within explicit approval,
 including the standing sandbox approval above.
+
+Check this conversation before each request alongside those checks and again before
+finishing, after updating the notes. Run `vp node scripts/check-conversation.mjs`
+from the project root. This also covers sessions without active Codex hooks. Relay
+any new `notice` from the check or the prompt hook once. Stay quiet about routine
+size checks. Report a failed check briefly and continue the user's work.
+
+When the check returns a `draft` path, keep a short `FOCUS.md` beside it up to date
+with this conversation's goal, decisions, pending work, reservations, verifications
+and next steps. Preserve user edits. Exclude secrets, personal data and identifiers.
+Rerun the check after changing the brief to regenerate the local HANDOFF.md. Use the
+returned path when sharing the handoff. Never switch, fork, archive, compact or
+delete a conversation in response to a size check. The user decides when to switch.
 
 Record decisions, remarks, intentions, reservations, open work, test results and explicit
 handoff requests in HANDOFF-NOTES.md as the work progresses. Append new dated bullets

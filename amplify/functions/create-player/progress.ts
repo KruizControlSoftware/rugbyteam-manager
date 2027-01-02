@@ -1,3 +1,6 @@
+import { isClubOwner } from "../shared/club-owner";
+import { onboardingPlayerCheck } from "../shared/onboarding-roster";
+import type { OnboardingPlayer } from "../shared/onboarding-roster";
 import { z } from "zod";
 import {
   INITIAL_TEAM_SKILL_VALUE,
@@ -35,7 +38,8 @@ const playerDraft = z.object({
   position: z.number().int().nullable(),
   stats: z.record(z.string(), z.number()),
 });
-const conflict = "ConditionalCheckFailed: Reload to check for changes in another window.";
+export const progressConflict =
+  "ConditionalCheckFailed: Reload to check for changes in another window.";
 type Progress = {
   id: string;
   owner: string;
@@ -43,9 +47,7 @@ type Progress = {
   action: unknown;
   expectedDraft: string;
   nextDraft: unknown;
-  loadRoster: () => Promise<
-    Array<{ id: string; managerProfileId?: unknown; status?: unknown; owner?: unknown }>
-  >;
+  loadRoster: () => Promise<Array<OnboardingPlayer>>;
 };
 
 function currentDraft(profile: Row) {
@@ -72,26 +74,26 @@ export async function saveProgress({
     profile.isSquadInitialized?.BOOL ||
     currentDraft(profile) === GENERATE_SQUAD_DRAFT
   ) {
-    throw new Error(conflict);
+    throw new Error(progressConflict);
   }
   const lock = action === "lock";
   const skills = action === "chemistry" || action === "submit";
   const locked = profile.isPlayersLocked?.BOOL === true;
   if (lock && (expectedDraft !== "null" || nextDraft !== "null")) {
-    throw new Error(conflict);
+    throw new Error(progressConflict);
   }
   if (lock && locked) {
     return true;
   }
   if (locked !== skills) {
-    throw new Error(conflict);
+    throw new Error(progressConflict);
   }
   const current = currentDraft(profile);
   if (!lock && current === nextDraft) {
     return true;
   }
   if (current !== expectedDraft) {
-    throw new Error(conflict);
+    throw new Error(progressConflict);
   }
   const now = new Date().toISOString();
   const changes: Row = { updatedAt: { S: now } };
@@ -105,27 +107,27 @@ export async function saveProgress({
       roster.filter((p) => p.status === "active").length !== MAX_ACTIVE_PLAYERS ||
       roster.some(
         (p) =>
-          p.owner !== owner ||
+          !isClubOwner(id, p.owner) ||
           p.managerProfileId !== id ||
           (p.status !== "active" && p.status !== "youth"),
       ) ||
       (profile.rosterCount && count !== roster.length)
     ) {
-      throw new Error(conflict);
+      throw new Error(progressConflict);
     }
   }
   if (lock) {
     changes.isPlayersLocked = { BOOL: true };
   } else if (skills) {
     if (current !== "null" && skillsDraft.parse(JSON.parse(current)).submitted) {
-      throw new Error(conflict);
+      throw new Error(progressConflict);
     }
     const allocation = skillsDraft.parse(JSON.parse(nextDraft));
     if (
       (allocation.submitted === true) !== (action === "submit") ||
       TeamSkillKeySchema.options.some((k) => allocation.skills[k] < INITIAL_TEAM_SKILL_VALUE)
     ) {
-      throw new Error(conflict);
+      throw new Error(progressConflict);
     }
     if (allocation.submitted && roster) {
       const pool = roster.reduce((sum, p) => sum + initialPlayerBalance(p), 0);
@@ -144,7 +146,7 @@ export async function saveProgress({
     if (nextDraft !== "null") {
       const draft = playerDraft.parse(JSON.parse(nextDraft));
       if (profile.rosterCount && draft.count !== count) {
-        throw new Error(conflict);
+        throw new Error(progressConflict);
       }
     }
     changes.onboardingPlayerDraft = { S: nextDraft };
@@ -189,11 +191,14 @@ export async function saveProgress({
           ExpressionAttributeValues: values,
         },
       },
+      ...(roster ?? []).map((p) => ({ ConditionCheck: onboardingPlayerCheck(p) })),
     ]);
   } catch (error) {
     const latest = await read("ManagerProfile", id);
     if (
-      latest?.owner?.S === owner &&
+      latest?.id?.S === id &&
+      isClubOwner(id, latest.owner?.S) &&
+      !latest.deletionStartedAt?.S &&
       !latest.isSquadInitialized?.BOOL &&
       !latest.deletionDate?.S &&
       (lock
@@ -202,7 +207,7 @@ export async function saveProgress({
     ) {
       return true;
     }
-    throw new Error(conflict, { cause: error });
+    throw new Error(progressConflict, { cause: error });
   }
   return true;
 }

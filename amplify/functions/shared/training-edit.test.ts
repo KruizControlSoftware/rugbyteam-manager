@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { generateClient } from "aws-amplify/data";
-import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
+import type { BatchGetItemCommand, TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import type { Schema } from "../../data/resource";
 import { beginRoster } from "../monthly-season-rollover/roster";
 import { BUILTIN_TRAINING_OPTIONS, NextTrainingPlanSchema } from "@rugbyteam-manager/schemas";
@@ -8,17 +8,20 @@ import { prune } from "../delete-training-schedule/handler";
 import { editTraining } from "./training-edit";
 import { processManager } from "../weekly-training-cycle/handler";
 import type { Row } from "./onboarding-store";
+import type * as store from "./onboarding-store";
 import { key, valueOf } from "./onboarding-store";
 
 const db = vi.hoisted(() => ({
   list: vi.fn(),
   daily: vi.fn(),
   weekly: vi.fn(),
+  batch: vi.fn<(command: BatchGetItemCommand) => Promise<object>>(),
   read: vi.fn<(model: string, id: string) => Promise<Row | undefined>>(),
   commit: vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>(),
 }));
-vi.mock(import("./onboarding-store"), async (original) => ({
-  ...(await original()),
+vi.mock("./onboarding-store", async (original) => ({
+  ...(await original<typeof store>()),
+  db: { send: db.batch },
   read: db.read,
   commit: db.commit,
 }));
@@ -39,10 +42,11 @@ vi.mock("aws-amplify/data", () => ({
   }),
 }));
 const client = generateClient<Schema>();
-const identity = { sub: "user" };
+const identity = { sub: "team" };
 const drill = BUILTIN_TRAINING_OPTIONS[0];
 const time = "2026-12-28T03:00:00.000Z";
 const id = "user-team-3-2-0";
+const copyId = "weekly-team-4-" + id;
 const create = {
   kind: "create",
   managerProfileId: "team",
@@ -68,6 +72,8 @@ const participantEdit = {
 const request = (input: unknown) => editTraining(client, identity, input);
 let manager: Row;
 let booking: Row;
+let futureCopy: Row;
+let custom: Row | undefined;
 let journal: Row | undefined;
 function booked() {
   manager.trainingRevision = valueOf("previous");
@@ -91,6 +97,7 @@ beforeEach(() => {
   vi.setSystemTime(new Date("2026-12-28T04:00:00Z"));
   for (const model of [
     "TrainingSchedule",
+    "TrainingOption",
     "ManagerProfile",
     "Player",
     "ProfileDeletionRun",
@@ -101,7 +108,7 @@ beforeEach(() => {
   }
   manager = {
     ...key("team"),
-    owner: valueOf("user::private"),
+    owner: valueOf("team::private"),
     currentWeek: valueOf(3),
     isSquadInitialized: valueOf(true),
   };
@@ -120,12 +127,34 @@ beforeEach(() => {
     updatedAt: valueOf(time),
   };
   journal = undefined;
+  custom = undefined;
+  futureCopy = {
+    ...key(copyId),
+    managerProfileId: manager.id,
+    weekNumber: valueOf(4),
+    updatedAt: valueOf(time),
+  };
+  db.batch.mockImplementation(async ({ input }) => ({
+    Responses: {
+      Player: input.RequestItems?.Player.Keys?.map((row) => ({
+        ...row,
+        owner: manager.owner,
+        managerProfileId: manager.id,
+      })),
+    },
+  }));
   db.read.mockImplementation(async (model, ref) => {
     if (model === "ManagerProfile") {
       return manager;
     }
     if (model === "WeeklyCycleRun") {
       return journal;
+    }
+    if (model === "TrainingOption") {
+      return custom;
+    }
+    if (ref === copyId) {
+      return futureCopy;
     }
     return ref === id ? booking : undefined;
   });
@@ -199,6 +228,35 @@ test("forged identity, lane overflow, duplicate participants and forged duration
   expect(db.commit).not.toHaveBeenCalled();
 });
 
+test.each(["participants", "remove"])(
+  "another manager's booking rejects a %s request even with the current versions",
+  async (kind) => {
+    booked();
+    const cleanup = vi.fn(async () => []);
+    await expect(
+      editTraining(client, { sub: "other" }, { ...participantEdit, kind }, cleanup),
+    ).rejects.toThrow("Not authorized");
+    expect(db.read).toHaveBeenCalledExactlyOnceWith("ManagerProfile", "team");
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(db.commit).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["participants", "remove"])(
+  "a manager cannot use their own club to make a %s request for a foreign booking",
+  async (kind) => {
+    booked();
+    booking.managerProfileId = valueOf("other-club");
+    booking.owner = valueOf("other::manager");
+    const cleanup = vi.fn(async () => []);
+    await expect(
+      editTraining(client, identity, { ...participantEdit, kind }, cleanup),
+    ).rejects.toThrow("updated elsewhere");
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(db.commit).not.toHaveBeenCalled();
+  },
+);
+
 test("a lost response confirms the exact creation and never deletes or substitutes a participant", async () => {
   db.commit.mockImplementationOnce(async (items) => {
     booked();
@@ -214,6 +272,233 @@ test("a lost response confirms the exact creation and never deletes or substitut
   );
   expect(db.commit).toHaveBeenCalledTimes(1);
 });
+
+test.each([
+  ["team", "team::manager"],
+  ["team::manager", "team"],
+  ["team::manager", "team::older"],
+])("planner and weekly carry-over preserve profile %s and booking %s", async (parent, child) => {
+  booked();
+  manager.owner = valueOf(parent);
+  booking.owner = valueOf(child);
+  db.commit.mockImplementationOnce(async (items) => {
+    manager.trainingRevision = revision(items);
+    booking.participantIds = { L: [valueOf("second")] };
+    throw new Error("Lost response");
+  });
+  await expect(request(participantEdit)).resolves.toBe(true);
+  await expect(request(participantEdit)).resolves.toBe(true);
+  expect(db.commit).toHaveBeenCalledTimes(1);
+  const first = db.commit.mock.calls[0][0];
+  const edit = first.find((item) => item.Update?.TableName === "TrainingSchedule")?.Update;
+  expect(edit?.ExpressionAttributeValues?.[":owner"]).toEqual(booking.owner);
+  expect(first.at(-1)?.Update?.ExpressionAttributeValues?.[":owner"]).toEqual(manager.owner);
+  await processManager("team", "2027-01-04");
+  const carry = db.commit.mock.calls[1][0];
+  const source = carry.find(
+    (item) => item.ConditionCheck?.TableName === "TrainingSchedule",
+  )?.ConditionCheck;
+  expect(source?.ExpressionAttributeValues?.[":owner"]).toEqual(booking.owner);
+  expect(source?.ExpressionAttributeValues?.[":version"]).toEqual(booking.updatedAt);
+  const next = carry.find((item) => item.Put?.TableName === "TrainingSchedule")?.Put?.Item;
+  expect(next?.owner).toEqual(manager.owner);
+  expect(next?.participantIds).toEqual(booking.participantIds);
+  journal = carry.at(-1)?.Put?.Item;
+  await processManager("team", "2027-01-04");
+  expect(db.commit).toHaveBeenCalledTimes(2);
+});
+
+test("a lost edit response accepts a new representation of the same manager only", async () => {
+  booked();
+  db.commit.mockImplementationOnce(async (items) => {
+    manager.trainingRevision = revision(items);
+    manager.owner = valueOf("team");
+    booking.participantIds = { L: [valueOf("second")] };
+    throw new Error("Lost response");
+  });
+  await expect(request(participantEdit)).resolves.toBe(true);
+  booking.owner = valueOf("someone::team");
+  await expect(request(participantEdit)).rejects.toThrow("updated elsewhere");
+  expect(db.commit).toHaveBeenCalledTimes(1);
+});
+
+test("next week's changes guard each released booking and participant by its own owner", async () => {
+  afterTraining();
+  booking.owner = valueOf("team");
+  db.batch.mockResolvedValueOnce({
+    Responses: {
+      Player: [{ ...key("second"), managerProfileId: manager.id, owner: valueOf("team::player") }],
+    },
+  });
+  await request(plannedPlayers);
+  const items = db.commit.mock.calls[0][0];
+  const checked = (table: string) =>
+    items.find((item) => item.ConditionCheck?.TableName === table)?.ConditionCheck
+      ?.ExpressionAttributeValues?.[":owner"];
+  expect(checked("Player")).toEqual(valueOf("team::player"));
+  expect(checked("TrainingSchedule")).toEqual(booking.owner);
+  expect(items.at(-1)?.Update?.ExpressionAttributeValues?.[":owner"]).toEqual(manager.owner);
+});
+
+test("custom drills and unordered mixed participants use separate stored owners", async () => {
+  custom = {
+    ...key("custom"),
+    owner: valueOf("team"),
+    managerProfileId: manager.id,
+    updatedAt: valueOf(time),
+    name: valueOf("Custom"),
+    durationDays: valueOf(2),
+    trainingLanes: valueOf(2),
+    eligible: valueOf("active"),
+    maxParticipants: valueOf(4),
+  };
+  db.batch.mockResolvedValueOnce({
+    Responses: {
+      Player: [
+        { ...key("second"), managerProfileId: manager.id, owner: valueOf("team::player") },
+        { ...key("first"), managerProfileId: manager.id, owner: valueOf("team") },
+      ],
+    },
+  });
+  await request({
+    ...futureCreate,
+    trainingOptionId: "custom",
+    exerciseName: "Custom",
+    participantIds: ["first", "second"],
+  });
+  const checks = db.commit.mock.calls[0][0].flatMap(({ ConditionCheck: check }) =>
+    check?.ExpressionAttributeValues?.[":owner"]
+      ? [[check.Key?.id.S, check.ExpressionAttributeValues[":owner"].S]]
+      : [],
+  );
+  expect(checks).toEqual([
+    ["custom", "team"],
+    ["first", "team"],
+    ["second", "team::player"],
+  ]);
+  expect(db.batch).toHaveBeenCalledTimes(1);
+  const batch = db.batch.mock.calls[0][0].input.RequestItems?.Player;
+  expect(batch?.ConsistentRead).toBe(true);
+  expect(Object.values(batch?.ExpressionAttributeNames ?? {})).toEqual([
+    "id",
+    "owner",
+    "managerProfileId",
+  ]);
+  custom.owner = valueOf("other::team");
+  await expect(
+    request({ ...futureCreate, trainingOptionId: "custom", exerciseName: "Custom" }),
+  ).rejects.toThrow("unavailable");
+  expect(db.commit).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  { owner: "other::team", club: "team", id: "first" },
+  { owner: "team::", club: "team", id: "first" },
+  { owner: "team", club: "another", id: "first" },
+  { owner: "team", club: "team", id: "unexpected" },
+  { owner: "team", club: "team", id: "" },
+])("an invalid participant read cannot create a booking %#", async (entry) => {
+  db.batch.mockResolvedValueOnce({
+    Responses: {
+      Player: entry.id
+        ? [
+            {
+              ...key(entry.id),
+              managerProfileId: valueOf(entry.club),
+              owner: valueOf(entry.owner),
+            },
+          ]
+        : [],
+    },
+  });
+  await expect(request(futureCreate)).rejects.toThrow();
+  expect(db.commit).not.toHaveBeenCalled();
+});
+
+test.each(["someone::team", "team::", "team::  ", "team::name::extra", "team-prefix", undefined])(
+  "invalid booking owner %s stops the edit and weekly advance",
+  async (owner) => {
+    booked();
+    if (owner) {
+      booking.owner = valueOf(owner);
+    } else {
+      delete booking.owner;
+    }
+    await expect(request(participantEdit)).rejects.toThrow("updated elsewhere");
+    await expect(processManager("team", "2027-01-04")).rejects.toThrow("updated elsewhere");
+    expect(db.commit).not.toHaveBeenCalled();
+  },
+);
+
+test("a foreign profile cannot authorise an edit or advance a week", async () => {
+  booked();
+  manager.owner = valueOf("other::team");
+  booking.owner = manager.owner;
+  await expect(editTraining(client, { sub: "other" }, participantEdit)).rejects.toThrow(
+    "Not authorized",
+  );
+  await expect(processManager("team", "2027-01-04")).rejects.toThrow("another club");
+  expect(db.commit).not.toHaveBeenCalled();
+});
+
+test("the legacy owner exception is confined to the correct club and week", async () => {
+  booked();
+  const legacy = "weekly-team-3-original";
+  manager.trainingScheduleIds = { L: [valueOf(legacy)] };
+  delete booking.owner;
+  booking.id = valueOf(legacy);
+  db.read.mockResolvedValueOnce(manager).mockResolvedValueOnce(booking);
+  await request({ ...participantEdit, trainingScheduleId: legacy });
+  const change = db.commit.mock.calls[0][0].find(
+    (item) => item.Update?.TableName === "TrainingSchedule",
+  )?.Update;
+  expect(change?.ConditionExpression).toContain("attribute_not_exists(#owner)");
+  expect(change?.ExpressionAttributeValues?.[":owner"]).toEqual(manager.owner);
+  expect(change?.UpdateExpression).toContain("if_not_exists(#owner, :owner)");
+});
+
+test.each(["remove", "rollover"])(
+  "%s guards mixed and ownerless legacy copies before cleanup",
+  async (action) => {
+    booked();
+    booking.owner = valueOf("team");
+    db.list.mockResolvedValue({ data: [{ id: copyId, updatedAt: time }] });
+    db.daily.mockResolvedValue({ data: [] });
+    db.weekly.mockResolvedValue({ data: [] });
+    if (action === "rollover") {
+      journal = {
+        managerProfileId: manager.id,
+        status: valueOf("planned"),
+        updatedAt: valueOf(time),
+        plan: { M: { nextWeek: valueOf(4) } },
+      };
+    }
+    const run = () =>
+      action === "remove"
+        ? editTraining(client, identity, { ...participantEdit, kind: "remove" }, prune)
+        : processManager("team", "2027-01-04");
+    await run();
+    const deletedCopy = (call: number) =>
+      db.commit.mock.calls[call][0].find((item) => item.Delete?.Key?.id.S === copyId)?.Delete;
+    expect(deletedCopy(0)?.ConditionExpression).toContain("attribute_not_exists(#owner)");
+    expect(deletedCopy(0)?.ExpressionAttributeValues?.[":owner"]).toBeUndefined();
+    futureCopy.owner = valueOf("team::older");
+    await run();
+    expect(deletedCopy(1)?.ExpressionAttributeValues?.[":owner"]).toEqual(futureCopy.owner);
+    if (action === "remove") {
+      expect(
+        db.commit.mock.calls[1][0].find((item) => item.Delete?.Key?.id.S === id)?.Delete
+          ?.ExpressionAttributeValues?.[":owner"],
+      ).toEqual(booking.owner);
+    }
+    futureCopy.owner = valueOf("other::team");
+    await expect(run()).rejects.toThrow("updated elsewhere");
+    futureCopy.owner = manager.owner;
+    futureCopy.updatedAt = valueOf("changed");
+    await expect(run()).rejects.toThrow("updated elsewhere");
+    expect(db.commit).toHaveBeenCalledTimes(2);
+  },
+);
 
 test("participant changes and removals from the losing tab must reload", async () => {
   booked();
@@ -410,7 +695,7 @@ test.each([1, 2])(
       booking.durationDays = valueOf(1);
     }
     db.list.mockResolvedValue({
-      data: [{ id: "weekly-copy-" + id, updatedAt: time }, { id: "other" }],
+      data: [{ id: copyId, updatedAt: time }, { id: "other" }],
     });
     db.daily
       .mockResolvedValueOnce({
@@ -437,7 +722,7 @@ test.each([1, 2])(
     const items = db.commit.mock.calls[0][0];
     expect(items.flatMap((item) => (item.Delete ? [item.Delete.Key?.id.S] : []))).toEqual([
       id,
-      "weekly-copy-" + id,
+      copyId,
     ]);
     expect(
       items.find((item) => item.Update?.TableName === "DailySettlement")?.Update?.UpdateExpression,
@@ -569,22 +854,67 @@ test("a stale active-week request cannot overwrite a released day", async () => 
   expect(db.commit).not.toHaveBeenCalled();
 });
 
-test("stopping after confirmed day one preserves a single partial credit and never replays cleanup", async () => {
+test("a missing journal page stops removal before any write, even with copies to delete", async () => {
   afterTraining();
-  const cleanup = vi.fn(async () => []);
-  const remove = () =>
-    editTraining(client, identity, { ...participantEdit, kind: "remove" }, cleanup);
-  await remove();
-  const items = db.commit.mock.calls[0][0];
-  expect(JSON.parse(savedField(items, "pendingTrainingCredits")?.S ?? "[]")).toMatchObject([
-    { entry: { daysCompleted: 1, durationDays: 2, participantIds: ["first"] } },
-  ]);
-  manager.trainingRevision = revision(items);
-  db.read.mockImplementation(async (model) => (model === "ManagerProfile" ? manager : undefined));
-  await remove();
-  expect(cleanup).toHaveBeenCalledTimes(1);
-  expect(db.commit).toHaveBeenCalledTimes(1);
+  db.list.mockResolvedValue({ data: [{ id: copyId, updatedAt: time }] });
+  db.daily.mockResolvedValue({ data: [] });
+  db.weekly
+    .mockResolvedValueOnce({ data: [], nextToken: "page-two" })
+    .mockResolvedValueOnce({ data: [], errors: [{ message: "Journal unavailable" }] });
+  await expect(
+    editTraining(client, identity, { ...participantEdit, kind: "remove" }, prune),
+  ).rejects.toThrow("Journal unavailable");
+  expect(db.weekly).toHaveBeenLastCalledWith(expect.objectContaining({ nextToken: "page-two" }));
+  expect(db.commit).not.toHaveBeenCalled();
 });
+
+test("an unconfirmed partial removal requires reload without an automatic second write", async () => {
+  afterTraining();
+  const cause = new Error("Transaction timed out");
+  db.commit.mockRejectedValueOnce(cause);
+  await expect(
+    editTraining(client, identity, { ...participantEdit, kind: "remove" }, async () => []),
+  ).rejects.toMatchObject({ message: expect.stringContaining("Please reload"), cause });
+  expect(db.commit).toHaveBeenCalledTimes(1);
+  expect(db.read).toHaveBeenLastCalledWith("ManagerProfile", "team");
+});
+
+test.each(["received", "lost"])(
+  "stopping after day one preserves one partial credit and runs cleanup once with a %s write acknowledgement",
+  async (acknowledgement) => {
+    afterTraining();
+    db.daily.mockResolvedValue({ data: [] });
+    db.weekly.mockResolvedValue({ data: [] });
+    const cleanup = vi.fn(prune);
+    const remove = () =>
+      editTraining(client, identity, { ...participantEdit, kind: "remove" }, cleanup);
+    db.commit.mockImplementationOnce(async (items) => {
+      const credits = savedField(items, "pendingTrainingCredits");
+      if (!credits?.S || !items.some((item) => item.Delete?.Key?.id.S === id)) {
+        throw new Error("Missing partial credit or booking deletion");
+      }
+      manager.trainingRevision = revision(items);
+      manager.trainingScheduleIds = { L: [] };
+      manager.pendingTrainingCredits = credits;
+      db.read.mockImplementation(async (model) =>
+        model === "ManagerProfile" ? manager : undefined,
+      );
+      if (acknowledgement === "lost") {
+        throw new Error("Lost write acknowledgement");
+      }
+    });
+    await expect(remove()).resolves.toBe(true);
+    await expect(remove()).resolves.toBe(true);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(db.commit).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(manager.pendingTrainingCredits.S ?? "[]")).toMatchObject([
+      {
+        dueFrom: settledTrainingDate,
+        entry: { id, daysCompleted: 1, durationDays: 2, participantIds: ["first"] },
+      },
+    ]);
+  },
+);
 
 test("a Monday reservation can cross a locked Tuesday only for next week", async () => {
   afterTraining();
@@ -706,14 +1036,11 @@ test("month-end retirements also remove departing players from the pending next 
   afterTraining();
   await request(plannedPlayers);
   acceptPlan(db.commit.mock.calls[0][0]);
-  const roster = await beginRoster(
-    { id: "team", owner: "user::private", currentWeek: 3 },
-    "2027-01",
-  );
+  const { roster } = await beginRoster({ id: "team", currentWeek: 3 }, "2027-01");
   if (!roster) {
     throw new Error("Roster not loaded");
   }
-  roster.remove({ id: "second", updatedAt: time });
+  roster.remove({ id: "second", updatedAt: time, managerProfileId: "team", owner: "team" });
   await roster.save(new Set([id]), 24);
   const items = db.commit.mock.calls[1][0];
   const value = savedField(items, "nextTrainingPlan")?.S;

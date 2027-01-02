@@ -27,6 +27,7 @@ import {
 } from "@rugbyteam-manager/schemas";
 import type { TrainingScheduleEntry, NextTrainingPlan } from "@rugbyteam-manager/schemas";
 import { commit, guardDeletion, key, read, table, valueOf } from "./onboarding-store";
+import { isTrainingOwner, participantOwners } from "./training-ownership";
 import {
   bookingCheck,
   changeWeek,
@@ -98,7 +99,7 @@ async function validateTraining(
     if (
       !row ||
       row.managerProfileId?.S !== manager.id ||
-      row.owner?.S !== manager.owner ||
+      !isTrainingOwner(manager.id, row.owner?.S) ||
       row.isActive?.BOOL === false ||
       !row.updatedAt?.S ||
       row.name?.S !== entry.exerciseName ||
@@ -136,13 +137,13 @@ async function validateTraining(
         ExpressionAttributeNames: { "#owner": "owner" },
         ExpressionAttributeValues: {
           ":club": valueOf(manager.id),
-          ":owner": valueOf(manager.owner),
+          ":owner": row.owner,
           ":version": row.updatedAt,
         },
       },
     });
   }
-  const values: Row = { ":club": valueOf(manager.id), ":owner": valueOf(manager.owner) };
+  const values: Row = { ":club": valueOf(manager.id) };
   if (activeOnly) {
     values[":active"] = valueOf("active");
   }
@@ -167,6 +168,7 @@ async function validateTraining(
       "(templateApplied = :custom OR attribute_not_exists(templatePosition) OR templatePosition = :empty)";
     positionCheck = ` AND ((${starter} AND lineupSlot IN ${allowed}) OR (NOT ${starter} AND (${custom} OR templatePosition IN ${allowed})))`;
   }
+  const owners = await participantOwners(manager.id, entry.participantIds);
   for (const id of entry.participantIds) {
     // A lineup change must not prevent removing another participant. The
     // booking version guards the list of previously accepted participants.
@@ -183,7 +185,10 @@ async function validateTraining(
           activeOnly || tacticalCheck
             ? { "#owner": "owner", "#status": "status" }
             : { "#owner": "owner" },
-        ExpressionAttributeValues: tacticalCheck ? values : squadValues,
+        ExpressionAttributeValues: {
+          ...(tacticalCheck ? values : squadValues),
+          ":owner": valueOf(owners.get(id)),
+        },
       },
     });
   }
@@ -229,6 +234,7 @@ function updateParticipants(
         "SET participantIds = :players, updatedAt = :at, #owner = if_not_exists(#owner, :owner)",
       ExpressionAttributeValues: {
         ...guard.ExpressionAttributeValues,
+        ...(prior.legacyCopy && { ":owner": valueOf(manager.owner) }),
         ":players": { L: ids.map(valueOf) },
         ":at": valueOf(at),
       },
@@ -430,10 +436,7 @@ export async function editTraining(
   }
   const club = request.managerProfileId;
   const manager = trainingManager(await read("ManagerProfile", club));
-  if (
-    !manager ||
-    (manager.owner !== identity.sub && !manager.owner.startsWith(identity.sub + "::"))
-  ) {
+  if (!manager || manager.id !== club || identity.sub !== club) {
     throw new Error("Not authorized to edit this training schedule.");
   }
   const id =
@@ -443,7 +446,7 @@ export async function editTraining(
   const ids = request.kind === "remove" ? [] : participants(request.participantIds);
   const revision = await revisionFor(request, id, ids);
   async function confirmed(current: TrainingManager | undefined) {
-    if (current?.revision !== revision || current.owner !== manager?.owner) {
+    if (current?.revision !== revision || current.id !== club) {
       return false;
     }
     // A next-week revision hashes the settled date, prior revision and
@@ -457,7 +460,8 @@ export async function editTraining(
     }
     return (
       row?.managerProfileId?.S === club &&
-      row.owner?.S === current.owner &&
+      isTrainingOwner(club, row.owner?.S) &&
+      Number(row.weekNumber?.N) === current.week &&
       !row.cleanupStartedAt?.S &&
       JSON.stringify(row.participantIds?.L?.map((v) => v.S)) === JSON.stringify(ids)
     );

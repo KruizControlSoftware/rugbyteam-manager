@@ -8,14 +8,19 @@ import {
 } from "@tanstack/react-router";
 import { TooltipProvider } from "../components/ui/tooltip";
 import { ManagerDataError } from "@/lib/manager-data";
+import { prepareRegistrationStorage } from "@/lib/pending-registration";
+import { announceSessionChanges } from "@/lib/manager-session";
 
 import { RecoveryProvider } from "@/components/RecoveryProvider";
 import { RecoveryDialog } from "@/components/RecoveryDialog";
 
 import appCss from "../styles.css?url";
 
+import { useEffect } from "react";
 import type { ReactNode } from "react";
 import type { QueryClient } from "@tanstack/react-query";
+
+prepareRegistrationStorage();
 
 interface MyRouterContext {
   queryClient: QueryClient;
@@ -67,6 +72,7 @@ export function PageLoadError({ error }: { error: unknown }) {
 }
 
 export function RootDocument({ children }: { children: ReactNode }) {
+  useEffect(announceSessionChanges, []);
   return (
     <html lang="en" suppressHydrationWarning>
       <head>

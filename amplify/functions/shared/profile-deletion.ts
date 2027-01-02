@@ -1,3 +1,4 @@
+import { readDeletionProfile } from "./deletion-profile";
 import { z } from "zod";
 import type { generateClient } from "aws-amplify/data";
 import type { Schema } from "../../data/resource";
@@ -49,30 +50,11 @@ export async function changeProfileDeletion(
     throw new Error(stale);
   }
   const { managerProfileId: id, expectedCreatedAt, expectedRevision } = input.data;
-  const { data: profile, errors } = await client.models.ManagerProfile.get(
-    { id },
-    {
-      selectionSet: [
-        "id",
-        "owner",
-        "createdAt",
-        "alias",
-        "deletionRevision",
-        "deletionDate",
-        "orphanedAt",
-        "deletionStartedAt",
-      ],
-    },
-  );
-  if (errors?.length) {
-    throw new Error("Please reload to check the deletion status.", { cause: { errors } });
+  if (caller.data.sub !== id || id.includes("::") || !id.trim()) {
+    throw new Error("Manager profile unavailable. Please reload.");
   }
-  const { sub } = caller.data;
-  if (
-    !profile ||
-    typeof profile.owner !== "string" ||
-    !(profile.owner === sub || profile.owner.startsWith(sub + "::"))
-  ) {
+  const profile = await readDeletionProfile(id);
+  if (!profile) {
     throw new Error("Manager profile unavailable. Please reload.");
   }
   const currentDate = "expectedDate" in input.data ? input.data.expectedDate : null;

@@ -1,7 +1,8 @@
 import { recordCommand } from "./record";
 import { recordAttendance } from "../shared/match-attendance";
 import { instructionVersion, parseTactic, savedTactic } from "../shared/match-tactics";
-import { matchSubject, ownsTeam } from "../shared/match-identity";
+import { matchSubject } from "../shared/match-identity";
+import { readMatchControl } from "../shared/match-owners";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -42,18 +43,17 @@ export async function handler(event: {
     throw new Error("A valid tactical switch and value are required.");
   }
 
-  const [profileResult, matchResult] = await Promise.all([
-    client.models.ManagerProfile.get({ id: managerProfileId }),
-    client.models.Match.get({ id: matchId }),
-  ]);
-  if (profileResult.errors?.length || matchResult.errors?.length) {
-    throw new Error("Could not verify the match participant.");
-  }
-  const profile = profileResult.data;
-  const match = matchResult.data;
-  if (!profile || !ownsTeam(subject, profile.owner)) {
+  if (subject !== managerProfileId) {
     throw new Error("Not authorized to send commands for this team.");
   }
+  const [profile, matchResult] = await Promise.all([
+    readMatchControl(managerProfileId),
+    client.models.Match.get({ id: matchId }),
+  ]);
+  if (matchResult.errors?.length) {
+    throw new Error("Could not verify the match participant.");
+  }
+  const match = matchResult.data;
   if (
     !match ||
     (match.status !== "live" && !(commandType === "watch" && match.status === "scheduled")) ||

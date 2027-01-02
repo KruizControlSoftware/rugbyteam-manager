@@ -8,7 +8,8 @@ import {
 } from "../shared/match-settlement";
 import { beginDay, effectUpdate, effectValues, finishDay, finishDecay } from "./transaction";
 import { read } from "../shared/onboarding-store";
-import { loadWeek, trainingManager, staleTraining } from "../shared/training-week";
+import { parseBooking, trainingManager, staleTraining } from "../shared/training-week";
+import { checkedOwner, storedManagerOwner, withStoredOwners } from "../shared/training-ownership";
 import { Amplify } from "aws-amplify";
 import { z } from "zod";
 import { generateClient } from "aws-amplify/data";
@@ -289,13 +290,30 @@ async function loadSchedules(profile: Manager, week: number) {
   const managerProfileId = profile.id;
   if (profile.trainingRevision && week === profile.currentWeek) {
     const manager = trainingManager(await read("ManagerProfile", managerProfileId));
-    if (!manager || manager.revision !== profile.trainingRevision || manager.week !== week) {
+    if (
+      !manager?.ids ||
+      manager.id !== managerProfileId ||
+      manager.owner !== profile.owner ||
+      manager.revision !== profile.trainingRevision ||
+      manager.week !== week
+    ) {
       throw new Error(staleTraining);
     }
-    return loadWeek(client, manager);
+    // These are already consistent reads. A booking can still use the
+    // original owner representation even when the profile uses another.
+    return Promise.all(
+      manager.ids.map(async (id) => {
+        const row = await read("TrainingSchedule", id);
+        if (!row) {
+          throw new Error(staleTraining);
+        }
+        const owner = checkedOwner(managerProfileId, row.owner?.S);
+        return parseBooking({ ...manager, owner }, id, row);
+      }),
+    );
   }
   // A journal from a previous week still refers to that week's rows.
-  return listAllPages(
+  const schedules = await listAllPages(
     (nextToken) =>
       client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({
         managerProfileId,
@@ -303,6 +321,11 @@ async function loadSchedules(profile: Manager, week: number) {
         nextToken,
       }),
     "Could not load weekly schedules.",
+  );
+  return withStoredOwners(
+    "TrainingSchedule",
+    managerProfileId,
+    schedules.filter((s) => s.weekNumber === week && !s.cleanupStartedAt),
   );
 }
 
@@ -313,30 +336,18 @@ async function loadSquad(profile: Manager) {
       client.models.Player.listPlayersByManagerProfileId({ managerProfileId, nextToken }),
     "Could not load squad players.",
   );
-  if (
-    !players.length ||
-    new Set(players.map((p) => p.id)).size !== players.length ||
-    players.some((p) => p.managerProfileId !== managerProfileId || p.owner !== profile.owner)
-  ) {
+  if (!players.length) {
     throw new Error("Could not verify the squad for daily processing.");
   }
-  return players;
+  return withStoredOwners("Player", managerProfileId, players);
 }
 
 async function loadInputs(profile: Manager, week: number) {
-  const managerProfileId = profile.id;
   const [players, schedules] = await Promise.all([
     loadSquad(profile),
     loadSchedules(profile, week),
   ]);
-  const entries = schedules.filter(
-    (s) =>
-      String(s.managerProfileId) === managerProfileId &&
-      String(s.owner ?? "") === String(profile.owner ?? "") &&
-      number(s.weekNumber, 1) === week &&
-      !s.cleanupStartedAt &&
-      s.status !== "completed",
-  );
+  const entries = schedules.filter((s) => s.status !== "completed");
   return { players, entries, schedules };
 }
 
@@ -370,7 +381,11 @@ function trainingValues(p: Awaited<ReturnType<typeof loadSquad>>[number]) {
   };
 }
 
-async function loadTrainingOptions(profile: Manager) {
+async function loadTrainingOptions(profile: Manager, ids: Array<string>) {
+  const requested = new Set(ids.filter((id) => !builtinDrill(id)));
+  if (!requested.size) {
+    return new Map<string, never>();
+  }
   const options = await listAllPages(
     (nextToken) =>
       client.models.TrainingOption.listTrainingOptionsByManagerProfileId({
@@ -379,11 +394,12 @@ async function loadTrainingOptions(profile: Manager) {
       }),
     "Could not load training options.",
   );
-  return new Map(
-    options
-      .filter((option) => option.owner === profile.owner)
-      .map((option) => [String(option.id), option]),
+  const verified = await withStoredOwners(
+    "TrainingOption",
+    profile.id,
+    options.filter((option) => requested.has(option.id)),
   );
+  return new Map(verified.map((option) => [option.id, option]));
 }
 
 function settleCredits(
@@ -423,7 +439,11 @@ async function buildPlan(
   deferRest: boolean,
 ): Promise<SettlementPlan> {
   const { gmtDateStr, dayOfWeek } = getGmtDayInfo(date);
-  const optionMap = await loadTrainingOptions(profile);
+  const credits = readTrainingCredits(profile.pendingTrainingCredits);
+  const optionMap = await loadTrainingOptions(profile, [
+    ...entries.map((entry) => String(entry.trainingOptionId)),
+    ...credits.map(({ entry }) => entry.trainingOptionId),
+  ]);
   const totalElapsedDays = settlementDays(profile.lastProcessedGmtDate, gmtDateStr);
   const timestamp = date.toISOString();
   const playerState = new Map<
@@ -458,7 +478,6 @@ async function buildPlan(
   const scheduleUpdates: SettlementPlan["scheduleUpdates"] = [];
   const updatedSkills = currentTeamSkills(profile);
   const skillTimestamps = parseTimestamps(profile.lastTrainedSkills);
-  const credits = readTrainingCredits(profile.pendingTrainingCredits);
   const hadCredits = credits.length > 0;
   for (const entry of [...entries].sort(
     (a, b) => number(a.startDay) - number(b.startDay) || number(a.laneIndex) - number(b.laneIndex),
@@ -756,9 +775,6 @@ async function applyDay(profile: Manager, journal: Journal, verifiedMatch = fals
     if (!schedule || schedule.cleanupStartedAt) {
       continue;
     }
-    if (schedule.owner !== profile.owner || schedule.managerProfileId !== profile.id) {
-      throw new Error("Invalid daily schedule.");
-    }
     rows.push(effectUpdate("TrainingSchedule", profile, schedule, effectValues(changes), now));
   }
   await finishDay(profile, journal, { rows, manager: effectValues(plan.profileUpdate) });
@@ -858,10 +874,11 @@ async function settleManager(
   // Reload all versions after a conditional conflict. Never reuse a plan built
   // before a concurrent lineup change, rollover or schedule cleanup.
   for (let attempt = 0; ; attempt++) {
-    const [manager, deletion, existing] = await Promise.all([
+    const [manager, deletion, existing, owner] = await Promise.all([
       client.models.ManagerProfile.get({ id }),
       client.models.ProfileDeletionRun.get({ id }),
       client.models.DailySettlement.get({ id: settlementId }),
+      storedManagerOwner(id),
     ]);
     const failure = manager.errors?.[0] ?? deletion.errors?.[0] ?? existing.errors?.[0];
     if (failure) {
@@ -871,13 +888,10 @@ async function settleManager(
     if (!raw?.isSquadInitialized || deletion.data || raw.deletionDate || raw.deletionStartedAt) {
       return;
     }
-    const profile = managerSchema.parse(raw);
-    if (
-      run === "login" &&
-      (profile.id !== id || (profile.owner !== id && !profile.owner.startsWith(id + "::")))
-    ) {
+    if (raw.id !== id) {
       throw new Error("Cannot process another club’s training.");
     }
+    const profile = managerSchema.parse({ ...raw, owner: checkedOwner(id, owner) });
     if (existing.data?.status === "completed") {
       return;
     }
@@ -1016,9 +1030,10 @@ async function applyLosses(profile: Manager, through: string) {
         profile,
         credits,
         through,
-        credits.some(({ entry }) => !builtinDrill(entry.trainingOptionId))
-          ? await loadTrainingOptions(profile)
-          : new Map<string, never>(),
+        await loadTrainingOptions(
+          profile,
+          credits.map(({ entry }) => entry.trainingOptionId),
+        ),
         (credit, benefit, team) => {
           applyPartialTraining(credit, benefit, team, boosts, through, skillsAfter, trainedSkills);
         },
@@ -1099,14 +1114,20 @@ async function applyLosses(profile: Manager, through: string) {
 }
 
 async function readRolloverProfile(id: string, failureMessage: string) {
-  const { data, errors } = await client.models.ManagerProfile.get({ id });
+  const [{ data, errors }, owner] = await Promise.all([
+    client.models.ManagerProfile.get({ id }),
+    storedManagerOwner(id),
+  ]);
   if (errors?.length) {
     throw new Error(failureMessage, { cause: errors });
   }
   if (!data?.isSquadInitialized || data.deletionDate || data.deletionStartedAt) {
     return;
   }
-  return managerSchema.parse(data);
+  if (data.id !== id) {
+    throw new Error("Cannot process another club’s training.");
+  }
+  return managerSchema.parse({ ...data, owner: checkedOwner(id, owner) });
 }
 
 async function processMidnightClub(id: string, through: string) {

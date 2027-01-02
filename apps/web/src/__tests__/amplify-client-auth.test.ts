@@ -21,7 +21,7 @@ import {
   loadAuthenticatedUserContext,
   Route as AuthenticatedRoute,
 } from "../routes/_authenticated";
-import { loadDashboardData } from "../routes/_authenticated/index";
+import { loadDashboardData, readDashboardRefresh } from "../routes/_authenticated/index";
 import { Route as OnboardingRoute } from "../routes/onboarding";
 
 describe("client-side Amplify auth route flow", () => {
@@ -73,20 +73,63 @@ describe("client-side Amplify auth route flow", () => {
     }
   });
 
+  const established = { id: "me", createdAt: "2026-10-01T10:00:00Z", isSquadInitialized: true };
+
+  test.each(["me", "me::different-username"])(
+    "accepts the verified subject or a complete stored owner %j on both reads",
+    async (owner) => {
+      const data = { ...established, owner };
+      const get = vi.fn().mockResolvedValue({ data });
+      mocks.loadAmplifyDataClient.mockResolvedValue({ models: { ManagerProfile: { get } } });
+      await expect(checkManagerStep("me", "/")).resolves.toEqual({ profile: data });
+      const ready = vi.fn().mockReturnValue(false);
+      await expect(readDashboardRefresh("me", established.createdAt, ready)).resolves.toBeNull();
+      expect(ready).toHaveBeenCalledOnce();
+      expect(get).toHaveBeenCalledTimes(2);
+    },
+  );
+
   test.each([
     undefined,
     { id: "other", owner: "me" },
-    { id: "me", owner: "other" },
-    { id: "me", owner: "me-too::name" },
-    { id: "me", owner: null },
-    { id: "me" },
-  ])("rejects incomplete or mismatched profile data %j without starting setup", async (data) => {
+    { owner: "other" },
+    { owner: "me-too::name" },
+    { owner: "different-username" },
+    { owner: "other::me" },
+    { owner: "me::" },
+    { owner: "me::  " },
+    { owner: "me::name::extra" },
+    { owner: "me::name::" },
+    { owner: 42 },
+    { owner: null },
+    {},
+  ])("rejects incomplete or mismatched profile data %j on both reads", async (fields) => {
+    const data = fields && { ...established, ...fields };
     const get = vi.fn().mockResolvedValue({ data });
     mocks.loadAmplifyDataClient.mockResolvedValue({
       models: { ManagerProfile: { get } },
     });
     await expect(checkManagerStep("me", "/onboarding")).rejects.toThrow("onboarding progress");
     expect(get).toHaveBeenCalledExactlyOnceWith({ id: "me" });
+    const ready = vi.fn();
+    await expect(readDashboardRefresh("me", established.createdAt, ready)).rejects.toThrow(
+      "verify the current manager",
+    );
+    expect(ready).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["deletion", null],
+    ["re-registration", { ...established, owner: "me", createdAt: "2026-12-01T10:00:00Z" }],
+    ["a manager switch", { ...established, id: "other", owner: "other" }],
+  ] as const)("stops a dashboard refresh after %s", async (_, data) => {
+    const get = vi.fn().mockResolvedValue({ data });
+    mocks.loadAmplifyDataClient.mockResolvedValue({ models: { ManagerProfile: { get } } });
+    const ready = vi.fn();
+    await expect(readDashboardRefresh("me", established.createdAt, ready)).rejects.toThrow(
+      "verify the current manager",
+    );
+    expect(ready).not.toHaveBeenCalled();
   });
 
   test.each([null, { id: "me", owner: "me", isSquadInitialized: true }])(
@@ -99,6 +142,10 @@ describe("client-side Amplify auth route flow", () => {
       const result = checkManagerStep("me", "/");
       await expect(result).rejects.toThrow("onboarding progress");
       await expect(result.catch(classifyFailure)).resolves.toBe("connection");
+      const ready = vi.fn();
+      const refresh = readDashboardRefresh("me", established.createdAt, ready);
+      await expect(refresh.catch(classifyFailure)).resolves.toBe("connection");
+      expect(ready).not.toHaveBeenCalled();
     },
   );
 
@@ -260,6 +307,14 @@ describe("client-side Amplify auth route flow", () => {
     expect(dashboard).toMatchObject({
       profile: { id: "profile-own", alias: "manager", teamName: "North Stars" },
       players: [{ id: "player-own", name: "Own Player" }],
+    });
+    // The next request receives the verified subject after AppSync's owner projection.
+    getProfile.mockResolvedValueOnce({ data: { ...ownProfile, owner: user.userId } });
+    await expect(
+      readDashboardRefresh(user.userId, ownProfile.createdAt, () => true),
+    ).resolves.toMatchObject({
+      profile: { id: user.userId, createdAt: ownProfile.createdAt },
+      players: [{ id: ownPlayer.id }],
     });
   });
 });

@@ -1,3 +1,4 @@
+import { ownedMatchProfile } from "../shared/match-owners";
 import { friendlyAllowance } from "../shared/friendly-allowance";
 import { hasChallengeOpponent } from "../shared/challenge-rankings";
 import { listPages } from "../shared/list-all-pages";
@@ -27,33 +28,20 @@ export const handler = (async (event: {
   arguments: Parameters<Handler>[0]["arguments"];
   identity?: unknown;
 }) => {
-  const identity = event.identity;
-  if (
-    !identity ||
-    typeof identity !== "object" ||
-    !("sub" in identity) ||
-    typeof identity.sub !== "string"
-  ) {
-    throw new Error("Unauthorized");
-  }
-
   const managerProfileId = String(event.arguments.managerProfileId ?? "");
   if (!managerProfileId) {
     throw new Error("managerProfileId is required.");
   }
 
-  const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
-    id: managerProfileId,
-  });
-  if (profileErrors?.length) {
-    throw new Error(profileErrors[0]?.message ?? "Could not load manager profile.");
-  }
-  if (
-    !profile ||
-    !(profile.owner === identity.sub || String(profile.owner ?? "").startsWith(`${identity.sub}::`))
-  ) {
-    throw new Error("Not authorized to inspect this manager's match options.");
-  }
+  const profile = await ownedMatchProfile(
+    event.identity,
+    managerProfileId,
+    () =>
+      client.models.ManagerProfile.get({
+        id: managerProfileId,
+      }),
+    "Not authorized to inspect this manager's match options.",
+  );
 
   const now = new Date();
   const todayGmt = now.toISOString().slice(0, 10);

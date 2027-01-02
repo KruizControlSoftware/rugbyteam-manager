@@ -10,9 +10,51 @@ import {
   valueOf,
 } from "../shared/onboarding-store";
 import type { Row } from "../shared/onboarding-store";
+import {
+  checkedOwner,
+  isTrainingOwner,
+  storedManagerOwner,
+  staleTraining,
+} from "../shared/training-ownership";
+import { bookingCheck, indexedBooking } from "../shared/training-week";
 
-type Club = { id: string; owner: string | null; currentWeek?: number | null };
-type Version = { id: string; updatedAt: string };
+type Club = { id: string; currentWeek?: number | null };
+type Manager = { id: string; owner: string; week: number };
+type LinkedRecord = { id: string; updatedAt: string; managerProfileId: unknown };
+type Version = LinkedRecord & { owner: string };
+type Schedule = LinkedRecord & { weekNumber: unknown };
+type BookingIdentity = NonNullable<Awaited<ReturnType<typeof indexedBooking>>>;
+
+// These writes also run outside the roster phase, including on checkpoint retries.
+export async function updateMonthlyProfile(
+  id: string,
+  changes:
+    | { squadState: "active" | "inactive" }
+    | { previousDivision: number; previousDivisionSeasonMonth: string; division: number }
+    | { lastMonthlyRolloverMonth: string },
+) {
+  const owner = checkedOwner(id, await storedManagerOwner(id));
+  const fields: Row = { updatedAt: valueOf(new Date().toISOString()) };
+  for (const [field, value] of Object.entries(changes)) {
+    fields[field] = valueOf(value);
+  }
+  const update = fieldsForUpdate(fields);
+  await commit([
+    {
+      Update: {
+        ...update,
+        TableName: table("ManagerProfile"),
+        Key: key(id),
+        ConditionExpression: "#owner = :owner",
+        ExpressionAttributeNames: { ...update.ExpressionAttributeNames, "#owner": "owner" },
+        ExpressionAttributeValues: {
+          ...update.ExpressionAttributeValues,
+          ":owner": valueOf(owner),
+        },
+      },
+    },
+  ]);
+}
 
 export function mapAttribute(map: Record<string, string | number>) {
   return { M: Object.fromEntries(Object.entries(map).map(([k, v]) => [k, valueOf(v)])) };
@@ -24,8 +66,10 @@ export async function beginRoster(club: Club, month: string) {
   const prior = await read("ManagerProfile", club.id);
   const week = club.currentWeek ?? 1;
   if (
-    !club.owner ||
-    prior?.owner?.S !== club.owner ||
+    prior?.id?.S !== club.id ||
+    !isTrainingOwner(club.id, prior.owner?.S) ||
+    !Number.isSafeInteger(week) ||
+    week < 1 ||
     !prior.isSquadInitialized?.BOOL ||
     prior.deletionStartedAt?.S ||
     Number(prior.currentWeek?.N ?? 1) !== week ||
@@ -33,24 +77,36 @@ export async function beginRoster(club: Club, month: string) {
   ) {
     throw new Error("Club changed during monthly rollover.");
   }
-  if (prior.playersRolledMonth?.S === month) {
-    return;
-  }
+  const manager = { id: club.id, owner: prior.owner.S, week };
+  return {
+    manager,
+    roster:
+      prior.playersRolledMonth?.S === month ? undefined : rosterChanges(manager, month, prior),
+  };
+}
+
+function rosterChanges(club: Manager, month: string, prior: Row) {
+  const { week } = club;
   const departing = new Set<string>();
   const writes: Array<TransactWriteItem> = [];
   const now = valueOf(new Date().toISOString());
   const managerFields: Row = { playersRolledMonth: valueOf(month), updatedAt: now };
-  const matchVersion = (player: Version) => ({
-    TableName: table("Player"),
-    Key: key(player.id),
-    ConditionExpression: "managerProfileId = :club AND #owner = :owner AND updatedAt = :version",
-    ExpressionAttributeNames: { "#owner": "owner" },
-    ExpressionAttributeValues: {
-      ":club": valueOf(club.id),
-      ":owner": valueOf(club.owner),
-      ":version": valueOf(player.updatedAt),
-    },
-  });
+  const matchVersion = (player: Version) => {
+    if (player.managerProfileId !== club.id) {
+      throw new Error("Player belongs to another club.");
+    }
+    return {
+      TableName: table("Player"),
+      Key: key(player.id),
+      ConditionExpression: "managerProfileId = :club AND #owner = :owner AND updatedAt = :version",
+      ExpressionAttributeNames: { "#owner": "owner" },
+      ExpressionAttributeValues: {
+        ":club": valueOf(club.id),
+        ":owner": valueOf(checkedOwner(club.id, player.owner)),
+        ":version": valueOf(player.updatedAt),
+      },
+    };
+  };
   const bumpLineup = () => {
     managerFields.lineupRevision = valueOf(Number(prior.lineupRevision?.N ?? 0) + 1);
   };
@@ -82,28 +138,13 @@ export async function beginRoster(club: Club, month: string) {
         bumpLineup();
       }
     },
-    schedule(schedule: Version, expiresAt: number, participants?: Array<string>) {
+    schedule(schedule: BookingIdentity, expiresAt: number, participants?: Array<string>) {
       const fields: Row = { updatedAt: now, expiresAt: valueOf(expiresAt) };
       if (participants) {
         fields.participantIds = { L: participants.map(valueOf) };
         managerFields.trainingRevision = valueOf(crypto.randomUUID());
       }
-      const change = fieldsForUpdate(fields);
-      writes.push({
-        Update: {
-          ...change,
-          TableName: table("TrainingSchedule"),
-          Key: key(schedule.id),
-          ConditionExpression:
-            "managerProfileId = :club AND weekNumber = :week AND updatedAt = :version AND attribute_not_exists(cleanupStartedAt)",
-          ExpressionAttributeValues: {
-            ...change.ExpressionAttributeValues,
-            ":club": valueOf(club.id),
-            ":week": valueOf(week),
-            ":version": valueOf(schedule.updatedAt),
-          },
-        },
-      });
+      writes.push(scheduleChange(club, schedule, fields));
     },
     async save(scheduleIds: ReadonlySet<string>, remaining: number) {
       managerFields.playersRolledCount = valueOf(remaining);
@@ -175,9 +216,90 @@ export async function beginRoster(club: Club, month: string) {
   };
 }
 
-// A legacy weekly copy can become current while cleanup is paging through
-// the index. Check the owning manager's week again at the actual deletion.
-export async function removeFutureCopy(id: string, week: number, scheduleId: string) {
+function scheduleChange(manager: Manager, identity: BookingIdentity, fields: Row) {
+  const check = bookingCheck(manager, identity);
+  const update = fieldsForUpdate(fields);
+  return {
+    Update: {
+      ...check,
+      ...update,
+      ExpressionAttributeNames: {
+        ...check.ExpressionAttributeNames,
+        ...update.ExpressionAttributeNames,
+      },
+      ExpressionAttributeValues: {
+        ...check.ExpressionAttributeValues,
+        ...update.ExpressionAttributeValues,
+      },
+    },
+  };
+}
+
+export async function currentBooking<T extends Schedule>(manager: Manager, row: T) {
+  if (row.managerProfileId !== manager.id || row.weekNumber !== manager.week) {
+    throw new Error(staleTraining);
+  }
+  const identity = await indexedBooking(manager, row);
+  if (!identity) {
+    throw new Error(staleTraining);
+  }
+  return { ...row, ...identity };
+}
+
+export async function backfillScheduleExpiry(
+  row: Schedule & { cleanupStartedAt?: unknown },
+  expiresAt: number,
+) {
+  if (row.cleanupStartedAt) {
+    return;
+  }
+  const { managerProfileId: id, weekNumber: week } = row;
+  if (
+    typeof id !== "string" ||
+    !id ||
+    typeof week !== "number" ||
+    !Number.isSafeInteger(week) ||
+    week < 1
+  ) {
+    throw new Error(staleTraining);
+  }
+  const manager = { id, week, owner: id };
+  const identity = await indexedBooking(manager, row);
+  if (identity) {
+    await commit([
+      scheduleChange(manager, identity, {
+        updatedAt: valueOf(new Date().toISOString()),
+        expiresAt: valueOf(expiresAt),
+      }),
+    ]);
+  }
+}
+
+// Never delete a booking by index key alone. The week may have advanced
+// between pages, or the indexed copy may have been replaced or removed.
+export async function removeObsoleteBooking(
+  manager: Manager,
+  row: Schedule,
+  direction: "lt" | "gt",
+) {
+  const { id, week } = manager;
+  const targetWeek = row.weekNumber;
+  if (
+    row.managerProfileId !== id ||
+    typeof targetWeek !== "number" ||
+    !Number.isSafeInteger(targetWeek) ||
+    targetWeek < 1 ||
+    (direction === "lt"
+      ? targetWeek >= week
+      : targetWeek <= week || !row.id.startsWith("weekly-" + id + "-" + targetWeek + "-"))
+  ) {
+    throw new Error(staleTraining);
+  }
+  const target = { ...manager, week: targetWeek };
+  const identity = await indexedBooking(target, row);
+  if (!identity) {
+    return;
+  }
   await commit([
     guardDeletion(id),
     {
@@ -185,21 +307,17 @@ export async function removeFutureCopy(id: string, week: number, scheduleId: str
         TableName: table("ManagerProfile"),
         Key: key(id),
         ConditionExpression:
-          "attribute_exists(id) AND " +
+          "#owner = :owner AND " +
           (week === 1
             ? "(attribute_not_exists(currentWeek) OR currentWeek = :week)"
             : "currentWeek = :week"),
-        ExpressionAttributeValues: { ":week": valueOf(week) },
+        ExpressionAttributeNames: { "#owner": "owner" },
+        ExpressionAttributeValues: {
+          ":owner": valueOf(checkedOwner(id, manager.owner)),
+          ":week": valueOf(week),
+        },
       },
     },
-    {
-      Delete: {
-        TableName: table("TrainingSchedule"),
-        Key: key(scheduleId),
-        ConditionExpression:
-          "attribute_not_exists(id) OR (managerProfileId = :club AND weekNumber > :week)",
-        ExpressionAttributeValues: { ":club": valueOf(id), ":week": valueOf(week) },
-      },
-    },
+    { Delete: bookingCheck(target, identity) },
   ]);
 }

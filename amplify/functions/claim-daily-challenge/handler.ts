@@ -1,3 +1,4 @@
+import { ownedMatchProfile } from "../shared/match-owners";
 import { opponentReference, verifyOpponent } from "../shared/opponent-reference";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
@@ -49,7 +50,7 @@ async function start(profile: Profile, next?: { changes: NewChallenge; homeRanki
       awayIsBot: Boolean(claim.dailyChallengeOpponentBotControlled),
     },
     {
-      owner: String(profile.owner ?? ""),
+      owner: profile.owner,
       expected: next
         ? { dailyChallengeGmtDate: typeof priorDate === "string" ? priorDate : null }
         : {
@@ -65,19 +66,16 @@ async function start(profile: Profile, next?: { changes: NewChallenge; homeRanki
   );
 }
 
-async function getOwnedProfile(managerProfileId: string, ownerSub: string) {
-  const { data: profile, errors } = await client.models.ManagerProfile.get({
-    id: managerProfileId,
-  });
-  if (errors?.length) {
-    throw new Error(errors[0]?.message ?? "Could not load your team profile.");
-  }
-  if (
-    !profile ||
-    !(profile.owner === ownerSub || String(profile.owner ?? "").startsWith(`${ownerSub}::`))
-  ) {
-    throw new Error("Not authorized to claim a daily challenge.");
-  }
+async function getOwnedProfile(managerProfileId: string, identity: unknown) {
+  const profile = await ownedMatchProfile(
+    identity,
+    managerProfileId,
+    () =>
+      client.models.ManagerProfile.get({
+        id: managerProfileId,
+      }),
+    "Not authorized to claim a daily challenge.",
+  );
   if (profile.deletionStartedAt) {
     throw new Error("This profile is already being deleted.");
   }
@@ -157,10 +155,6 @@ async function recoverExistingClaim(
 
 type Handler = Schema["claimDailyChallenge"]["functionHandler"];
 export const handler = (async (event: Pick<Parameters<Handler>[0], "identity" | "arguments">) => {
-  const identity = event.identity;
-  if (!identity || !("sub" in identity) || typeof identity.sub !== "string") {
-    throw new Error("Unauthorized");
-  }
   const managerProfileId = String(event.arguments.managerProfileId ?? "");
   const action = String(event.arguments.action ?? "");
   const requestedChallengeDateGmt = event.arguments.challengeDateGmt;
@@ -172,7 +166,7 @@ export const handler = (async (event: Pick<Parameters<Handler>[0], "identity" | 
 
   const now = new Date();
   const todayGmt = now.toISOString().slice(0, 10);
-  const profile = await getOwnedProfile(managerProfileId, identity.sub);
+  const profile = await getOwnedProfile(managerProfileId, event.identity);
   if (action === "complete") {
     const challengeDateGmt =
       typeof requestedChallengeDateGmt === "string" ? requestedChallengeDateGmt : todayGmt;

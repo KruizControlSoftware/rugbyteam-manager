@@ -5,7 +5,7 @@ import {
   INITIAL_PLAYER_MORALE,
 } from "@rugbyteam-manager/schemas";
 import { onboardingPath } from "@/lib/onboarding-progress";
-import { cleanEstablishedClubCache } from "@/lib/manager-data";
+import { cleanEstablishedClubCache, ownsProfile } from "@/lib/manager-data";
 import { redirect } from "@tanstack/react-router";
 import { loadAmplifyDataClient } from "@/lib/load-amplify-data-client";
 import { GENERATE_SQUAD_DRAFT, TOTAL_INITIAL_SQUAD_SIZE } from "@rugbyteam-manager/schemas";
@@ -19,12 +19,7 @@ export async function checkManagerStep(userId: string, path: string) {
     throw new Error("Unable to check onboarding progress. Please reload.", { cause: { errors } });
   }
   if (profile !== null) {
-    const owner = profile.owner;
-    if (
-      profile.id !== userId ||
-      typeof owner !== "string" ||
-      (owner !== userId && !owner.startsWith(userId + "::"))
-    ) {
+    if (!ownsProfile(userId, profile)) {
       throw new Error("Unable to check onboarding progress. Please reload.");
     }
     cleanEstablishedClubCache(userId, profile);

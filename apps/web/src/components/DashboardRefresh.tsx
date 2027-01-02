@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState } from "react";
 import type { ClubIdentity } from "@/lib/manager-data";
+import { ManagerAccessError } from "@/lib/manager-data";
+import { classifyFailure } from "@/lib/recovery";
 import type { CachedDraft } from "@/lib/dashboard-draft";
 import type { TrainingPreview } from "@/lib/training-planner";
 import type { ReactNode } from "react";
@@ -10,6 +12,8 @@ import { createAnnouncedMatches } from "@/lib/announced-matches";
 import { createDashboardRollover } from "@/lib/dashboard-rollover";
 import type { DashboardSnapshot, RolloverReady } from "@/lib/dashboard-rollover";
 import { useRecovery, useRecoveryPending } from "./RecoveryProvider";
+import { RecoveryDialog } from "./RecoveryDialog";
+import { SessionVerification } from "./ManagerSession";
 import { ServerConfirmation } from "./ui/notice";
 
 export const DashboardClub = createContext<ClubIdentity | null>(null);
@@ -196,8 +200,11 @@ export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubId
   read: (ready: RolloverReady) => Promise<T | null>;
   children: (data: T, requestRefresh: () => void) => ReactNode;
 }) {
-  const recover = useRecovery();
+  const [resume] = useState(() => createDashboardResume<T | null>());
+  const recover = useRecovery({ refreshAfterSession: resume.request });
   const recoverDraft = useRecovery();
+  const session = useContext(SessionVerification);
+  const [accessLost, setAccessLost] = useState(false);
   const [snapshot, setSnapshot] = useState<{ baseline: T; value: T }>();
   const [revision, setRevision] = useState(0);
   // The dashboard is keyed by club. Keep at most one writer per field until
@@ -212,7 +219,6 @@ export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubId
     }),
     [snapshot, baseline, fields, recoverDraft],
   );
-  const [resume] = useState(() => createDashboardResume<T | null>());
   const [refreshing, setRefreshing] = useState(false);
   const requestRefresh = useCallback(() => {
     setRefreshing(true);
@@ -229,11 +235,12 @@ export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubId
   useLayoutEffect(() => rollover.watch(), [rollover]);
   const pending = useRecoveryPending();
   useLayoutEffect(() => {
-    resume.setBlocked(pending);
-  }, [pending, resume]);
+    resume.setBlocked(pending || accessLost);
+  }, [pending, accessLost, resume]);
 
   useLayoutEffect(() => {
     return resume.watch({
+      session,
       read: () => read(rollover.ready),
       apply(value) {
         setRefreshing(false);
@@ -248,12 +255,23 @@ export function DashboardRefresh<T extends DashboardSnapshot & { profile: ClubId
       },
       failure(error, retry) {
         setRefreshing(false);
+        // A denied profile read can precede a cross-tab sign-out signal.
+        // Drop the private view even if the cached local identity still matches.
+        if (error instanceof ManagerAccessError && classifyFailure(error) !== "connection") {
+          setAccessLost(true);
+          return;
+        }
         if (!recover(error, retry)) {
           recover(new Error("Please reload to verify the latest club data.", { cause: error }));
         }
       },
     });
-  }, [announcements, baseline, read, recover, resume, rollover]);
+  }, [announcements, baseline, read, recover, resume, rollover, session]);
+  if (accessLost) {
+    return (
+      <RecoveryDialog sync="reload" message="Reload this window to verify the current manager." />
+    );
+  }
   return (
     <DashboardAccess.Provider value={resume}>
       <Revision.Provider value={revision}>

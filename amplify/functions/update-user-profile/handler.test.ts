@@ -9,6 +9,7 @@ import type { Row } from "../shared/onboarding-store";
 
 const mock = vi.hoisted(() => ({
   get: vi.fn(),
+  read: vi.fn<() => Promise<Row | undefined>>(),
   graphql: vi.fn(),
   scan: vi.fn<(model: string, fields: Array<string>) => Array<Row>>(),
   send: vi.fn<
@@ -27,9 +28,10 @@ vi.mock("aws-amplify/data", () => ({
 }));
 vi.mock(import("../shared/onboarding-store"), async (actual) => ({
   ...(await actual()),
+  read: mock.read,
   async *scan(model, fields) {
     yield* mock.scan(model, fields);
-    yield { id: { S: "club" }, avatarKey: { S: profile.avatarKey } };
+    yield { id: { S: "owner" }, avatarKey: { S: profile.avatarKey } };
   },
 }));
 vi.mock("@aws-amplify/backend/function/runtime", () => ({
@@ -49,7 +51,7 @@ const old = permanent.replace("new", "old");
 const initial = {
   createdAt: "2026-01-01T10:00:00.000Z",
   isSquadInitialized: true,
-  id: "club",
+  id: "owner",
   owner: "owner",
   alias: "Manager",
   avatarKey: old,
@@ -63,13 +65,13 @@ let profile = { ...initial };
 function edit(changes: Omit<Parameters<typeof handler>[0]["arguments"], "managerProfileId">) {
   return handler({
     identity: { sub: "owner" },
-    arguments: { managerProfileId: "club", expectedCreatedAt: initial.createdAt, ...changes },
+    arguments: { managerProfileId: "owner", expectedCreatedAt: initial.createdAt, ...changes },
   });
 }
 function upload(key: string, expectedAvatarKey = old) {
   return handler({
     identity: { sub: "owner" },
-    arguments: { managerProfileId: "club", avatarKey: key, expectedAvatarKey },
+    arguments: { managerProfileId: "owner", avatarKey: key, expectedAvatarKey },
   });
 }
 function image(width = 128, height = 128) {
@@ -88,7 +90,13 @@ beforeEach(() => {
   vi.resetAllMocks();
   profile = { ...initial };
   mock.scan.mockReturnValue([]);
-  mock.get.mockImplementation(async () => ({ data: { ...profile } }));
+  mock.read.mockImplementation(async () => ({
+    id: { S: profile.id },
+    owner: { S: profile.owner },
+  }));
+  mock.get.mockImplementation(async () => ({
+    data: { ...profile, owner: profile.owner.split("::").at(-1) },
+  }));
   mock.graphql.mockImplementation(async ({ variables }) => {
     Object.assign(profile, variables.input);
     return { data: { updateManagerProfile: profile } };
@@ -158,6 +166,39 @@ test("invalid staging metadata cannot be copied to permanent storage", async () 
   expect(mock.send).toHaveBeenCalledTimes(1);
   expect(profile.avatarKey).toBe(old);
 });
+
+test.each(["owner", "owner::manager"])(
+  "another manager cannot edit the saved team or its private draft for owner %s",
+  async (owner) => {
+    profile.owner = owner;
+    for (const changes of [
+      { teamName: "New Team", expectedTeamName: initial.teamName },
+      {
+        field: "teamName",
+        nextDraft: JSON.stringify({
+          revision: "draft-1",
+          base: initial.teamName,
+          value: "New Team",
+        }),
+      },
+    ]) {
+      await expect(
+        handler({
+          identity: { sub: "other" },
+          arguments: {
+            managerProfileId: "owner",
+            expectedCreatedAt: initial.createdAt,
+            ...changes,
+          },
+        }),
+      ).rejects.toThrow("Not authorized");
+    }
+    expect(mock.graphql).not.toHaveBeenCalled();
+    expect(mock.send).not.toHaveBeenCalled();
+    expect(mock.read).not.toHaveBeenCalled();
+    expect(profile).toEqual({ ...initial, owner });
+  },
+);
 
 test.each([
   { teamName: "Edited", expectedTeamName: "Earlier" },
@@ -337,11 +378,74 @@ test("a rejected conditional write identifies a conflict even when the message o
 });
 
 const teamDraft = JSON.stringify({ revision: "draft1", base: "Original Team", value: "New Team" });
+test.each(["owner", "owner::owner", "owner::login"])(
+  "profile and draft writes compare the exact stored owner %s",
+  async (owner) => {
+    profile.owner = owner;
+    concurrentWrites();
+    await expect(edit({ preferredLanguage: "nl", expectedPreferredLanguage: "en" })).resolves.toBe(
+      true,
+    );
+    await expect(edit({ field: "teamName", nextDraft: teamDraft })).resolves.toBe(true);
+    expect(profile).toMatchObject({ owner, preferredLanguage: "nl", teamNameEditDraft: teamDraft });
+    expect(mock.read).toHaveBeenCalledWith("ManagerProfile", "owner", ["id", "owner"]);
+    for (const [request] of mock.graphql.mock.calls) {
+      expect(request.variables.condition.and).toContainEqual({ owner: { eq: owner } });
+      expect(request.variables.input).not.toHaveProperty("owner");
+    }
+  },
+);
+
+const unavailableOwners: Array<Row | undefined> = [
+  undefined,
+  { id: { S: "owner" } },
+  { id: { S: "different" }, owner: { S: "owner" } },
+  { id: { S: "owner" }, owner: { S: "owner::" } },
+  { id: { S: "owner" }, owner: { S: "owner::name::extra" } },
+  { id: { S: "owner" }, owner: { S: "other::owner" } },
+  { id: { S: "owner" }, owner: { S: "owner2::owner" } },
+];
+test.each(unavailableOwners)(
+  "the API owner alone never authorises an edit when storage returns %j",
+  async (row) => {
+    mock.read.mockResolvedValue(row);
+    await expect(edit({ field: "teamName", nextDraft: teamDraft })).rejects.toThrow(
+      "Not authorized",
+    );
+    await expect(
+      edit({ preferredLanguage: "nl", expectedPreferredLanguage: "en" }),
+    ).rejects.toThrow("Not authorized");
+    expect(mock.graphql).not.toHaveBeenCalled();
+  },
+);
+
+test("a changed stored owner blocks a pending draft even if the API value is identical", async () => {
+  concurrentWrites();
+  mock.read.mockImplementationOnce(async () => {
+    profile.owner = "other::owner";
+    return { id: { S: "owner" }, owner: { S: "owner" } };
+  });
+  await expect(edit({ field: "teamName", nextDraft: teamDraft })).rejects.toThrow(staleProfile);
+  expect(profile).not.toHaveProperty("teamNameEditDraft");
+});
+
+test("a change in ownership after lease acquisition stops all avatar work", async () => {
+  mock.read
+    .mockResolvedValueOnce({ id: { S: "owner" }, owner: { S: "owner::owner" } })
+    .mockResolvedValueOnce({ id: { S: "owner" }, owner: { S: "other::owner" } });
+  await expect(upload(staged)).rejects.toThrow("profile changed");
+  expect(mock.send).not.toHaveBeenCalled();
+  expect(mock.graphql).toHaveBeenCalledTimes(2);
+  for (const [request] of mock.graphql.mock.calls) {
+    expect(request.variables.condition.and).toContainEqual({ owner: { eq: "owner::owner" } });
+  }
+});
+
 test("a private draft write checks the previous draft and saved value without publishing or claiming an alias", async () => {
   await edit({ field: "teamName", nextDraft: teamDraft });
   expect(mock.graphql).toHaveBeenCalledTimes(1);
   expect(mock.graphql.mock.calls[0][0].variables.input).toEqual({
-    id: "club",
+    id: "owner",
     teamNameEditDraft: teamDraft,
   });
   expect(mock.graphql.mock.calls[0][0].variables.condition.and).toEqual(
@@ -422,7 +526,7 @@ test("a lineup draft is bound to the current lineup revision and never changes p
   });
   await edit({ field: "lineup", expectedDraft: '{"revision":"earlier"}', nextDraft });
   expect(mock.graphql.mock.calls[0][0].variables.input).toEqual({
-    id: "club",
+    id: "owner",
     lineupEditDraft: nextDraft,
   });
   expect(mock.graphql.mock.calls[0][0].variables.condition.and).toContainEqual({

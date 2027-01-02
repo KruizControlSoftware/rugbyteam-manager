@@ -1,7 +1,15 @@
 import { withMonthlyRun } from "./journal";
 import type { MonthlyRun } from "./journal";
 import { participants } from "../shared/training-week";
-import { beginRoster, mapAttribute, removeFutureCopy } from "./roster";
+import {
+  beginRoster,
+  mapAttribute,
+  removeObsoleteBooking,
+  updateMonthlyProfile,
+  currentBooking,
+  backfillScheduleExpiry,
+} from "./roster";
+import { withStoredOwners } from "../shared/training-ownership";
 import { read, valueOf } from "../shared/onboarding-store";
 import { deleteMatchSessionData } from "../shared/match-cleanup";
 import { Amplify } from "aws-amplify";
@@ -61,38 +69,6 @@ const DueProfilePageSchema = z.object({
     .optional(),
   nextToken: z.string().nullable().optional(),
 });
-
-const CONDITIONAL_SCHEDULE_UPDATE = /* GraphQL */ `
-  mutation ConditionalScheduleUpdate(
-    $input: UpdateTrainingScheduleInput!
-    $condition: ModelTrainingScheduleConditionInput
-  ) {
-    updateTrainingSchedule(input: $input, condition: $condition) {
-      id
-    }
-  }
-`;
-
-async function backfillScheduleExpiry(id: string, expiresAt: number): Promise<MutationResult> {
-  const updated = await client.graphql({
-    query: CONDITIONAL_SCHEDULE_UPDATE,
-    variables: {
-      input: { id, expiresAt },
-      condition: { cleanupStartedAt: { attributeExists: false } },
-    },
-  });
-  if (!("errors" in updated) || !updated.errors?.length) {
-    return {};
-  }
-  const current = await client.models.TrainingSchedule.get({ id });
-  if (current.errors?.length) {
-    return { errors: current.errors };
-  }
-  if (!current.data || current.data.cleanupStartedAt) {
-    return {};
-  }
-  return { errors: updated.errors };
-}
 
 async function finishDueProfileDeletions(todayGmt: string, remaining: Set<string>): Promise<void> {
   const functionName = env.DELETE_MANAGER_PROFILE_FUNCTION_NAME;
@@ -312,18 +288,12 @@ type RolloverProfileFields =
   | "isSquadInitialized"
   | "squadState"
   | "deletionDate";
-type RolloverProfile = Pick<Schema["ManagerProfile"]["type"], RolloverProfileFields> & {
-  owner: string | null;
-};
-type ManagerProfileForRollover = Omit<Schema["ManagerProfile"]["type"], "owner"> & {
-  owner?: unknown;
-};
+type RolloverProfile = Pick<Schema["ManagerProfile"]["type"], RolloverProfileFields>;
 
-function projectRolloverProfile(profile: ManagerProfileForRollover): RolloverProfile {
+function projectRolloverProfile(profile: RolloverProfile): RolloverProfile {
   return {
     id: profile.id,
     teamName: profile.teamName,
-    owner: typeof profile.owner === "string" ? profile.owner : null,
     division: profile.division,
     previousDivision: profile.previousDivision,
     previousDivisionSeasonMonth: profile.previousDivisionSeasonMonth,
@@ -540,7 +510,7 @@ async function deleteInBatches<T extends MutationResult>(
 
 async function deleteAllQueryPages<T extends { id?: string | null }>(
   fetchPage: (nextToken?: string) => Promise<PaginatedData<T>>,
-  deleteRow: (id: string) => PromiseLike<MutationResult>,
+  deleteRow: (id: string, row: T) => PromiseLike<MutationResult>,
   failureMessage: string,
 ): Promise<void> {
   let nextToken: string | undefined;
@@ -551,7 +521,7 @@ async function deleteAllQueryPages<T extends { id?: string | null }>(
       throw new Error(page.errors[0]?.message ?? failureMessage);
     }
     await deleteInBatches(
-      page.data.flatMap((row) => (row.id ? [() => deleteRow(String(row.id))] : [])),
+      page.data.flatMap((row) => (row.id ? [() => deleteRow(String(row.id), row)] : [])),
       failureMessage,
     );
     nextToken = page.nextToken ?? undefined;
@@ -726,7 +696,7 @@ async function deletePreviousSeasonData(
 
 async function backfillExpirationPages<T extends { id?: string | null; expiresAt?: unknown }>(
   fetchPage: (nextToken?: string) => Promise<PaginatedData<T>>,
-  updateExpiry: (id: string, expiresAt: number) => PromiseLike<MutationResult>,
+  updateExpiry: (id: string, expiresAt: number, row: T) => PromiseLike<MutationResult>,
   expiresAt: number,
   failureMessage: string,
 ): Promise<void> {
@@ -741,7 +711,7 @@ async function backfillExpirationPages<T extends { id?: string | null; expiresAt
       if (!row.id || typeof row.expiresAt === "number") {
         continue;
       }
-      const saved = await updateExpiry(String(row.id), expiresAt);
+      const saved = await updateExpiry(String(row.id), expiresAt, row);
       if (saved.errors?.length) {
         throw new Error(saved.errors[0]?.message ?? failureMessage);
       }
@@ -773,13 +743,7 @@ async function listInitializedManagersFromTable(
         profiles.push(projectRolloverProfile(profile));
       }
       if (backfillSquadState && profile.squadState !== desiredState) {
-        const saved = await client.models.ManagerProfile.update({
-          id: String(profile.id),
-          squadState: desiredState,
-        });
-        if (saved.errors?.length || saved.data?.squadState !== desiredState) {
-          throw new Error(saved.errors?.[0]?.message ?? `Could not index manager ${profile.id}.`);
-        }
+        await updateMonthlyProfile(profile.id, { squadState: desiredState });
       }
     }
     nextToken = page.nextToken ?? undefined;
@@ -849,7 +813,10 @@ async function rollSeason(currentSeasonMonth: string, now: Date, run: MonthlyRun
     const scheduleExpiry = Math.floor(now.getTime() / 1000) + 90 * 24 * 60 * 60;
     await backfillExpirationPages(
       (token) => client.models.TrainingSchedule.list({ nextToken: token }),
-      backfillScheduleExpiry,
+      async (_id, expiry, row) => {
+        await backfillScheduleExpiry(row, expiry);
+        return {};
+      },
       scheduleExpiry,
       "Could not backfill training-schedule expiry.",
     );
@@ -1138,19 +1105,11 @@ async function rollSeason(currentSeasonMonth: string, now: Date, run: MonthlyRun
     // Persist new division on each ManagerProfile
     for (const club of orderedHumanClubs) {
       const newLvl = assignedLeagueByTeamId.get(club.teamId) ?? club.previousDivision;
-      const saved = await client.models.ManagerProfile.update({
-        id: club.teamId,
+      await updateMonthlyProfile(club.teamId, {
         previousDivision: club.previousDivision,
         previousDivisionSeasonMonth: currentSeasonMonth,
         division: newLvl,
       });
-      if (
-        saved.errors?.length ||
-        saved.data?.division !== newLvl ||
-        saved.data.previousDivisionSeasonMonth !== currentSeasonMonth
-      ) {
-        throw new Error(saved.errors?.[0]?.message ?? "Could not save league placement.");
-      }
     }
 
     await run.checkpoint("cleaned");
@@ -1165,13 +1124,12 @@ async function rollSeason(currentSeasonMonth: string, now: Date, run: MonthlyRun
   for (const profile of activeProfiles) {
     const profileId = String(profile.id);
     const startingMorale = moraleByTeam.get(profileId) ?? INITIAL_PLAYER_MORALE;
-    const roster = run.reached("players-aged")
+    const currentWeek = Number(profile.currentWeek ?? 1);
+    const snapshot = run.reached("players-aged")
       ? undefined
-      : await beginRoster(
-          { id: profileId, owner: profile.owner, currentWeek: Number(profile.currentWeek ?? 1) },
-          currentSeasonMonth,
-        );
-    const [clubPlayers, currentSchedules] = await Promise.all([
+      : await beginRoster({ id: profileId, currentWeek }, currentSeasonMonth);
+    const roster = snapshot?.roster;
+    const [indexedPlayers, indexedSchedules] = await Promise.all([
       listAllPages(
         (nextToken) =>
           client.models.Player.listPlayersByManagerProfileId({
@@ -1186,56 +1144,46 @@ async function rollSeason(currentSeasonMonth: string, now: Date, run: MonthlyRun
             (nextToken) =>
               client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({
                 managerProfileId: profileId,
-                weekNumber: { eq: Number(profile.currentWeek ?? 1) },
+                weekNumber: { eq: currentWeek },
                 nextToken,
               }),
             `Could not load current schedules for manager ${profileId}.`,
           ),
     ]);
-    const currentWeek = Number(profile.currentWeek ?? 1);
-    if (!run.reached("players-aged")) {
-      await deleteAllQueryPages(
-        (nextToken) =>
-          client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({
-            managerProfileId: profileId,
-            weekNumber: { lt: currentWeek },
-            nextToken,
-          }),
-        (id) => client.models.TrainingSchedule.delete({ id }),
-        `Could not delete old schedules for manager ${profileId}.`,
-      );
-      await deleteAllQueryPages(
-        (nextToken) =>
-          client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({
-            managerProfileId: profileId,
-            weekNumber: { gt: currentWeek },
-            nextToken,
-          }),
-        // Only the old weekly writer could leave future rows. A newer atomic
-        // week appearing here means this monthly attempt used an old profile.
-        async (id) => {
-          if (!id.startsWith("weekly-" + profileId + "-")) {
-            throw new Error("The training week advanced. Retry monthly cleanup.");
-          }
-          await removeFutureCopy(profileId, currentWeek, id);
-          return {};
-        },
-        `Could not delete future schedules for manager ${profileId}.`,
-      );
-    }
-    if (
-      !profile.owner ||
-      clubPlayers.some(
-        (p) => p.owner !== profile.owner || (p.lastRolloverMonth ?? "") > currentSeasonMonth,
-      )
-    ) {
+    const clubPlayers = await withStoredOwners("Player", profileId, indexedPlayers);
+    if (clubPlayers.some((p) => (p.lastRolloverMonth ?? "") > currentSeasonMonth)) {
       throw new Error("Player data changed during rollover.");
     }
-    if (
-      (roster?.expectedCount !== undefined && roster.expectedCount !== clubPlayers.length) ||
-      new Set(clubPlayers.map((player) => player.id)).size !== clubPlayers.length
-    ) {
+    if (roster?.expectedCount !== undefined && roster.expectedCount !== clubPlayers.length) {
       throw new Error("An incomplete roster cannot be rolled forward.");
+    }
+    const currentSchedules = snapshot
+      ? await Promise.all(
+          indexedSchedules
+            .filter((s) => !s.cleanupStartedAt)
+            .map((s) => currentBooking(snapshot.manager, s)),
+        )
+      : [];
+    const validScheduleIds = new Set(currentSchedules.map((schedule) => schedule.id));
+    if (validScheduleIds.size !== currentSchedules.length) {
+      throw new Error("Duplicate training bookings during rollover.");
+    }
+    if (snapshot) {
+      for (const direction of ["lt", "gt"] as const) {
+        await deleteAllQueryPages(
+          (nextToken) =>
+            client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({
+              managerProfileId: profileId,
+              weekNumber: { [direction]: currentWeek },
+              nextToken,
+            }),
+          async (_id, row) => {
+            await removeObsoleteBooking(snapshot.manager, row, direction);
+            return {};
+          },
+          "Could not remove an obsolete training booking.",
+        );
+      }
     }
     const clubPlayersForOwner = clubPlayers.sort((a, b) => a.id.localeCompare(b.id));
 
@@ -1279,9 +1227,6 @@ async function rollSeason(currentSeasonMonth: string, now: Date, run: MonthlyRun
 
     // B.3 & B.4: Increment age +1, reset constitution/energy/morale, and scrub removed player references
     const validPlayerIds = new Set(finalClubPlayers.map(({ record }) => String(record.id)));
-    const validScheduleIds = new Set(
-      currentSchedules.filter((s) => !s.cleanupStartedAt).map((schedule) => String(schedule.id)),
-    );
     for (const { record: p, nextStatus } of finalClubPlayers) {
       const alreadyRolled = p.lastRolloverMonth === currentSeasonMonth;
       const nextAge = alreadyRolled ? Number(p.age ?? 18) : Number(p.age ?? 18) + 1;
@@ -1358,9 +1303,6 @@ async function rollSeason(currentSeasonMonth: string, now: Date, run: MonthlyRun
       continue;
     }
     for (const schedule of currentSchedules) {
-      if (schedule.cleanupStartedAt) {
-        continue;
-      }
       const currentIds = participants(schedule.participantIds);
       const filteredIds = currentIds.filter((id) => validPlayerIds.has(id));
       const desiredExpiry = Math.floor(now.getTime() / 1000) + 90 * 24 * 60 * 60;
@@ -1541,12 +1483,6 @@ async function rollSeason(currentSeasonMonth: string, now: Date, run: MonthlyRun
 
 async function finishManagers(profiles: ReadonlyArray<RolloverProfile>, month: string) {
   for (const profile of profiles) {
-    const saved = await client.models.ManagerProfile.update({
-      id: profile.id,
-      lastMonthlyRolloverMonth: month,
-    });
-    if (saved.errors?.length || saved.data?.lastMonthlyRolloverMonth !== month) {
-      throw new Error(saved.errors?.[0]?.message ?? "Could not mark rollover complete.");
-    }
+    await updateMonthlyProfile(profile.id, { lastMonthlyRolloverMonth: month });
   }
 }

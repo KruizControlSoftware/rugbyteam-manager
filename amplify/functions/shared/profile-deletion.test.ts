@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { deletionFields } from "./deletion-fields";
+import type { Row as StoredRow } from "./onboarding-store";
 import { handler as schedule } from "../schedule-profile-deletion/handler";
 import { handler as undo } from "../cancel-profile-deletion/handler";
 
@@ -19,12 +21,18 @@ type Change = {
   variables: { condition: Condition; input: Pick<Row, "id" | "deletionDate" | "deletionRevision"> };
 };
 const api = vi.hoisted(() => ({
-  read: vi.fn<() => Promise<{ data: Row }>>(),
+  read: vi.fn<
+    (model: string, id: string, fields?: Array<string>) => Promise<StoredRow | undefined>
+  >(),
   change: vi.fn<(request: Change) => Promise<Response>>(),
+}));
+vi.mock(import("./onboarding-store"), async (original) => ({
+  ...(await original()),
+  read: api.read,
 }));
 vi.mock("aws-amplify", () => ({ Amplify: { configure: vi.fn() } }));
 vi.mock("aws-amplify/data", () => ({
-  generateClient: () => ({ models: { ManagerProfile: { get: api.read } }, graphql: api.change }),
+  generateClient: () => ({ graphql: api.change }),
 }));
 vi.mock("@aws-amplify/backend/function/runtime", () => ({
   getAmplifyDataClientConfig: async () => ({}),
@@ -94,11 +102,23 @@ function apply({ variables: { condition, input } }: Change) {
   }
   return { data: { updateManagerProfile: { ...row, deletionDate: row.deletionDate ?? null } } };
 }
+function stored(row: Row): StoredRow {
+  return Object.fromEntries(
+    Object.entries(row).map(([field, value]) => [
+      field,
+      typeof value === "number"
+        ? { N: String(value) }
+        : value === null
+          ? { NULL: true }
+          : { S: value },
+    ]),
+  );
+}
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-12-26T23:59:59Z"));
   row = { ...original };
-  api.read.mockReset().mockImplementation(async () => ({ data: { ...row } }));
+  api.read.mockReset().mockImplementation(async () => stored(row));
   api.change.mockReset().mockImplementation(async (request) => apply(request));
 });
 afterEach(() => vi.useRealTimers());
@@ -133,7 +153,7 @@ test.each([firstDate, laterDate])(
 test("a delayed Schedule cannot reverse Undo even if the profile read is stale", async () => {
   await confirm();
   await cancel();
-  api.read.mockResolvedValueOnce({ data: original });
+  api.read.mockResolvedValueOnce(stored(original));
   await expect(confirm()).rejects.toThrow("updated elsewhere");
   expect(row).toEqual({ ...original, deletionRevision: 2 });
 });
@@ -142,7 +162,7 @@ test("a delayed Undo with a stale read cannot remove a new request with the iden
   const earlier = { ...row };
   await cancel();
   await confirm(2);
-  api.read.mockResolvedValueOnce({ data: earlier });
+  api.read.mockResolvedValueOnce(stored(earlier));
   await expect(cancel()).rejects.toThrow("updated elsewhere");
   expect(row).toMatchObject({ deletionDate: firstDate, deletionRevision: 3 });
 });
@@ -215,4 +235,69 @@ test("an incomplete response to Undo requires reloading", async () => {
   api.change.mockResolvedValueOnce({ data: { updateManagerProfile: null } });
   await expect(cancel()).rejects.toThrow("reload");
   expect(api.change).toHaveBeenCalledTimes(2);
+});
+
+test.each(["manager", "manager::unrelated-username"])(
+  "schedule and Undo condition on the exact stored owner %s",
+  async (owner) => {
+    row.owner = owner;
+    expect(await confirm()).toBe(firstDate);
+    expect(await cancel()).toBe(true);
+    expect(api.read).toHaveBeenCalledWith("ManagerProfile", original.id, deletionFields);
+    expect(api.change).toHaveBeenCalledTimes(2);
+    for (const [request] of api.change.mock.calls) {
+      expect(request.variables.condition).toMatchObject({
+        and: expect.arrayContaining([{ owner: { eq: owner } }, { createdAt: { eq: createdAt } }]),
+      });
+    }
+  },
+);
+
+test.each(["other::manager", "manager::", "manager::login::extra", "manager-longer", "", "login"])(
+  "rejects a foreign or malformed stored owner %s before either write",
+  async (owner) => {
+    row.owner = owner;
+    await expect(confirm()).rejects.toThrow("unavailable");
+    row.deletionDate = firstDate;
+    await expect(cancel(0)).rejects.toThrow("unavailable");
+    expect(api.change).not.toHaveBeenCalled();
+  },
+);
+
+test("a caller cannot use a different manager key even if a stored owner points back to them", async () => {
+  await expect(
+    schedule({
+      identity: { sub: "other" },
+      arguments: {
+        managerProfileId: original.id,
+        expectedRevision: 0,
+        expectedCreatedAt: createdAt,
+        confirmationAlias: original.alias,
+      },
+    }),
+  ).rejects.toThrow("unavailable");
+  await expect(
+    undo({
+      identity: { sub: "other" },
+      arguments: {
+        managerProfileId: original.id,
+        expectedRevision: 1,
+        expectedCreatedAt: createdAt,
+        expectedDate: firstDate,
+      },
+    }),
+  ).rejects.toThrow("unavailable");
+  expect(api.read).not.toHaveBeenCalled();
+  expect(api.change).not.toHaveBeenCalled();
+});
+
+test("a different owner representation between read and Undo requires a fresh confirmation", async () => {
+  await confirm();
+  api.change.mockImplementationOnce(async (request) => {
+    row.owner = "manager";
+    return apply(request);
+  });
+  await expect(cancel()).rejects.toThrow("updated elsewhere");
+  expect(row.deletionRevision).toBe(1);
+  expect(await cancel()).toBe(true);
 });

@@ -6,6 +6,7 @@ import {
   publishedDraft,
 } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import { dashboardEditor, reusableEditor } from "../dashboard-draft";
+import { clubScope } from "../manager-data";
 
 type Request = {
   field: string;
@@ -234,7 +235,9 @@ test("blocked browser storage leaves the private server draft available", async 
   stubBrowserStorage(null);
   const editor = lineup();
   editor.stage(partial);
+  expect(editor.atRisk()).toBe(true);
   await editor.flush();
+  expect(editor.atRisk()).toBe(false);
   expect(lineup().current()).toBe(partial);
 });
 
@@ -514,7 +517,7 @@ test("tabs sharing browser storage keep separate interrupted edits across a relo
   stubBrowserStorage(local, firstTab);
   await first.flush();
   expect(firstTab.size).toBe(0);
-  expect(local.size).toBe(0);
+  expect(local.size).toBe(1);
   stubBrowserStorage(local, secondTab);
   const recovered = team();
   recovered.prune();
@@ -526,10 +529,216 @@ test("tabs sharing browser storage keep separate interrupted edits across a relo
   expect(team().current()).toBe("Second club");
 });
 
+for (const field of ["teamName", "lineup"] as const) {
+  const open = field === "lineup" ? lineup : team;
+  const edits = field === "lineup" ? [partial, assigned] : ["First edit", "Second edit"];
+  test.each([0, 1])(
+    field + " preserves the other tab's failed edit after tab %i retries and both tabs close",
+    async (winner) => {
+      const tabs = [new Map<string, string>(), new Map<string, string>()];
+      const editors = tabs.map((tab) => {
+        stubBrowserStorage(local, tab);
+        return open();
+      });
+      for (const [index, editor] of editors.entries()) {
+        stubBrowserStorage(local, tabs[index]);
+        editor.stage(edits[index]);
+        save.mockRejectedValueOnce(new Error("offline"));
+        await expect(editor.flush()).rejects.toThrow("offline");
+        editor.setBlocked(true);
+      }
+      expect(local.size).toBe(2);
+      stubBrowserStorage(local, tabs[winner]);
+      editors[winner].setBlocked(false);
+      await editors[winner].flush();
+      expect(save.mock.calls[2]).toEqual(save.mock.calls[winner]);
+      expect(local.size).toBe(1);
+      stubBrowserStorage(local, new Map());
+      const fresh = open();
+      fresh.prune();
+      expect(fresh.review()).toEqual({
+        current: edits[winner],
+        offline: edits[1 - winner],
+        compatible: true,
+      });
+      await fresh.flush();
+      expect(save).toHaveBeenCalledTimes(3);
+      fresh.resolve("offline");
+      await fresh.flush();
+      expect(open().current()).toBe(edits[1 - winner]);
+      expect(local.size).toBe(0);
+      stubBrowserStorage(local, tabs[1 - winner]);
+      expect(open().review()).toBeUndefined();
+    },
+  );
+}
+
+test("a tab duplicated before sync cannot supersede the original tab's edit by typing", async () => {
+  const session = new Map<string, string>();
+  stubBrowserStorage(local, session);
+  const original = team();
+  original.stage("Original");
+  stubBrowserStorage(local, new Map(session));
+  const duplicate = team();
+  duplicate.stage("New");
+  duplicate.stage("New name");
+  expect(local.size).toBe(2);
+  await duplicate.flush();
+  stubBrowserStorage(local, new Map());
+  expect(team().review()).toMatchObject({ current: "New name", offline: "Original" });
+});
+
+test("a tab opened just before a failure cannot send the draft once Retry is pending", async () => {
+  const original = team();
+  original.stage("Original");
+  const duplicate = team();
+  save.mockRejectedValueOnce(new Error("offline"));
+  await expect(original.flush()).rejects.toThrow("offline");
+  original.setBlocked(true);
+  await expect(duplicate.flush()).rejects.toThrow(draftConflict);
+  expect(save).toHaveBeenCalledOnce();
+  expect(team().review()?.offline).toBe("Original");
+});
+
+test("after both tabs close, each competing copy requires a separate choice before sync", async () => {
+  const first = team();
+  const second = team();
+  first.stage("First");
+  first.stage("Revised first");
+  second.stage("Second");
+  expect(local.size).toBe(2);
+  stubBrowserStorage(local, new Map());
+  const fresh = team();
+  fresh.prune();
+  const one = fresh.review()!;
+  expect(one.current).toBe("Old Team");
+  fresh.resolve("offline");
+  const two = fresh.review()!;
+  expect(two.current).toBe(one.offline);
+  expect([one.offline, two.offline].sort()).toEqual(["Revised first", "Second"]);
+  await fresh.flush();
+  expect(save).not.toHaveBeenCalled();
+  fresh.resolve("current");
+  await fresh.flush();
+  expect(save).toHaveBeenCalledOnce();
+  expect(team().current()).toBe(one.offline);
+  expect(local.size).toBe(0);
+});
+
+test("a fresh tab cannot silently retry a failed edit or revive a copy discarded elsewhere", async () => {
+  const session = new Map<string, string>();
+  stubBrowserStorage(local, session);
+  const first = team();
+  first.stage("Awaiting Retry");
+  save.mockRejectedValueOnce(new Error("offline"));
+  await expect(first.flush()).rejects.toThrow("offline");
+  first.setBlocked(true);
+  stubBrowserStorage(local, new Map(session));
+  const duplicate = team();
+  duplicate.prune();
+  expect(duplicate.review()).toMatchObject({ current: "Old Team", offline: "Awaiting Retry" });
+  await duplicate.flush();
+  duplicate.resolve("current");
+  expect(local.size).toBe(0);
+  stubBrowserStorage(local, session);
+  first.setBlocked(false);
+  await expect(first.flush()).rejects.toThrow(draftConflict);
+  first.setBlocked(true);
+  expect(team().review()).toBeUndefined();
+  expect(team().current()).toBe("Old Team");
+  expect(save).toHaveBeenCalledOnce();
+});
+
+test("closing midway through review keeps both drafts until a final choice", async () => {
+  const first = team();
+  const second = team();
+  first.stage("First");
+  second.stage("Second");
+  const fresh = team();
+  fresh.resolve("offline");
+  expect(local.size).toBe(2);
+  stubBrowserStorage(local, new Map());
+  const again = team();
+  const one = again.review()!;
+  again.resolve("current");
+  const two = again.review()!;
+  expect([one.offline, two.offline].sort()).toEqual(["First", "Second"]);
+  again.resolve("offline");
+  await again.flush();
+  expect(team().current()).toBe(two.offline);
+  expect(save).toHaveBeenCalledOnce();
+  expect(local.size).toBe(0);
+});
+
+test("refreshing after another tab succeeds leaves the other candidate reviewable", async () => {
+  const first = team();
+  const second = team();
+  first.stage("First");
+  second.stage("Second");
+  const fresh = team();
+  fresh.resolve("offline");
+  await first.flush();
+  fresh.receive("Old Team", "Old Team", first.acknowledged());
+  expect(fresh.review()).toEqual({ current: "First", offline: "Second", compatible: true });
+  fresh.resolve("current");
+  expect(local.size).toBe(0);
+  expect(team().current()).toBe("First");
+  expect(save).toHaveBeenCalledOnce();
+});
+
+test("an acknowledged edit with a lost reply is pruned without clearing a competing version", async () => {
+  const first = team();
+  const second = team();
+  first.stage("First");
+  second.stage("Second");
+  save.mockImplementationOnce(async (input) => {
+    write(input);
+    throw new Error("offline");
+  });
+  await expect(first.flush()).rejects.toThrow("offline");
+  first.setBlocked(true);
+  const fresh = team();
+  fresh.prune();
+  expect(local.size).toBe(1);
+  expect(fresh.review()).toMatchObject({ current: "First", offline: "Second" });
+  fresh.resolve("offline");
+  await fresh.flush();
+  expect(team().current()).toBe("Second");
+  expect(local.size).toBe(0);
+});
+
+function legacyDraft(value: string) {
+  return JSON.stringify({
+    previous: null,
+    sending: null,
+    next: JSON.stringify({ revision: value, base: "Old Team", value }),
+  });
+}
+
+test("previous single-slot drafts in both stores survive the upgrade and tab closure", () => {
+  const key = clubScope(club) + "dashboard:teamName";
+  local.set(key, legacyDraft("shared"));
+  stubBrowserStorage(local, new Map([[key, legacyDraft("session")]]));
+  const upgraded = team();
+  expect(upgraded.review()?.offline).toBe("session");
+  upgraded.prune();
+  expect(local.size).toBe(2);
+  stubBrowserStorage(local, new Map());
+  const recovered = team();
+  const one = recovered.review()!;
+  recovered.resolve("current");
+  expect([one.offline, recovered.review()!.offline].sort()).toEqual(["session", "shared"]);
+  recovered.resolve("current");
+  expect(local.size).toBe(0);
+  expect(save).not.toHaveBeenCalled();
+});
+
 test("tab storage can recover a conflict when shared storage is unavailable", async () => {
   const session = new Map<string, string>();
   stubBrowserStorage(null, session);
-  team().stage("Local draft");
+  const editor = team();
+  editor.stage("Local draft");
+  expect(editor.atRisk()).toBe(true);
   server.set("teamName", JSON.stringify({ revision: "later", base: "Old Team", value: "New" }));
   const reopened = team();
   expect(reopened.review()?.offline).toBe("Local draft");

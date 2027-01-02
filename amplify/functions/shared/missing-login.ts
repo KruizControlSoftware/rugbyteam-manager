@@ -9,6 +9,10 @@ export function orphanDeletionDate(confirmedAt: Date) {
   return new Date(Date.UTC(year, next + Number(defer), 1)).toISOString().slice(0, 10);
 }
 
+export function isLoginSubject(subject: string) {
+  return /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(subject);
+}
+
 // ListUsers can be stale. Only this pool's explicit absence of the immutable
 // subject counts. An inaccessible pool or a suspended login is not a deletion.
 export async function missingLogin(
@@ -16,7 +20,7 @@ export async function missingLogin(
   pool: string,
   subject: string,
 ) {
-  if (!pool || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(subject)) {
+  if (!pool || !isLoginSubject(subject)) {
     throw new Error("Cannot verify the original Cognito subject.");
   }
   try {

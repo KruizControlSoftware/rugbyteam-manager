@@ -13,6 +13,8 @@ import { generateInitialPlayers } from "../create-player/generate";
 import { attributes } from "../shared/match-admission";
 import { prepareSquad } from "./admission";
 
+const snapshot = vi.hoisted(() => vi.fn<() => Promise<Array<Row>>>());
+vi.mock("../shared/read-together", () => ({ readTogether: snapshot }));
 const store = vi.hoisted(() => ({
   commit: vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>(),
   read: vi.fn<(model: string, id: string) => Promise<Row | undefined>>(),
@@ -53,7 +55,7 @@ const event = {
     submittedRevision: "saved",
     expectedLineupDraft: lineupDraft(initialOrder),
   },
-  identity: { sub: "owner" },
+  identity: { sub: "club" },
 };
 
 function setup() {
@@ -63,14 +65,14 @@ function setup() {
   const seasonMonth = "2026-12";
   const profile = {
     id: "club",
-    owner: "owner",
+    owner: "club",
     teamName: "Local XV",
     preferredMatchTimeGmt: "18:00",
   };
   const skills = Object.fromEntries(TeamSkillKeySchema.options.map((k) => [k, 45]));
   const stored: Row = {
     id: { S: "club" },
-    owner: { S: "owner" },
+    owner: { S: "club" },
     teamName: { S: profile.teamName },
     preferredMatchTimeGmt: { S: profile.preferredMatchTimeGmt },
     isPlayersLocked: { BOOL: true },
@@ -89,7 +91,7 @@ function setup() {
       age: 18,
       positionGroup: "Front Row",
     }),
-    owner: "owner",
+    owner: "club",
     managerProfileId: "club",
     updatedAt: "2026-12-22T00:00:00Z",
     lastTrainedAttributes: i < 10 ? "{}" : null,
@@ -98,6 +100,15 @@ function setup() {
   for (const p of roster) {
     p.availableTrainingPoints = p.lastTrainedAttributes ? 0 : initialPlayerBalance(p);
   }
+  snapshot.mockReset().mockImplementation(async () =>
+    roster.map((p) => ({
+      id: { S: p.id },
+      owner: { S: p.owner },
+      managerProfileId: { S: p.managerProfileId },
+      status: { S: p.status },
+      updatedAt: { S: p.updatedAt },
+    })),
+  );
   store.read.mockReset().mockImplementation(async (model) => {
     if (model === "ManagerProfile") {
       return structuredClone(stored);
@@ -313,6 +324,7 @@ test("an entire previously initialized roster is verified without rewriting trai
     expect(Object.values(Update!.ExpressionAttributeNames!).sort()).toEqual([
       "lineupSlot",
       "owner",
+      "status",
       "updatedAt",
     ]);
   }
@@ -895,3 +907,82 @@ test("a stale finish cannot publish another tab's replacement lineup", async () 
   await expect(handler(event)).rejects.toThrow("updated elsewhere");
   expect(store.commit).not.toHaveBeenCalled();
 });
+
+test.each(["club", "club::manager"])(
+  "first-season entry with %s uses each stored owner for initialized and new players and retries once",
+  async (owner) => {
+    const { stored, roster } = setup();
+    stored.owner = { S: owner };
+    const rows = roster.map((p, i) => ({
+      id: { S: p.id },
+      managerProfileId: stored.id,
+      owner: { S: i % 2 ? "club::name" : "club" },
+      status: { S: p.status },
+      updatedAt: { S: p.updatedAt },
+    }));
+    for (const p of roster) {
+      p.owner = "projected-name";
+    }
+    Object.assign(roster[33], {
+      lastTrainedAttributes: "{}",
+      lastTrainedSynergies: "{}",
+      availableTrainingPoints: 0,
+    });
+    snapshot.mockResolvedValue(rows);
+    expect(await handler(event)).toBe(true);
+    expect(await handler(event)).toBe(true);
+    expect(store.commit).toHaveBeenCalledTimes(1);
+    const items = store.commit.mock.calls[0][0];
+    const checks = items
+      .map((item) => item.Update ?? item.ConditionCheck)
+      .filter((check) => check?.TableName === "Player");
+    expect(checks).toHaveLength(35);
+    expect(items.filter((item) => item.ConditionCheck?.TableName === "Player")).toHaveLength(1);
+    for (const [i, check] of checks.entries()) {
+      expect(check?.ExpressionAttributeValues).toMatchObject({
+        ":owner": rows[i].owner,
+        ":club": stored.id,
+        ":version": rows[i].updatedAt,
+        ":status": rows[i].status,
+      });
+    }
+    expect(items.at(-1)?.Update?.ExpressionAttributeValues?.[":owner"]).toEqual(stored.owner);
+  },
+);
+
+test.each(["owner", "managerProfileId", "id", "status", "updatedAt"])(
+  "a stale or foreign stored player %s prevents even reserving a division",
+  async (field) => {
+    const { models } = setup();
+    const rows = await snapshot();
+    rows[0][field] = { S: "other" };
+    snapshot.mockResolvedValueOnce(rows);
+    await expect(handler(event)).rejects.toThrow("locked squad");
+    expect(store.commit).not.toHaveBeenCalled();
+    expect(models.Match.create).not.toHaveBeenCalled();
+    expect(models.BotTeam.create).not.toHaveBeenCalled();
+  },
+);
+
+test("a failed activation cannot be confirmed against a different manager", async () => {
+  const { stored } = setup();
+  store.commit.mockImplementationOnce(async () => {
+    stored.owner = { S: "other::club" };
+    stored.isSquadInitialized = { BOOL: true };
+    throw new Error("response lost");
+  });
+  await expect(handler(event)).rejects.toThrow("Reload and retry");
+  await expect(handler(event)).rejects.toThrow("Not authorized");
+});
+
+test.each(["club::", "club::user::extra", "someone::club"])(
+  "first-season entry checks stored owner %s before even acknowledging a retry",
+  async (owner) => {
+    const { stored } = setup();
+    stored.owner = { S: owner };
+    stored.isSquadInitialized = { BOOL: true };
+    await expect(handler(event)).rejects.toThrow("Not authorized");
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(store.commit).not.toHaveBeenCalled();
+  },
+);

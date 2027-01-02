@@ -1,8 +1,12 @@
+import { isClubOwner } from "../shared/club-owner";
+import { readDeletionProfile } from "../shared/deletion-profile";
+import type { DeletionProfile } from "../shared/deletion-profile";
+import { deletionRunFields } from "../shared/deletion-fields";
 import { isOwnedAvatarPath } from "../shared/avatar-path";
 import { deleteMatchSessionData } from "../shared/match-cleanup";
 import { requireScore } from "../shared/competition-job";
 import { releaseAlias } from "../shared/manager-alias";
-import { missingLogin, orphanDeletionDate } from "../shared/missing-login";
+import { isLoginSubject, missingLogin, orphanDeletionDate } from "../shared/missing-login";
 import { commit, key as rowKey, read, scan, table, valueOf } from "../shared/onboarding-store";
 import {
   AdminDeleteUserCommand,
@@ -67,10 +71,39 @@ const CONDITIONAL_PROFILE_REFERENCE_UPDATE = `
 // invocation can take over only after the previous invocation must have ended.
 const CLEANUP_LEASE_SECONDS = 330;
 
-async function acquireCleanupLease(
-  run: Schema["ProfileDeletionRun"]["type"],
-  token: string,
-): Promise<boolean> {
+// A journal can be the sole remaining authority after profile removal. Never
+// derive the login to delete from an API username or the manager's alias.
+async function readDeletionRun(id: string) {
+  const row = await read("ProfileDeletionRun", id, deletionRunFields);
+  if (!row) {
+    return undefined;
+  }
+  const owner = row.owner?.S;
+  const createdAt = row.createdAt?.S;
+  if (
+    row.id?.S !== id ||
+    row.managerProfileId?.S !== id ||
+    row.ownerSub?.S !== id ||
+    !isClubOwner(id, owner) ||
+    row.status?.S !== "deleting" ||
+    !createdAt ||
+    !Number.isFinite(Date.parse(createdAt))
+  ) {
+    throw new Error("Could not verify the deletion journal owner or status.");
+  }
+  return {
+    id,
+    owner,
+    createdAt,
+    deletionDate: row.deletionDate?.S,
+    avatarKey: row.avatarKey?.S,
+    avatarCleanupKey: row.avatarCleanupKey?.S,
+    cleanupLeaseToken: row.cleanupLeaseToken?.S,
+  };
+}
+type DeletionRun = NonNullable<Awaited<ReturnType<typeof readDeletionRun>>>;
+
+async function acquireCleanupLease(run: DeletionRun, token: string): Promise<boolean> {
   if (run.cleanupLeaseToken === token) {
     return true;
   }
@@ -79,26 +112,46 @@ async function acquireCleanupLease(
     query: CONDITIONAL_DELETION_RUN_UPDATE,
     variables: {
       input: {
-        id: String(run.id),
+        id: run.id,
         cleanupLeaseToken: token,
         cleanupLeaseUntilEpochSeconds: now + CLEANUP_LEASE_SECONDS,
       },
       condition: {
-        or: [
-          { cleanupLeaseUntilEpochSeconds: { attributeExists: false } },
-          { cleanupLeaseUntilEpochSeconds: { le: now } },
+        and: [
+          { owner: { eq: run.owner } },
+          { ownerSub: { eq: run.id } },
+          { managerProfileId: { eq: run.id } },
+          { createdAt: { eq: run.createdAt } },
+          { status: { eq: "deleting" } },
+          {
+            or: [
+              { cleanupLeaseUntilEpochSeconds: { attributeExists: false } },
+              { cleanupLeaseUntilEpochSeconds: { attributeType: "_null" } },
+              { cleanupLeaseUntilEpochSeconds: { le: now } },
+            ],
+          },
         ],
       },
     },
   });
-  if (!("errors" in result) || !result.errors?.length) {
+  // A stale journal or an ambiguous reply must never authorize cleanup.
+  const current = await readDeletionRun(run.id);
+  if (
+    current?.cleanupLeaseToken === token &&
+    current.owner === run.owner &&
+    current.createdAt === run.createdAt
+  ) {
     return true;
   }
-  const current = await client.models.ProfileDeletionRun.get({ id: String(run.id) });
-  if (current.errors?.length) {
-    throw new Error(current.errors[0]?.message ?? "Could not verify the deletion cleanup lease.");
+  if (
+    "errors" in result &&
+    result.errors?.some(
+      (e) => !/ConditionalCheckFailed|conditional request failed/i.test(e.message),
+    )
+  ) {
+    throw new Error("Could not verify the deletion cleanup lease.", { cause: result });
   }
-  return current.data?.cleanupLeaseToken === token;
+  return false;
 }
 
 async function releaseCleanupLease(runId: string, token: string): Promise<void> {
@@ -121,13 +174,7 @@ async function releaseCleanupLease(runId: string, token: string): Promise<void> 
 async function claimDeletionStart(
   managerProfileId: string,
   deletionDate: string,
-  profile: {
-    owner: unknown;
-    createdAt: string;
-    deletionRevision?: unknown;
-    orphanedAt?: unknown;
-    deletionStartedAt?: unknown;
-  },
+  profile: DeletionProfile,
 ): Promise<"started" | "busy" | "not-due"> {
   if (profile.deletionStartedAt) {
     // Resuming an irreversible claim must never create a new grace period.
@@ -143,7 +190,7 @@ async function claimDeletionStart(
   const nowEpochSeconds = Math.floor(now.getTime() / 1000);
   const today = now.toISOString().slice(0, 10);
   if (profile.orphanedAt) {
-    if (typeof profile.orphanedAt !== "string" || !missing) {
+    if (!missing) {
       throw new Error("Cannot verify orphaned club retirement. Cleanup paused.");
     }
     const confirmed = new Date(profile.orphanedAt);
@@ -159,7 +206,7 @@ async function claimDeletionStart(
         id: managerProfileId,
         orphanedAt: now.toISOString(),
         deletionDate: orphanDeletionDate(now),
-        deletionRevision: Number(profile.deletionRevision ?? 0) + 1,
+        deletionRevision: (profile.deletionRevision ?? 0) + 1,
       }
     : { id: managerProfileId, deletionStartedAt: now.toISOString() };
   const result = await client.graphql({
@@ -186,7 +233,7 @@ async function claimDeletionStart(
           {
             or: [
               { avatarUpdateLeaseUntilEpochSeconds: { attributeExists: false } },
-              { avatarUpdateLeaseUntilEpochSeconds: { eq: null } },
+              { avatarUpdateLeaseUntilEpochSeconds: { attributeType: "_null" } },
               { avatarUpdateLeaseUntilEpochSeconds: { le: nowEpochSeconds } },
             ],
           },
@@ -197,20 +244,18 @@ async function claimDeletionStart(
   if (!("errors" in result) || !result.errors?.length) {
     return defer ? "not-due" : "started";
   }
-  const current = await client.models.ManagerProfile.get({ id: managerProfileId });
-  if (current.errors?.length) {
-    throw new Error(current.errors[0]?.message ?? "Could not recheck the deletion claim.");
-  }
-  if (current.data?.deletionDate !== deletionDate) {
+  const current = await readDeletionProfile(managerProfileId, true);
+  if (
+    current?.deletionDate !== deletionDate ||
+    current.createdAt !== profile.createdAt ||
+    current.deletionRevision !== profile.deletionRevision
+  ) {
     return "not-due";
   }
-  if (current.data.deletionStartedAt) {
+  if (current.deletionStartedAt) {
     return "started";
   }
-  if (
-    typeof current.data.avatarUpdateLeaseUntilEpochSeconds === "number" &&
-    current.data.avatarUpdateLeaseUntilEpochSeconds > nowEpochSeconds
-  ) {
+  if (current.avatarUpdateLeaseUntilEpochSeconds > nowEpochSeconds) {
     return "busy";
   }
   throw new Error(
@@ -291,10 +336,6 @@ async function deleteIds<T extends { id: string }>(
       throw new Error(results[failedIndex]?.errors?.[0]?.message ?? failureMessage(id));
     }
   }
-}
-
-function getOwnerSub(owner: unknown): string {
-  return String(owner ?? "").split("::", 1)[0] ?? "";
 }
 
 function parseArchiveStandings(value: unknown): Array<LeagueStandingRow> {
@@ -702,25 +743,31 @@ async function scrubSeasonArchives(managerProfileId: string) {
   }
 }
 
-function claimedRun(id: string, ownerSub: string, token: string) {
+function claimedRun(run: DeletionRun, token: string) {
+  const { id, owner, createdAt } = run;
   return {
     TableName: table("ProfileDeletionRun"),
     Key: rowKey(id),
     ConditionExpression:
-      "cleanupLeaseToken = :token AND managerProfileId = :id AND ownerSub = :sub",
+      "cleanupLeaseToken = :token AND managerProfileId = :id AND ownerSub = :sub AND #owner = :owner AND createdAt = :created AND #status = :deleting",
+    ExpressionAttributeNames: { "#owner": "owner", "#status": "status" },
     ExpressionAttributeValues: {
       ":token": valueOf(token),
       ":id": valueOf(id),
-      ":sub": valueOf(ownerSub),
+      ":sub": valueOf(id),
+      ":owner": valueOf(owner),
+      ":created": valueOf(createdAt),
+      ":deleting": valueOf("deleting"),
     },
   };
 }
 
-async function finishAccountDeletion(id: string, sub: string, token: string, pool: string) {
+async function finishAccountDeletion(run: DeletionRun, token: string, pool: string) {
+  const { id } = run;
   // A retry can follow a lost reply or a failed journal transaction. The old
   // subject is immutable, even if someone has already registered the email again.
   try {
-    await cognito.send(new AdminDeleteUserCommand({ UserPoolId: pool, Username: sub }));
+    await cognito.send(new AdminDeleteUserCommand({ UserPoolId: pool, Username: id }));
   } catch (error) {
     if (!(error instanceof Error && error.name === "UserNotFoundException")) {
       throw error;
@@ -731,7 +778,7 @@ async function finishAccountDeletion(id: string, sub: string, token: string, poo
   // Exchange the journal for a draft-free marker without a gap. Its lifetime
   // exceeds the maximum lifetime of any previously issued user pool JWT.
   await commit([
-    { Delete: claimedRun(id, sub, token) },
+    { Delete: claimedRun(run, token) },
     {
       Put: {
         TableName: table("ClubDraft"),
@@ -745,32 +792,32 @@ async function finishAccountDeletion(id: string, sub: string, token: string, poo
   ]);
 }
 
-async function removeProfileAndAlias(id: string, ownerSub: string, token: string) {
-  // A retry after this transaction must not release a name claimed by a new club.
-  const profile = await read("ManagerProfile", id);
-  if (!profile) {
-    return;
-  }
-  const owner = profile.owner?.S;
-  const alias = profile.alias?.S;
-  const started = profile.deletionStartedAt?.S;
-  if (!owner || getOwnerSub(owner) !== ownerSub || !alias || !started) {
+async function removeProfileAndAlias(profile: DeletionProfile, run: DeletionRun, token: string) {
+  const { id, owner, alias, deletionStartedAt: started, createdAt, deletionRevision } = profile;
+  if (!alias || !started || !profile.deletionDate) {
     throw new Error("Cannot verify the claimed manager profile.");
   }
   await commit([
-    {
-      ConditionCheck: claimedRun(id, ownerSub, token),
-    },
+    { ConditionCheck: claimedRun(run, token) },
     {
       Delete: {
         TableName: table("ManagerProfile"),
         Key: rowKey(id),
-        ConditionExpression: "#owner = :owner AND #alias = :alias AND deletionStartedAt = :started",
+        ConditionExpression:
+          "#owner = :owner AND #alias = :alias AND deletionStartedAt = :started AND createdAt = :created AND deletionDate = :date AND " +
+          (deletionRevision === undefined
+            ? "(attribute_not_exists(deletionRevision) OR attribute_type(deletionRevision, :nullType))"
+            : "deletionRevision = :revision"),
         ExpressionAttributeNames: { "#owner": "owner", "#alias": "alias" },
         ExpressionAttributeValues: {
           ":owner": valueOf(owner),
           ":alias": valueOf(alias),
           ":started": valueOf(started),
+          ":created": valueOf(createdAt),
+          ":date": valueOf(profile.deletionDate),
+          ...(deletionRevision === undefined
+            ? { ":nullType": valueOf("NULL") }
+            : { ":revision": valueOf(deletionRevision) }),
         },
       },
     },
@@ -778,24 +825,33 @@ async function removeProfileAndAlias(id: string, ownerSub: string, token: string
   ]);
 }
 
-async function cleanUpClaimedProfile(
-  managerProfileId: string,
-  ownerSub: string,
-  deletionRun: Schema["ProfileDeletionRun"]["type"],
-  cleanupLeaseToken: string,
-) {
+async function cleanUpClaimedProfile(deletionRun: DeletionRun, cleanupLeaseToken: string) {
+  const managerProfileId = deletionRun.id;
+  // Registration is fenced by this journal. Before touching any matches,
+  // confirm the profile still carries the irreversible claim for this run.
+  const profile = await readDeletionProfile(managerProfileId, true);
+  if (
+    profile &&
+    (!profile.alias ||
+      !profile.deletionStartedAt ||
+      !profile.deletionDate ||
+      profile.deletionDate > new Date().toISOString().slice(0, 10) ||
+      (deletionRun.deletionDate && profile.deletionDate !== deletionRun.deletionDate) ||
+      !(Date.parse(profile.createdAt) <= Date.parse(deletionRun.createdAt)) ||
+      !(Date.parse(profile.deletionStartedAt) <= Date.parse(deletionRun.createdAt)))
+  ) {
+    throw new Error("Cannot verify the claimed manager profile.");
+  }
   const pool = process.env.MANAGER_USER_POOL_ID;
   if (!pool) {
     throw new Error("The manager user pool is not configured.");
   }
-  const avatarKey = typeof deletionRun.avatarKey === "string" ? deletionRun.avatarKey : undefined;
-  const avatarCleanupKey =
-    typeof deletionRun.avatarCleanupKey === "string" ? deletionRun.avatarCleanupKey : undefined;
+  const { avatarKey, avatarCleanupKey } = deletionRun;
   const avatarKeysToDelete = [avatarKey, avatarCleanupKey].filter(
     (key): key is string => typeof key === "string",
   );
   for (const key of avatarKeysToDelete) {
-    if (!isOwnedAvatarPath(key, ownerSub, "avatars")) {
+    if (!isOwnedAvatarPath(key, managerProfileId, "avatars")) {
       throw new Error("A saved avatar key is not owned by this manager and was not deleted.");
     }
   }
@@ -809,7 +865,9 @@ async function cleanUpClaimedProfile(
   // The journal preserves retry authorization after this write barrier.
   // The daily challenge idempotency claim is stored on ManagerProfile, so this
   // deletion also removes that claim without a separate challenge-table sweep.
-  await removeProfileAndAlias(managerProfileId, ownerSub, cleanupLeaseToken);
+  if (profile) {
+    await removeProfileAndAlias(profile, deletionRun, cleanupLeaseToken);
+  }
 
   await deleteProfileRows(managerProfileId);
   await deleteTeamStandings(managerProfileId);
@@ -829,7 +887,7 @@ async function cleanUpClaimedProfile(
   // Remove archive references after the profile is gone so any archive written
   // by a rollover already in progress is included in this cleanup pass.
   await scrubSeasonArchives(managerProfileId);
-  await finishAccountDeletion(managerProfileId, ownerSub, cleanupLeaseToken, pool);
+  await finishAccountDeletion(deletionRun, cleanupLeaseToken, pool);
 }
 
 export const handler = async (event: unknown): Promise<"completed" | "busy" | "not-due"> => {
@@ -846,87 +904,50 @@ export const handler = async (event: unknown): Promise<"completed" | "busy" | "n
     throw new Error("A manager profile id is required.");
   }
   const managerProfileId = rawId;
-  const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
-    id: managerProfileId,
-  });
-  if (profileErrors?.length) {
-    throw new Error(profileErrors[0]?.message ?? "Could not load the manager profile.");
-  }
-  const { data: existingRun, errors: runErrors } = await client.models.ProfileDeletionRun.get({
-    id: managerProfileId,
-  });
-  if (runErrors?.length) {
-    throw new Error(runErrors[0]?.message ?? "Could not load the profile deletion journal.");
-  }
-  if (existingRun && String(existingRun.managerProfileId) !== managerProfileId) {
-    throw new Error("The profile deletion journal does not match this manager profile.");
-  }
-
-  if (!profile && !existingRun) {
-    return "not-due";
-  }
-  // Registration uses the authenticated subject as the profile key. Never
-  // resolve a login by alias, email, display name or an unrelated journal.
-  const owner = profile?.owner ?? existingRun?.owner;
-  const ownerSub = getOwnerSub(owner);
-  if (ownerSub !== managerProfileId || ownerSub.includes("@")) {
+  if (!isLoginSubject(managerProfileId)) {
     throw new Error("Could not verify the manager profile owner.");
   }
-
-  const today = new Date().toISOString().slice(0, 10);
-  if (profile && !existingRun) {
-    if (typeof profile.deletionDate !== "string" || profile.deletionDate > today) {
+  let deletionRun = await readDeletionRun(managerProfileId);
+  const cleanupLeaseToken = crypto.randomUUID();
+  if (!deletionRun) {
+    const profile = await readDeletionProfile(managerProfileId, true);
+    const today = new Date().toISOString().slice(0, 10);
+    if (!profile?.deletionDate || profile.deletionDate > today) {
       return "not-due";
     }
     const start = await claimDeletionStart(managerProfileId, profile.deletionDate, profile);
-    if (start === "busy") {
-      return "busy";
+    if (start !== "started") {
+      return start;
     }
-    if (start === "not-due") {
-      return "not-due";
-    }
-  }
-
-  let deletionRun = existingRun;
-  const cleanupLeaseToken = crypto.randomUUID();
-  if (!deletionRun) {
-    // The avatar can change between the initial read and the deletion claim.
-    // The claim fences further changes. Journal only that confirmed version.
-    const claimed = await read("ManagerProfile", managerProfileId);
-    if (!claimed?.deletionStartedAt?.S || claimed.owner?.S !== owner) {
+    // Avatar changes may finish just before the claim. Capture the latest
+    // values only after the claim has fenced further changes.
+    const claimed = await readDeletionProfile(managerProfileId, true);
+    if (
+      !claimed?.deletionStartedAt ||
+      claimed.createdAt !== profile.createdAt ||
+      claimed.deletionDate !== profile.deletionDate ||
+      claimed.deletionRevision !== profile.deletionRevision
+    ) {
       throw new Error("Could not verify the claimed manager profile.");
     }
     const created = await client.models.ProfileDeletionRun.create({
       id: managerProfileId,
-      owner: String(owner),
-      ownerSub,
+      owner: claimed.owner,
+      ownerSub: managerProfileId,
       managerProfileId,
-      avatarKey: claimed.avatarKey?.S ?? null,
-      avatarCleanupKey: claimed.avatarCleanupKey?.S ?? null,
-      deletionDate: claimed.deletionDate?.S ?? null,
+      avatarKey: claimed.avatarKey ?? null,
+      avatarCleanupKey: claimed.avatarCleanupKey ?? null,
+      deletionDate: claimed.deletionDate,
       status: "deleting",
       cleanupLeaseToken,
       cleanupLeaseUntilEpochSeconds: Math.floor(Date.now() / 1000) + CLEANUP_LEASE_SECONDS,
     });
-    if (created.errors?.length || !created.data) {
-      const { data: recovered, errors: recoveredErrors } =
-        await client.models.ProfileDeletionRun.get({ id: managerProfileId });
-      if (recoveredErrors?.length || !recovered) {
-        throw new Error(
-          created.errors?.[0]?.message ?? "Could not start the profile deletion transaction.",
-        );
-      }
-      deletionRun = recovered;
-    } else {
-      deletionRun = created.data;
+    deletionRun = await readDeletionRun(managerProfileId);
+    if (!deletionRun) {
+      throw new Error(
+        created.errors?.[0]?.message ?? "Could not start the profile deletion transaction.",
+      );
     }
-  }
-  if (
-    deletionRun.ownerSub !== ownerSub ||
-    String(deletionRun.managerProfileId) !== managerProfileId ||
-    getOwnerSub(deletionRun.owner) !== ownerSub
-  ) {
-    throw new Error("The profile deletion journal does not match this manager profile.");
   }
 
   if (!(await acquireCleanupLease(deletionRun, cleanupLeaseToken))) {
@@ -934,7 +955,7 @@ export const handler = async (event: unknown): Promise<"completed" | "busy" | "n
   }
 
   try {
-    await cleanUpClaimedProfile(managerProfileId, ownerSub, deletionRun, cleanupLeaseToken);
+    await cleanUpClaimedProfile(deletionRun, cleanupLeaseToken);
     return "completed";
   } catch (error) {
     try {

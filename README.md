@@ -49,10 +49,33 @@ into those bundles.
 ### Frankfurt sandbox
 
 With deployment approval and the intended AWS project selected on the default profile, run
-`vp run sandbox` from the repository root. This deploys or updates `rugbytest` in
-`eu-central-1` once and then runs `vp check`. Keep other checks out of the deployment
-window. Amplify rewrites the generated function environment types during synthesis.
-Use `vp check` alone for local validation when the generated types are available.
+`vp run sandbox` from the repository root. This builds the shared schemas and runs Amplify
+once for `rugbytest` in `eu-central-1`. Wait for the **whole task** to finish. Amplify
+can return zero after a rollback. Keep other checks out of the deployment window because
+Amplify rewrites generated function environment types during synthesis.
+
+The task requires a fresh CDK assembly and stages the generated client configuration.
+It checks the root and nested stacks against the original templates, matches the client
+endpoints and resources, verifies the deployed Lambda package hashes and execution roles,
+and checks AppSync inline policy assignments. It accepts a matching unchanged stack.
+After verification it replaces `amplify_outputs.json` and runs `vp check`.
+
+Run **`vp run sandbox:verify`** for the same read-only AWS checks against the existing
+local assembly and client configuration. This command does not build, deploy or write
+outputs. It checks the last local assembly, so it cannot certify unsynthesised source
+changes. Use `vp check` for offline validation when generated types are available.
+
+Verification has a three-minute deadline. The default profile needs CloudFormation
+DescribeStacks, GetTemplate and ListStackResources, Lambda GetFunctionConfiguration,
+IAM ListRolePolicies and read access to the CDK asset objects. The verifier uses S3
+full-object SHA-256 metadata where available and otherwise streams the ZIP to hash it.
+It checks policy assignments and the templates that define the grants. It does not
+perform a full IAM drift or effective permissions audit.
+
+If deployment or verification fails, the previous local client configuration stays
+in place. Inspect the root and affected nested stack events before retrying. AWS may
+have completed an update even if verification failed. Check access, package hashes
+and stack status first. There is no automatic redeployment or rollback by the verifier.
 
 #### Upgrading a populated sandbox to reservation-only alias checks
 
@@ -195,9 +218,34 @@ the entire repeat from next week. This week’s training continues unchanged.
 
 ## Checking failed match and season jobs
 
-The sandbox uses the two existing queues with 14-day retention. Check them after
-the midnight UTC jobs, after match tests and before a season ends. This is a
-manual check. There are no new alarms or messages sent to a person.
+The `MidnightSeasonJobsStack` defines ten CloudWatch alarms in Frankfurt.
+Open **CloudWatch → Alarms → All alarms** and filter by the names below.
+CloudFormation adds a stack prefix and a suffix. The alarms run in AWS even
+when the app is closed. They have no automatic recovery actions or external
+recipients. Use **History** to see short-lived alerts that have already cleared.
+
+| Alarm                                             | What needs attention                                                                                                            |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `MidnightWorkflowFailure`, `MatchWorkflowFailure` | A workflow failed, timed out or was aborted. Inspect the failed state and retries.                                              |
+| `MidnightStartMissing`                            | No midnight start by 03:15 GMT. Check the scheduler, its target and the failure queue.                                          |
+| `MidnightSuccessMissing`                          | No successful midnight completion by 05:15 GMT. Verify the execution for the expected scheduled date.                           |
+| `MatchDispatchMissing`, `MatchDispatcherFailure`  | No dispatcher invocation by 15 minutes past the hour, or Lambda reported an error, throttle or dropped asynchronous event.      |
+| `FailureNotificationDelivery`                     | EventBridge failed to forward a workflow failure or used its fallback queue. Check target and queue permissions.                |
+| `NewJobFailureMessage`                            | A new message reached the job-failure queue, even if it already had a backlog.                                                  |
+| `JobFailureBacklog`, `DeliveryFailureBacklog`     | At least one message was visible in the corresponding queue. An existing backlog can trigger this immediately after deployment. |
+
+Failure and queue alarms use five-minute metrics. For the three missing-run
+alarms, a zero or missing count in the last completed
+[wall clock window](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarm-evaluation-window.html)
+is a breach. The deadlines allow three hours for scheduler retries, two more
+for execution and 15 minutes for reporting. Each alarm reevaluates its
+completed day or hour until the next boundary. Missing data on a sparse error
+metric alone cannot confirm a healthy run. Metrics are scoped to a workflow
+or function and include manual calls. Verify the scheduled time in execution
+history before declaring recovery. Never run a job to clear an alarm.
+
+Both queues retain messages for 14 days. After an alarm or a deployment,
+check the following without changing game data.
 
 1. In the AWS Management Console, select Frankfurt (`eu-central-1`). Open
    CloudFormation, find the `rugbytest` sandbox and follow the nested
@@ -457,3 +505,38 @@ or the checkout lacks the dispatcher, run `vp config` and check that
 `git config core.hooksPath` returns `.vite-hooks/_`. Run
 `vp exec node scripts/update-handoff.mjs` to replay the current commit once. Repeating
 this command is safe. Preserve the hidden handoff-log comment when editing the RTF.
+
+### Conversation size and local drafts
+
+The project checks the current Codex conversation at prompt submission and at the
+end of a turn. These are decimal file sizes. WebStorm Air measures the replay
+separately and can hit its 128 MiB limit earlier or later. A large single turn can
+also cross a threshold between checks. Only you decide when to change conversations.
+
+| Saved conversation | Action                                              |
+| ------------------ | --------------------------------------------------- |
+| Below 100 MB       | No warning or draft                                 |
+| 100 MB             | Warn once about growth                              |
+| 200 MB             | Prepare a local handoff and share its path          |
+| 300 MB             | Recommend switching and keep refreshing the handoff |
+
+The monitor uses file metadata. It never reads transcript contents, sends data to
+a service or changes a chat. Each conversation has a separate Git-ignored folder
+under `.codex-handoffs.local/`. The highest applicable warning appears once.
+The end-of-turn hook refreshes the draft silently. If a threshold is crossed then,
+the next prompt or explicit check reports it.
+
+From 200 MB onward, `HANDOFF.md` combines the latest 25 project note bullets,
+working-tree counts and the conversation's `FOCUS.md` brief when available.
+Edit the brief for corrections. The generated draft is replaced on each check.
+Keep sensitive information out of both the brief and the project notes.
+To continue, open a fresh Codex chat in the same project and ask it to read the
+reported handoff path and verify the current working tree. The original stays intact.
+
+Codex requires project trust and a one-time review of the two commands in
+`.codex/hooks.json`. In the Codex CLI at the repository root, review the project
+and use `/hooks` to review the UserPromptSubmit and Stop hooks. Reopen the session
+if it predates the configuration. The project instructions also request
+`vp node scripts/check-conversation.mjs` inside the active Codex shell for clients
+without hooks. This prints the size, any new warning and the draft path when ready.
+An ordinary terminal without a Codex thread ID cannot identify the active chat.

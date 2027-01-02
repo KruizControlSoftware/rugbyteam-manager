@@ -1,8 +1,9 @@
-import { expect, test, vi } from "vite-plus/test";
+import { beforeEach, expect, test, vi } from "vite-plus/test";
 import { buildLeagueStandings } from "../shared/championship";
 import { handler } from "./handler";
 
 const queries = vi.hoisted(() => ({
+  profile: vi.fn(),
   home: vi.fn(),
   away: vi.fn(),
   league: vi.fn(),
@@ -12,6 +13,7 @@ const queries = vi.hoisted(() => ({
   archive: vi.fn(),
 }));
 const listDivisionBots = vi.hoisted(() => vi.fn());
+vi.mock("../shared/onboarding-store", () => ({ read: queries.profile }));
 vi.mock("aws-amplify", () => ({ Amplify: { configure: vi.fn() } }));
 vi.mock("@aws-amplify/backend/function/runtime", () => ({
   getAmplifyDataClientConfig: async () => ({}),
@@ -20,17 +22,6 @@ vi.mock("$amplify/env/get-manager-season-view", () => ({ env: {} }));
 vi.mock("aws-amplify/data", () => ({
   generateClient: () => ({
     models: {
-      ManagerProfile: {
-        get: async () => ({
-          data: {
-            id: "club",
-            owner: "owner",
-            division: 1,
-            previousDivision: 3,
-            previousDivisionSeasonMonth: "2026-12",
-          },
-        }),
-      },
       MatchSession: { get: queries.session },
       Match: {
         listMatchesBySeasonDivisionAndCompetition: queries.league,
@@ -45,10 +36,21 @@ vi.mock("aws-amplify/data", () => ({
   }),
 }));
 const event = {
-  identity: { sub: "owner" },
+  identity: { sub: "club" },
   arguments: { managerProfileId: "club", division: 1, seasonMonth: "2026-12" },
 };
+const stored = {
+  id: { S: "club" },
+  owner: { S: "club::login" },
+  division: { N: "1" },
+  previousDivision: { N: "3" },
+  previousDivisionSeasonMonth: { S: "2026-12" },
+};
+beforeEach(() => {
+  queries.profile.mockResolvedValue(stored);
+});
 test("an empty first season with paged fixtures uses a sort condition and a scalar archive partition", async () => {
+  queries.profile.mockResolvedValueOnce({ ...stored, owner: { S: "club" } });
   queries.home.mockResolvedValueOnce({ data: [], nextToken: "more" }).mockResolvedValueOnce({
     data: [
       {
@@ -74,9 +76,23 @@ test("an empty first season with paged fixtures uses a sort condition and a scal
   });
 });
 test("private season data requires the authenticated owner", async () => {
+  vi.clearAllMocks();
   await expect(handler({ ...event, identity: { sub: "different" } })).rejects.toThrow(
     "Not authorized",
   );
+  expect(queries.profile).not.toHaveBeenCalled();
+  for (const record of [
+    undefined,
+    { ...stored, id: { S: "other" } },
+    { ...stored, owner: { S: "club::" } },
+    { ...stored, owner: { S: "login" } },
+  ]) {
+    queries.profile.mockResolvedValueOnce(record);
+    await expect(handler(event)).rejects.toThrow("Not authorized");
+  }
+  for (const fn of [queries.archive, queries.standings, queries.home, queries.away]) {
+    expect(fn).not.toHaveBeenCalled();
+  }
 });
 
 test("a promoted team sees the previous division in the archive and no division on a cup match", async () => {

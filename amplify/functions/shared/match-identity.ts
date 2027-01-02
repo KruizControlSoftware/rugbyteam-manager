@@ -13,6 +13,4 @@ export function matchSubject(identity: unknown) {
   return identity.sub;
 }
 
-export function ownsTeam(subject: string, owner: unknown) {
-  return typeof owner === "string" && (owner === subject || owner.startsWith(subject + "::"));
-}
+export { isClubOwner as ownsTeam } from "./club-owner";

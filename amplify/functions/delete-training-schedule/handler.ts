@@ -9,6 +9,7 @@ import type { Schema } from "../../data/resource";
 import { listAllPages } from "../shared/list-all-pages";
 import { editTraining } from "../shared/training-edit";
 import { key, read, table, valueOf } from "../shared/onboarding-store";
+import { deleteFutureCopy } from "../shared/training-week";
 import type { TrainingManager } from "../shared/training-week";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
@@ -32,19 +33,7 @@ export async function prune(manager: TrainingManager, root: string) {
   );
   for (const copy of copies) {
     if (matches(copy.id)) {
-      changes.push({
-        Delete: {
-          TableName: table("TrainingSchedule"),
-          Key: key(copy.id),
-          ConditionExpression:
-            "managerProfileId = :club AND updatedAt = :version AND weekNumber > :week",
-          ExpressionAttributeValues: {
-            ":club": valueOf(manager.id),
-            ":version": valueOf(copy.updatedAt),
-            ":week": valueOf(manager.week),
-          },
-        },
-      });
+      changes.push(await deleteFutureCopy(manager, copy));
     }
   }
   for (const status of ["planned", "completed"] as const) {

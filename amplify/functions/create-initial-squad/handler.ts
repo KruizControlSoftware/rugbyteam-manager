@@ -1,4 +1,5 @@
 import { read } from "../shared/onboarding-store";
+import { isClubOwner } from "../shared/club-owner";
 import { conflict, establishClub, getDraft, saveDraft } from "./club-store";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
@@ -92,8 +93,10 @@ export async function handler(event: {
   // decided by the conditional reservation in the registration transaction.
   const existingProfile = await read("ManagerProfile", identity.sub, ["id", "owner"]);
   if (existingProfile) {
-    const owner = existingProfile.owner?.S;
-    if (owner !== identity.sub && !owner?.startsWith(identity.sub + "::")) {
+    if (
+      existingProfile.id?.S !== identity.sub ||
+      !isClubOwner(identity.sub, existingProfile.owner?.S)
+    ) {
       throw new Error("Unauthorized");
     }
     // Never let a stale club form continue into an avatar upload for another tab's club.

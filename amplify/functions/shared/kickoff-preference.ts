@@ -11,7 +11,13 @@ export const staleKickoff = "The kick-off preference was updated elsewhere. Plea
 export async function readKickoff(id: string) {
   const row = await read("ManagerProfile", id);
   const owner = row?.owner?.S;
-  if (!owner || !row.isSquadInitialized?.BOOL || row.deletionDate?.S || row.deletionStartedAt?.S) {
+  if (
+    row?.id?.S !== id ||
+    !owner ||
+    !row.isSquadInitialized?.BOOL ||
+    row.deletionDate?.S ||
+    row.deletionStartedAt?.S
+  ) {
     return;
   }
   const pending = row.pendingPreferredMatchTimeGmt?.S;

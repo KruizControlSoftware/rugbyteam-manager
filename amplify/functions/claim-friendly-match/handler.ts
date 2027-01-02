@@ -1,3 +1,4 @@
+import { ownedMatchProfile } from "../shared/match-owners";
 import { opponentReference, verifyOpponent } from "../shared/opponent-reference";
 import {
   FRIENDLY_LIMIT,
@@ -54,15 +55,6 @@ export const handler = (async (event: {
   arguments: Parameters<Handler>[0]["arguments"];
   identity?: unknown;
 }) => {
-  const identity = event.identity;
-  if (
-    !identity ||
-    typeof identity !== "object" ||
-    !("sub" in identity) ||
-    typeof identity.sub !== "string"
-  ) {
-    throw new Error("Unauthorized");
-  }
   const managerProfileId = String(event.arguments.managerProfileId ?? "");
   const action = String(event.arguments.action ?? "");
   const slot = event.arguments.slot;
@@ -72,18 +64,15 @@ export const handler = (async (event: {
     throw new Error("A valid weekly friendly-match slot and action are required.");
   }
 
-  const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
-    id: managerProfileId,
-  });
-  if (profileErrors?.length) {
-    throw new Error(profileErrors[0]?.message ?? "Could not load your team profile.");
-  }
-  if (
-    !profile ||
-    !(profile.owner === identity.sub || String(profile.owner ?? "").startsWith(`${identity.sub}::`))
-  ) {
-    throw new Error("Not authorized to claim a friendly match.");
-  }
+  const profile = await ownedMatchProfile(
+    event.identity,
+    managerProfileId,
+    () =>
+      client.models.ManagerProfile.get({
+        id: managerProfileId,
+      }),
+    "Not authorized to claim a friendly match.",
+  );
   if (
     profile.deletionStartedAt ||
     (action === "claim" && (profile.deletionDate || !profile.isSquadInitialized))
@@ -141,7 +130,7 @@ export const handler = (async (event: {
         initiatorFriendlyWeek: week,
       },
       {
-        owner: String(profile?.owner ?? ""),
+        owner: profile.owner,
         expected,
         changes,
         rankings:

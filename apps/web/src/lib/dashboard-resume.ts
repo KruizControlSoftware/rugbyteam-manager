@@ -1,4 +1,5 @@
 type Observer<T> = {
+  session?: { subscribe: (listener: (ready: boolean) => void) => () => void };
   read: () => Promise<T>;
   apply: (data: T) => void;
   failure: (error: unknown, retry: () => Promise<void>) => void;
@@ -10,6 +11,7 @@ export function createDashboardResume<T>() {
   let observer: Observer<T> | undefined;
   let writes = 0;
   let blocked = false;
+  let verified = true;
   let requested: "dashboard" | (() => void) | undefined;
   let generation = 0;
   let visit = 0;
@@ -24,7 +26,7 @@ export function createDashboardResume<T>() {
   }
 
   async function check(retry = false) {
-    if (!observer || document.hidden || writes || (blocked && !retry)) {
+    if (!observer || !verified || document.hidden || writes || (blocked && !retry)) {
       return;
     }
     if (typeof requested === "function") {
@@ -62,7 +64,7 @@ export function createDashboardResume<T>() {
   // Only the last writer can resume a queued read. Saving alone never queues one.
   function schedule() {
     invalidate();
-    if (requested && observer && !blocked && !writes && !document.hidden) {
+    if (requested && observer && verified && !blocked && !writes && !document.hidden) {
       timer = window.setTimeout(() => {
         timer = undefined;
         void check();
@@ -75,7 +77,7 @@ export function createDashboardResume<T>() {
   // retry must stop when the originating view or query has been replaced.
   function beginRead(active = () => true, retrying = false) {
     const started = visit;
-    return () => active() && (retrying || (started === visit && !document.hidden));
+    return () => active() && (retrying || (verified && started === visit && !document.hidden));
   }
 
   function leave() {
@@ -131,7 +133,17 @@ export function createDashboardResume<T>() {
 
   function watch(next: Observer<T>) {
     observer = next;
-    schedule();
+    // Keep a return queued during identity checks, including a failed check
+    // awaiting Retry. Invalidate older replies before they can queue a second
+    // recovery dialog. The save and recovery guards still apply after success.
+    const unsubscribe = next.session?.subscribe((ready) => {
+      verified = ready;
+      schedule();
+    });
+    if (!next.session) {
+      verified = true;
+      schedule();
+    }
     window.addEventListener("focus", resume);
     window.addEventListener("pageshow", resume);
     window.addEventListener("pagehide", leave);
@@ -140,6 +152,7 @@ export function createDashboardResume<T>() {
       // Replacing a loader baseline invalidates its response but carries the
       // request to the next observer. A different club gets a fresh instance.
       observer = undefined;
+      unsubscribe?.();
       invalidate();
       window.removeEventListener("focus", resume);
       window.removeEventListener("pageshow", resume);

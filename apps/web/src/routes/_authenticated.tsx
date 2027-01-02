@@ -1,5 +1,6 @@
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 import { getCurrentUser } from "aws-amplify/auth";
+import { ManagerSession } from "@/components/ManagerSession";
 import { requireAuthenticatedUser } from "@/lib/auth-guard";
 import { checkManagerStep } from "@/routes/-onboarding";
 
@@ -23,5 +24,14 @@ export const Route = createFileRoute("/_authenticated")({
     }
     return { user, ...step };
   },
-  component: Outlet,
+  component: AuthenticatedView,
 });
+
+function AuthenticatedView() {
+  const { user } = Route.useRouteContext();
+  return (
+    <ManagerSession key={user.userId} userId={user.userId}>
+      <Outlet />
+    </ManagerSession>
+  );
+}

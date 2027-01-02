@@ -1,3 +1,5 @@
+import { readOwnManager } from "../shared/manager-access";
+import { seasonProfileFields } from "../shared/lineup-fields";
 import { competitionStatus, entrants, gameSchema, latestResult } from "./status";
 import { applySeasonDraw, buildLeagueStandings } from "../shared/championship";
 import { TEAMS_PER_LEAGUE } from "@rugbyteam-manager/schemas";
@@ -17,49 +19,34 @@ export const handler = (async (event: {
   arguments: Parameters<SeasonHandler>[0]["arguments"];
   identity?: unknown;
 }) => {
-  const identity = event.identity;
-  if (
-    !identity ||
-    typeof identity !== "object" ||
-    !("sub" in identity) ||
-    typeof identity.sub !== "string"
-  ) {
-    throw new Error("Unauthorized");
-  }
   const { managerProfileId, seasonMonth, division, archiveSeasonMonth } = event.arguments;
-  const { data: profile, errors: profileErrors } = await client.models.ManagerProfile.get({
-    id: String(managerProfileId),
-  });
-  if (profileErrors?.length) {
-    throw new Error(profileErrors[0]?.message ?? "Could not load manager.");
-  }
-  if (
-    !profile ||
-    !(profile.owner === identity.sub || String(profile.owner ?? "").startsWith(`${identity.sub}::`))
-  ) {
-    throw new Error("Not authorized to view this manager's season.");
-  }
+  const { id, row } = await readOwnManager(
+    event.identity,
+    managerProfileId,
+    "Not authorized to view this manager's season.",
+    seasonProfileFields,
+  );
+  const currentDivision = Number(row.division?.N ?? 1);
   if (
     typeof seasonMonth !== "string" ||
     typeof division !== "number" ||
     !/^\d{4}-(0[1-9]|1[0-2])$/.test(seasonMonth) ||
-    division !== (profile.division ?? 1)
+    division !== currentDivision
   ) {
     throw new Error("Please reload to verify the current division.");
   }
   const { purpose } = event.arguments;
   const homeView = purpose === "home";
-  const archiveDivision = archiveSeasonMonth
-    ? profile.previousDivisionSeasonMonth === seasonMonth
-      ? Number(profile.previousDivision ?? profile.division ?? division)
-      : Number(profile.division ?? division)
-    : division;
+  const archiveDivision =
+    archiveSeasonMonth && row.previousDivisionSeasonMonth?.S === seasonMonth
+      ? Number(row.previousDivision?.N ?? currentDivision)
+      : currentDivision;
 
   const [home, away, standingRows, archiveRows] = await Promise.all([
     listAllPages(
       (nextToken) =>
         client.models.Match.listMatchesByHomeTeamAndDate({
-          homeTeamId: profile.id,
+          homeTeamId: id,
           matchDateGmt: { beginsWith: seasonMonth },
           nextToken,
         }),
@@ -68,7 +55,7 @@ export const handler = (async (event: {
     listAllPages(
       (nextToken) =>
         client.models.Match.listMatchesByAwayTeamAndDate({
-          awayTeamId: profile.id,
+          awayTeamId: id,
           matchDateGmt: { beginsWith: seasonMonth },
           nextToken,
         }),
@@ -99,8 +86,7 @@ export const handler = (async (event: {
   ]);
   const matches = [...home, ...away].filter(
     (match) =>
-      match.seasonMonth === seasonMonth &&
-      (match.homeTeamId === profile.id || match.awayTeamId === profile.id),
+      match.seasonMonth === seasonMonth && (match.homeTeamId === id || match.awayTeamId === id),
   );
 
   // A retired robot still belongs to the scored games. Its past opponents
@@ -152,7 +138,7 @@ export const handler = (async (event: {
   if (homeView || (purpose === "standings" && standings.length < TEAMS_PER_LEAGUE)) {
     const cupLevel = matches.find((m) => m.competitionType === "cup" && m.cupLevel)?.cupLevel;
     const own = homeView ? gameSchema.array().parse(matches) : [];
-    const challenge = latestResult(own, "challenge", profile.id);
+    const challenge = latestResult(own, "challenge", id);
     const [divisionRows, bracket, session] = await Promise.all([
       listAllPages(
         (nextToken) =>
@@ -231,14 +217,14 @@ export const handler = (async (event: {
       const delta = session?.data?.challengeHomeDelta;
       const movement =
         !session?.errors?.length && typeof delta === "number"
-          ? challenge?.homeTeamId === profile.id
+          ? challenge?.homeTeamId === id
             ? delta
             : -delta
           : null;
       status = competitionStatus(
         seasonMonth,
         division,
-        String(profile.id),
+        id,
         teams,
         league,
         cup,

@@ -25,18 +25,13 @@ export const dataFields = {
     "getMatchSession",
     "listMatchesBySeasonDivisionAndCompetition",
     "listMatchesByCupLevelAndSeason",
-    "getManagerProfile",
     "listArchivesByDivisionAndSeason",
     "listBotsBySeasonAndDivision",
     "listMatchesByAwayTeamAndDate",
     "listMatchesByHomeTeamAndDate",
     "listStandingsBySeasonAndDivision",
   ],
-  getTodayMatchState: [
-    "getManagerProfile",
-    "listMatchesByAwayTeamAndDate",
-    "listMatchesByHomeTeamAndDate",
-  ],
+  getTodayMatchState: ["listMatchesByAwayTeamAndDate", "listMatchesByHomeTeamAndDate"],
   getMatchMenuAvailability: [
     "getGlobalRanking",
     "getManagerProfile",
@@ -47,7 +42,6 @@ export const dataFields = {
   ],
   getOrderedGlobalRanking: ["getManagerProfile", "listGlobalRankingsByGlobalRankingPartition"],
   getManagerMatchHistory: [
-    "getManagerProfile",
     "listMatchHistoryByManagerAndDate",
     "listMatchesByAwayTeamAndDate",
     "listMatchesByHomeTeamAndDate",
@@ -65,7 +59,7 @@ export const dataFields = {
   ],
   claimDailyChallenge: matchClaim,
   claimFriendlyMatch: matchClaim,
-  submitMatchCommand: ["getManagerProfile", "getMatch", "updateMatchCommand"],
+  submitMatchCommand: ["getMatch", "updateMatchCommand"],
   getMatchSession: [
     "getManagerProfile",
     "getMatch",
@@ -104,7 +98,6 @@ export const dataFields = {
     "deleteMatchLiveEvent",
     "deleteMatchSession",
     "deleteMatchSimulation",
-    "deleteTrainingSchedule",
     "deleteWeeklyCycleRun",
     "getBotTeam",
     "getMatch",
@@ -112,7 +105,6 @@ export const dataFields = {
     "getMatchSession",
     "getMatchSimulation",
     "getSeasonArchive",
-    "getTrainingSchedule",
     "listArchivesByDivisionAndSeason",
     "listBotsBySeasonAndDivision",
     "listDailySettlementsByManagerAndStatus",
@@ -132,8 +124,6 @@ export const dataFields = {
     "listWeeklyCycleRunsByManagerAndStatus",
     "listWeeklyCycleRunsByStatusAndWeek",
     "updateDailySettlement",
-    "updateManagerProfile",
-    "updateTrainingSchedule",
     "updateWeeklyCycleRun",
   ],
   initializeFirstSeason: [
@@ -146,7 +136,6 @@ export const dataFields = {
     "listMatchesBySeasonAndCompetition",
     "listPlayersByManagerProfileId",
   ],
-  recordManagerHeartbeat: profileUpdate,
   simulateSingleMatch: [
     "createMatchHistory",
     "createMatchLiveEvent",
@@ -195,7 +184,6 @@ export const dataFields = {
     "getMatch",
     "getMatchSession",
     "getMatchSimulation",
-    "getProfileDeletionRun",
     "listDailySettlementsByManagerAndStatus",
     "listMatchCommandsByMatchAndTime",
     "listMatchHistoryByManagerAndDate",
@@ -210,8 +198,8 @@ export const dataFields = {
     "updateManagerProfile",
     "updateProfileDeletionRun",
   ],
-  scheduleProfileDeletion: profileUpdate,
-  cancelProfileDeletion: profileUpdate,
+  scheduleProfileDeletion: ["updateManagerProfile"],
+  cancelProfileDeletion: ["updateManagerProfile"],
   updateUserProfile: profileUpdate,
   deleteTrainingSchedule: [
     "listDailySettlementsByManagerAndStatus",
@@ -223,7 +211,6 @@ export const dataFields = {
     "deleteTrainingOption",
     "getManagerProfile",
     "getProfileDeletionRun",
-    "getTrainingOption",
     "updateTrainingOption",
   ],
   createTrainingSchedule: ["listTrainingSchedulesByManagerAndWeek"],
@@ -231,6 +218,42 @@ export const dataFields = {
 } as const;
 
 type FunctionName = keyof typeof dataFields;
+// Amplify numbers grants by their order in the schema. Removing a grant can
+// then move every subsequent inline policy to a different role during an
+// update, temporarily exceeding IAM's per-role limit. Keep the existing CDK
+// logical IDs attached to their functions. New functions get a name-based ID.
+const deployedPolicyIds: Partial<Record<FunctionName, string>> = {
+  createPlayer: "GraphqlAccessPolicy11EF5618C",
+  createInitialSquad: "GraphqlAccessPolicy2990D371F",
+  saveManagerLineup: "GraphqlAccessPolicy3BD16E2F4",
+  getManagerSeasonView: "GraphqlAccessPolicy4F8621382",
+  getTodayMatchState: "GraphqlAccessPolicy5A6E9D2F2",
+  getMatchMenuAvailability: "GraphqlAccessPolicy62259CAE8",
+  getOrderedGlobalRanking: "GraphqlAccessPolicy7D6F30896",
+  getManagerMatchHistory: "GraphqlAccessPolicy80DBA7F8D",
+  getFriendlyMatchOptions: "GraphqlAccessPolicy9985CE73C",
+  claimDailyChallenge: "GraphqlAccessPolicy10076BA543",
+  claimFriendlyMatch: "GraphqlAccessPolicy114D0C9041",
+  submitMatchCommand: "GraphqlAccessPolicy12AB7233AF",
+  getMatchSession: "GraphqlAccessPolicy13E8FC8136",
+  dailyNeglectDecay: "GraphqlAccessPolicy148EE967A3",
+  weeklyTrainingCycle: "GraphqlAccessPolicy15B7A602DD",
+  monthlySeasonRollover: "GraphqlAccessPolicy16765F31CC",
+  initializeFirstSeason: "GraphqlAccessPolicy17AAB787CC",
+  simulateSingleMatch: "GraphqlAccessPolicy1918E4C6AC",
+  dailyMatchDispatcher: "GraphqlAccessPolicy20F4074B94",
+  recomputeLeagueStandings: "GraphqlAccessPolicy21DCE81505",
+  weeklyCupDraw: "GraphqlAccessPolicy2257B17D5C",
+  deleteManagerProfile: "GraphqlAccessPolicy2335B71D75",
+  scheduleProfileDeletion: "GraphqlAccessPolicy2470CE992E",
+  cancelProfileDeletion: "GraphqlAccessPolicy25DEC1CBF4",
+  updateUserProfile: "GraphqlAccessPolicy268372D9A5",
+  deleteTrainingSchedule: "GraphqlAccessPolicy27A7307E50",
+  createTrainingOption: "GraphqlAccessPolicy2861135174",
+  createTrainingSchedule: "GraphqlAccessPolicy2929AD4B06",
+  updateTrainingParticipants: "GraphqlAccessPolicy301764015A",
+};
+
 function isDataFunction(name: string): name is FunctionName {
   return Object.hasOwn(dataFields, name);
 }
@@ -267,7 +290,7 @@ function fieldArn(api: IGraphqlApi, field: string) {
 // so an Amplify upgrade cannot silently restore API-wide access.
 export function restrictDataAccess(api: IGraphqlApi, functions: DataFunctions) {
   const stack = Stack.of(api);
-  const byRole = new Map<string, ReadonlyArray<string>>();
+  const byRole = new Map<string, FunctionName>();
   for (const name in dataFields) {
     if (!isDataFunction(name)) {
       continue;
@@ -280,7 +303,7 @@ export function restrictDataAccess(api: IGraphqlApi, functions: DataFunctions) {
     if (byRole.has(key)) {
       throw new Error("Unexpected shared execution role for " + name);
     }
-    byRole.set(key, dataFields[name]);
+    byRole.set(key, name);
   }
 
   for (const policy of stack.node.children) {
@@ -293,15 +316,16 @@ export function restrictDataAccess(api: IGraphqlApi, functions: DataFunctions) {
     }
     const [role] = z.array(z.unknown()).length(1).parse(stack.resolve(resource.roles));
     const key = JSON.stringify(role);
-    const fields = byRole.get(key);
-    if (!fields?.length) {
+    const name = byRole.get(key);
+    if (!name || !dataFields[name].length) {
       throw new Error("Missing field allowlist for " + policy.node.id);
     }
     byRole.delete(key);
     generatedGrant.parse(stack.resolve(resource.policyDocument));
+    resource.overrideLogicalId(deployedPolicyIds[name] ?? "GraphqlAccessPolicy" + name);
     resource.addPropertyOverride(
       "PolicyDocument.Statement.0.Resource",
-      fields.map((field) => fieldArn(api, field)),
+      dataFields[name].map((field) => fieldArn(api, field)),
     );
   }
   if (byRole.size) {

@@ -1,5 +1,4 @@
 import type { ClubIdentity } from "./manager-data";
-import { z } from "zod";
 import {
   draftConflict,
   draftColumn,
@@ -9,17 +8,12 @@ import {
   publishedDraft,
 } from "@rugbyteam-manager/schemas/dashboard-drafts";
 import type { DashboardField, DraftColumn } from "@rugbyteam-manager/schemas/dashboard-drafts";
-import { readDraft, saveDraft } from "./onboarding-draft";
+import { draftStorage } from "./dashboard-draft-storage";
+import type { PendingDraft } from "./dashboard-draft-storage";
 import { lineupDifferences } from "./lineup-differences";
 import { loadAmplifyDataClient } from "./load-amplify-data-client";
 import { assertServiceResult, clubScope } from "./manager-data";
 import type { Schema } from "../../../../amplify/data/resource";
-
-const pendingSchema = z.strictObject({
-  previous: z.string().nullable(),
-  sending: z.string().nullable(),
-  next: z.string(),
-});
 
 export type DashboardDrafts = Partial<Record<DraftColumn, string | null>>;
 
@@ -128,16 +122,20 @@ export function dashboardEditor(
   base: string,
   remote: string | null,
 ) {
-  const key = clubScope(club) + "dashboard:" + field;
-  // Two tabs may share localStorage. Keep a tab's own interrupted write through
-  // a reload even if another tab edits the same field and finishes first.
-  const pendingCopy = () =>
-    readDraft(key, pendingSchema, "sessionStorage") ?? readDraft(key, pendingSchema);
-  const cached = pendingCopy();
-  const resume =
-    cached &&
-    (cached.previous === remote || (remote !== null && cached.sending === remote)) &&
-    usable(field, cached.next, base, saved) !== undefined;
+  const storage = draftStorage(clubScope(club) + "dashboard:" + field);
+  const copies = storage.list();
+  let outstanding = copies.filter(({ next }) => {
+    const data = parseCopy(field, next);
+    return data && data.revision !== parseCopy(field, remote)?.revision;
+  });
+  const cached = outstanding.length === 1 ? outstanding[0] : undefined;
+  function canResume(copy: PendingDraft) {
+    return (
+      (copy.previous === remote || (remote !== null && copy.sending === remote)) &&
+      usable(field, copy.next, base, saved) !== undefined
+    );
+  }
+  const resume = cached && !cached.paused && canResume(cached);
   let latest = resume ? cached.next : remote;
   let sending =
     resume && cached.previous === remote && usable(field, cached.sending, base, saved) !== undefined
@@ -149,60 +147,70 @@ export function dashboardEditor(
   // Draft sync outlives the initiating panel. Notify the current editor on
   // completion and keep automatic sync paused across remounts until Retry.
   let blocked = false;
+  let durable = Boolean(resume && storage.get(cached.next));
+  let paused = false;
+  const superseded = new Set<string>();
   const listeners = new Set<() => void>();
   function notify() {
     for (const listener of listeners) {
       listener();
     }
   }
-  // A competing edit is for review only. Never put it in the upload queue
-  // until the user has seen the current version and explicitly chosen it.
-  function compareOfflineCopy(): DraftReview | undefined {
-    if (!cached || resume) {
-      return;
-    }
-    const copy = parseCopy(field, cached.next);
-    if (!copy || !("value" in copy)) {
-      return;
-    }
-    const current = value ?? saved;
-    if (copy.value === current || copy.revision === parseCopy(field, remote)?.revision) {
-      return;
-    }
-    if (field === "lineup" && !lineupDifferences(current, copy.value).length) {
-      return;
-    }
-    return {
-      current,
-      offline: copy.value,
-      compatible: sameRoster(field, saved, copy.value),
-    };
-  }
-  let review = compareOfflineCopy();
-  function cache(replacing: string | null) {
-    const copy = { previous: remote, sending, next: latest };
-    saveDraft(key, copy, "sessionStorage");
-    const shared = readDraft(key, pendingSchema);
-    if (!shared || shared.next === replacing || !readDraft(key, pendingSchema, "sessionStorage")) {
-      saveDraft(key, copy);
+  // Compare competing edits one at a time. Leave all candidates intact until
+  // the last choice so a crash halfway through cannot silently choose a winner.
+  let selected: string | undefined;
+  let index = 0;
+  function compareOfflineCopies(): DraftReview | undefined {
+    const current = selected ?? value ?? saved;
+    for (; index < outstanding.length; index++) {
+      const candidate = outstanding[index];
+      const copy = parseCopy(field, candidate.next);
+      if (!copy || copy.revision === parseCopy(field, remote)?.revision) {
+        continue;
+      }
+      // An interrupted discard can only be offered against its original draft.
+      const offline = "value" in copy ? copy.value : canResume(candidate) ? saved : undefined;
+      if (
+        offline === undefined ||
+        offline === current ||
+        (field === "lineup" && !lineupDifferences(current, offline).length)
+      ) {
+        continue;
+      }
+      return { current, offline, compatible: sameRoster(field, saved, offline) };
     }
   }
-  function removeIfOwned(raw: string | null) {
-    for (const storage of ["sessionStorage", "localStorage"] as const) {
-      if (readDraft(key, pendingSchema, storage)?.next === raw) {
-        saveDraft(key, null, storage);
+  let review = resume ? undefined : compareOfflineCopies();
+  function clearSuperseded() {
+    for (const raw of superseded) {
+      storage.remove(raw);
+    }
+    superseded.clear();
+  }
+  function cache() {
+    if (latest !== null) {
+      durable = storage.put({ previous: remote, sending, next: latest, paused });
+      if (durable) {
+        clearSuperseded();
       }
     }
   }
-  function stage(next: string, replacing: string | null) {
+  function stage(next: string) {
     if (review || (!ignored && value === next)) {
       return;
     }
+    const replacing = latest !== remote ? latest : null;
     const revision = crypto.getRandomValues(new Uint32Array(4)).join("-");
     latest = JSON.stringify(next === saved ? { revision } : { revision, base, value: next });
     ignored = false;
     value = next;
-    cache(replacing);
+    paused = false;
+    // A duplicated tab can inherit another live editor's pending revision.
+    // Only collapse consecutive keystrokes created by this editor.
+    if (replacing && durable && replacing !== cached?.next) {
+      superseded.add(replacing);
+    }
+    cache();
   }
   async function drain() {
     while (remote !== latest && latest !== null) {
@@ -210,16 +218,20 @@ export function dashboardEditor(
       // sending a subsequent edit based on it.
       sending ??= latest;
       const request = sending;
-      // Another tab can have staged a newer edit in shared browser storage.
-      // Only a user edit may replace that copy, never an older background flush.
-      if (pendingCopy()?.next === latest) {
-        cache(latest);
+      // A review in another tab may already have resolved this exact copy.
+      if (durable) {
+        const stored = storage.get(latest);
+        if (!stored || (stored.paused && !paused)) {
+          throw new Error(draftConflict);
+        }
       }
+      cache();
       await write(club, field, remote, request);
       remote = request;
       sending = null;
+      storage.remove(request);
       if (latest === request) {
-        removeIfOwned(request);
+        clearSuperseded();
       }
     }
   }
@@ -240,9 +252,19 @@ export function dashboardEditor(
     changed: () => ignored || (value ?? saved) !== saved,
     ignored: () => ignored,
     pending: () => remote !== latest,
+    atRisk: () => remote !== latest && !durable,
     blocked: () => blocked,
-    setBlocked(paused: boolean) {
-      blocked = paused;
+    setBlocked(block: boolean) {
+      blocked = block;
+      // Another tab must not treat a known failure as a new, unsent edit.
+      if (block && latest !== null && latest !== remote) {
+        const stored = storage.get(latest);
+        if (durable && (!stored || stored.paused)) {
+          return;
+        }
+        paused = true;
+        cache();
+      }
     },
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -253,28 +275,50 @@ export function dashboardEditor(
     acknowledged,
     review: () => review,
     resolve(choice: DraftChoice) {
-      if (!review || !cached || (choice === "offline" && !review.compatible)) {
+      if (!review || (choice === "offline" && !review.compatible)) {
         return;
       }
-      if (pendingCopy()?.next !== cached.next) {
+      const stored = storage.list();
+      if (
+        stored.some(({ next }) => !copies.some((copy) => copy.next === next)) ||
+        outstanding.some(({ next }) => !stored.some((copy) => copy.next === next))
+      ) {
         throw new Error(draftConflict);
       }
-      const { offline } = review;
-      review = undefined;
-      if (choice === "current") {
-        removeIfOwned(cached.next);
-      } else {
-        // Stage a fresh draft against the version just reviewed. A further
-        // change on another device must still fail the conditional write.
-        stage(offline, cached.next);
+      if (choice === "offline") {
+        selected = review.offline;
+      }
+      index++;
+      review = compareOfflineCopies();
+      if (!review) {
+        for (const copy of outstanding) {
+          superseded.add(copy.next);
+        }
+        if (selected !== undefined) {
+          stage(selected);
+        }
+        if (!this.pending()) {
+          clearSuperseded();
+        }
+        outstanding = [];
       }
     },
     prune() {
-      if (cached && !review && (!resume || cached.next === remote)) {
-        removeIfOwned(cached.next);
+      for (const copy of copies) {
+        if (superseded.has(copy.next)) {
+          continue;
+        }
+        if (!outstanding.includes(copy) || (!review && !resume)) {
+          storage.remove(copy.next);
+        } else {
+          storage.migrate(copy);
+          if (resume && latest === copy.next) {
+            durable ||= Boolean(storage.get(copy.next));
+          }
+        }
       }
     },
-    stage: (next: string) => stage(next, latest),
+    stage,
     discard() {
       this.stage(saved);
     },
@@ -292,8 +336,8 @@ export function dashboardEditor(
         throw new Error(draftConflict);
       }
       // The final mutation consumed this version. Never clear another tab's cache.
-      removeIfOwned(remote);
       if (remote) {
+        storage.remove(remote);
         remote = publishedDraft(field, remote);
       }
       latest = remote;
@@ -323,11 +367,14 @@ export function dashboardEditor(
       latest = remote;
       value = usable(field, remote, base, saved);
       ignored = value === undefined;
-      if (review && cached) {
-        review = compareOfflineCopy();
-        if (!review) {
-          removeIfOwned(cached.next);
-        }
+      if (review) {
+        selected = undefined;
+        index = 0;
+        outstanding = outstanding.filter(
+          ({ next }) => parseCopy(field, next)?.revision !== parseCopy(field, remote)?.revision,
+        );
+        review = compareOfflineCopies();
+        this.prune();
       }
       return true;
     },

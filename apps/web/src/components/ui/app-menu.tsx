@@ -48,7 +48,7 @@ export function AppMenu({
               setOpen(false);
             }
           }}
-          className="z-[70] max-h-[var(--radix-dropdown-menu-content-available-height)] w-max max-w-[calc(100vw-1rem)] min-w-40 overflow-y-auto rounded-lg border border-slate-700 bg-slate-900 p-1.5 text-slate-100 shadow-xl"
+          className="z-[70] max-h-[var(--radix-dropdown-menu-content-available-height)] w-max max-w-[calc(100vw-1rem)] min-w-[min(10rem,calc(100vw-1rem))] overflow-y-auto rounded-lg border border-slate-700 bg-slate-900 p-1.5 text-slate-100 shadow-xl"
         >
           {children}
         </DropdownMenu.Content>
@@ -98,7 +98,7 @@ export function AppMenuItem({ children, hint }: { children: ReactElement; hint?:
 }
 
 const choiceStyle =
-  "flex min-h-9 cursor-pointer items-center gap-2 rounded-md px-2 text-sm outline-none select-none data-[highlighted]:bg-sky-800";
+  "flex min-h-9 cursor-pointer items-center gap-2 rounded-md px-2 text-sm wrap-anywhere outline-none select-none data-[highlighted]:bg-sky-800";
 
 export function AppMenuCheckboxItem({
   label,

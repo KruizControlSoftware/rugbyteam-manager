@@ -186,12 +186,21 @@ test("incomplete or looping pages stop before any writes", async () => {
   expect(api.write).not.toHaveBeenCalled();
 });
 test("malformed or mismatched owners never become login lookups", async () => {
-  api.read.mockResolvedValueOnce({ ...profile(), owner: valueOf(other) });
-  await expect(handler()).rejects.toThrow("Retry");
+  for (const owner of [other, club + "::", club + ":: ", club + "::manager::extra"]) {
+    api.read.mockResolvedValueOnce({ ...profile(), owner: valueOf(owner) });
+    await expect(handler()).rejects.toThrow("Retry");
+  }
   api.scan.mockReturnValue([reservation("invalid@example.test")]);
   await expect(handler()).rejects.toThrow("Retry");
   expect(api.get).not.toHaveBeenCalled();
   expect(api.write).not.toHaveBeenCalled();
+});
+test("a plain subject is preserved in the conditional absence marker", async () => {
+  api.read.mockResolvedValueOnce({ ...profile(), owner: valueOf(club) });
+  await handler();
+  expect(api.write.mock.calls[0][0].input.ExpressionAttributeValues?.[":owner"]).toEqual(
+    valueOf(club),
+  );
 });
 test("a removed club, irreversible claim and support deferral are left alone", async () => {
   api.read

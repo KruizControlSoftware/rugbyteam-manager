@@ -44,7 +44,7 @@ vi.mock("aws-amplify/data", () => ({
         get: async ({ id }: { id: string }) => ({
           data: {
             id,
-            owner: id + "::name",
+            owner: "name",
             alias: "Old" + id,
             teamName: "Original Team",
             avatarUpdateLeaseToken: mock.leases.get(id),
@@ -70,6 +70,7 @@ vi.mock("aws-amplify/data", () => ({
 }));
 
 const claims = new Map<string, string>();
+const existingProfiles = new Set<string>();
 function canceled(codes: Array<string>) {
   return Object.assign(new Error("Transaction cancelled"), {
     name: "TransactionCanceledException",
@@ -78,7 +79,13 @@ function canceled(codes: Array<string>) {
 }
 
 beforeEach(() => {
-  mock.read.mockReset().mockResolvedValue({});
+  existingProfiles.clear();
+  mock.read.mockReset().mockImplementation(async (command) => {
+    const id = command.input.Key?.id.S;
+    return id && existingProfiles.has(id)
+      ? { Item: { id: { S: id }, owner: { S: id + "::name" } } }
+      : {};
+  });
   mock.leases.clear();
   claims.clear();
   mock.upload.mockReset();
@@ -145,6 +152,7 @@ function create(id: string, alias: string) {
   });
 }
 function rename(id: string, alias: string, expectedAlias = "Old" + id, avatarKey?: string) {
+  existingProfiles.add(id);
   return update({
     identity: { sub: id },
     arguments: {
@@ -175,9 +183,9 @@ test.each(["two registrations", "two renames", "registration and rename"])(
     ]);
     const winner = claims.get("new_manager");
     const subjects = mock.read.mock.calls.map(([command]) => command.input.Key?.id.S);
-    expect(subjects).toEqual(
-      [firstEdits ? null : "one", secondEdits ? null : "two"].filter(Boolean),
-    );
+    // Registration checks absence once. Rename rechecks the owner after acquiring the lease.
+    expect(subjects.filter((id) => id === "one")).toHaveLength(firstEdits ? 2 : 1);
+    expect(subjects.filter((id) => id === "two")).toHaveLength(secondEdits ? 2 : 1);
     expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
     expect(results.find((result) => result.status === "rejected")?.reason).toMatchObject({
       message: aliasTaken,

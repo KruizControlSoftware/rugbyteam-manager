@@ -9,6 +9,7 @@ import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import type { Schema } from "../../data/resource";
 import { readPublishedLineup } from "../shared/lineup-snapshot";
 import { listAllPages } from "../shared/list-all-pages";
+import { matchSubject, ownsTeam } from "../shared/match-identity";
 import {
   commit,
   guardDeletion,
@@ -67,20 +68,13 @@ export async function handler(event: {
     | Parameters<Schema["getManagerLineup"]["functionHandler"]>[0]["arguments"]
     | Parameters<Schema["saveManagerLineup"]["functionHandler"]>[0]["arguments"];
 }) {
-  const identity = event.identity;
-  if (
-    !identity ||
-    typeof identity !== "object" ||
-    !("sub" in identity) ||
-    typeof identity.sub !== "string" ||
-    !identity.sub
-  ) {
-    throw new Error("Unauthorized");
-  }
+  const sub = matchSubject(event.identity);
   const id = z.string().min(1).parse(event.arguments.managerProfileId);
+  if (sub !== id) {
+    throw new Error("Not authorized to access this lineup.");
+  }
   const profile = await read("ManagerProfile", id);
-  const owner = profile?.owner?.S;
-  if (!owner || !(owner === identity.sub || owner.startsWith(identity.sub + "::"))) {
+  if (profile?.id?.S !== id || !ownsTeam(id, profile.owner?.S)) {
     throw new Error("Not authorized to access this lineup.");
   }
   const readLineup = () =>
@@ -95,7 +89,7 @@ export async function handler(event: {
             ),
           "Could not load the complete squad. Please reload.",
         ),
-      owner,
+      sub,
     );
   if (event.fieldName === "getManagerLineup") {
     const { players, revision, draft } = await readLineup();
@@ -167,7 +161,7 @@ export async function handler(event: {
           : "lineupRevision = :version"),
       ExpressionAttributeNames: { "#owner": "owner" },
       ExpressionAttributeValues: {
-        ":owner": valueOf(owner),
+        ":owner": valueOf(snapshot.owner),
         ":yes": valueOf(true),
         ":nullType": valueOf("NULL"),
         ":version": valueOf(version),
@@ -200,6 +194,10 @@ export async function handler(event: {
           },
     ];
     for (const { playerId, lineupSlot, previousSlot } of assignments) {
+      const playerOwner = snapshot.playerOwners.get(playerId);
+      if (!playerOwner) {
+        throw new Error(conflict);
+      }
       const expected = verifyOnly ? lineupSlot : previousSlot;
       const check = {
         TableName: table("Player"),
@@ -212,7 +210,7 @@ export async function handler(event: {
         ExpressionAttributeNames: { "#owner": "owner", "#status": "status" },
         ExpressionAttributeValues: {
           ":club": valueOf(id),
-          ":owner": valueOf(owner),
+          ":owner": valueOf(playerOwner),
           ":active": valueOf("active"),
           ":expected": valueOf(expected ?? "NULL"),
         },

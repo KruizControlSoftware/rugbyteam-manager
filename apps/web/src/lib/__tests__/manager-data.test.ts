@@ -145,6 +145,8 @@ test("only the retired manager's local and tab data are removed and late reads p
     [
       "dashboard:teamName",
       "dashboard:lineup",
+      "dashboard:teamName:123-456",
+      "dashboard:lineup:456-789",
       "squad",
       "chemistry",
       "season-view:v3:today",

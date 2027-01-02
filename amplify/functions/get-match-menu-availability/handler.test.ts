@@ -8,7 +8,8 @@ import { handler as options } from "../get-friendly-match-options/handler";
 import { handler as claim } from "../claim-friendly-match/handler";
 import { blocksAdHocMatch, fixtureDateRange } from "../shared/list-live-match-participants";
 
-const { client, start, commit, together } = vi.hoisted(() => ({
+const { client, start, commit, together, owners } = vi.hoisted(() => ({
+  owners: vi.fn<typeof readTogether>(),
   together: vi.fn<typeof readTogether>(),
   start: vi.fn(),
   commit: vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>(),
@@ -39,7 +40,12 @@ vi.mock("$amplify/env/get-friendly-match-options", () => ({ env: {} }));
 vi.mock("$amplify/env/claim-friendly-match", () => ({
   env: { MATCH_SIMULATOR_STATE_MACHINE_ARN: "test" },
 }));
-vi.mock(import("../shared/read-together"), () => ({ readTogether: together }));
+vi.mock(import("../shared/read-together"), () => ({
+  readTogether: (items) =>
+    items[0]?.model === "ManagerProfile" && items[0].fields.join(",") === "id,owner"
+      ? owners(items)
+      : together(items),
+}));
 vi.mock(import("../shared/onboarding-store"), async (original) => ({
   ...(await original()),
   commit,
@@ -62,7 +68,7 @@ const {
   listMatchesByAwayTeamAndDate: away,
   listMatchesByStatusAndDate: statusQuery,
 } = Match;
-const own = { id: "own", teamName: "Home", owner: "manager", isSquadInitialized: true };
+const own = { id: "own", teamName: "Home", owner: "own", isSquadInitialized: true };
 const other = { id: "other", teamName: "Visitors", isSquadInitialized: true };
 const ranks = [
   { teamId: "own", ranking: 3 },
@@ -86,7 +92,7 @@ function weeklyProfile(claims: unknown, week: unknown = "2026-12-28") {
         : other,
   }));
 }
-const event = { identity: { sub: "manager" }, arguments: { managerProfileId: "own" } };
+const event = { identity: { sub: "own" }, arguments: { managerProfileId: "own" } };
 const menu = () => handler(event);
 const opponents = (mode = "friendly") =>
   options({ ...event, arguments: { ...event.arguments, mode } });
@@ -135,6 +141,9 @@ beforeEach(() => {
   ManagerProfile.listManagersBySquadState.mockResolvedValue({ data: [own, other] });
   GlobalRanking.get.mockResolvedValue({ data: ranks[0] });
   Player.listPlayersByManagerProfileId.mockResolvedValue({ data: [] });
+  owners.mockImplementation(async (items) =>
+    items.map(({ id }) => ({ id: { S: id }, owner: { S: id + "::username" } })),
+  );
   together.mockImplementation(async ([club, ...players]) => [
     {
       id: { S: club.id },
@@ -144,7 +153,7 @@ beforeEach(() => {
     },
     ...players.map(({ id }) => ({
       id: { S: id },
-      owner: { S: club.id },
+      owner: { S: club.id + "::name" },
       managerProfileId: { S: club.id },
       status: { S: id === "academy" ? "youth" : "active" },
     })),
@@ -304,14 +313,14 @@ test("only club names and ranks are shared between page reads, never exclusions,
   ManagerProfile.get.mockResolvedValueOnce({
     data: {
       ...other,
-      owner: "second",
+      owner: "other",
       friendlyMatchGmtWeek: "2026-12-28",
       friendlyMatchClaimsJson: JSON.stringify([{ ...played, opponentTeamId: "unrelated" }]),
     },
   });
   await expect(
     options({
-      identity: { sub: "second" },
+      identity: { sub: "other" },
       arguments: { managerProfileId: other.id, mode: "friendly", reuseDirectory: true },
     }),
   ).resolves.toEqual({
@@ -324,7 +333,7 @@ test("only club names and ranks are shared between page reads, never exclusions,
   expect(directoryIndex).toHaveBeenCalledTimes(1);
   await expect(
     options({
-      identity: { sub: "second" },
+      identity: { sub: "other" },
       arguments: { ...event.arguments, mode: "friendly", reuseDirectory: true },
     }),
   ).rejects.toThrow("Not authorized");
@@ -1074,7 +1083,7 @@ test("preview and claim share the ordered public lineup but handle a failed read
       ? { data: [player] }
       : {
           data: [
-            { ...player, id: "second", name: "Hooker", templatePosition: 2, handling: 100 },
+            { ...player, id: "other", name: "Hooker", templatePosition: 2, handling: 100 },
             { ...player, id: "academy", status: "youth", lineupSlot: 3 },
           ],
           nextToken: "second-page",
@@ -1151,14 +1160,14 @@ test("a mixed index cannot change the matching preview or expose private fields"
   together.mockResolvedValue([
     {
       id: { S: other.id },
-      owner: { S: "owner" },
+      owner: { S: "other::name" },
       isSquadInitialized: { BOOL: true },
       playersRolledCount: { N: "15" },
       lineupRevision: { N: "9" },
     },
     ...members.map(({ id }, index) => ({
       id: { S: id },
-      owner: { S: "owner" },
+      owner: { S: index % 2 ? "other" : "other::name" },
       managerProfileId: { S: other.id },
       status: { S: "active" },
       lineupSlot: { N: String(15 - index) },
@@ -1344,4 +1353,13 @@ test("a repeated challenge page token does not loop or expose a partial list", a
   sundayRanking(8, [7]);
   rankings.mockResolvedValue({ data: [], nextToken: "loop" });
   await expect(opponents("challenge")).rejects.toThrow("repeated continuation token");
+});
+
+test("menu and preview verify the stored identity before loading opponents", async () => {
+  owners.mockResolvedValue([{ id: { S: own.id }, owner: { S: "other::own" } }]);
+  await expect(menu()).rejects.toThrow("verify");
+  await expect(preview()).rejects.toThrow("verify");
+  expect(rankings).not.toHaveBeenCalled();
+  expect(together).not.toHaveBeenCalled();
+  expect(history).not.toHaveBeenCalled();
 });

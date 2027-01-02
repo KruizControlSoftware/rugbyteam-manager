@@ -215,8 +215,43 @@
   box-shadow: inset 0 2px 4px #02061766;
 }
 
+.training-players {
+  container: training-players / inline-size;
+}
+
 .training-player-list {
+  container: training-list / inline-size;
   --position-width: max-content;
+}
+
+.training-player-actions button {
+  min-width: 0;
+  min-height: 2.25rem;
+  height: auto;
+  padding-inline: min(1rem, 3cqi);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.training-player:has(:focus-visible) {
+  outline: 2px solid var(--color-sky-300);
+  outline-offset: -2px;
+}
+
+.training-player [data-player-preview-exclude]:focus-visible {
+  outline: 2px solid currentColor;
+}
+
+/* Leave room for enlarged age and Quality descriptions on either side of the row.
+   The tooltip is portalled outside the dialog. Keep the chosen text size. */
+@media (width < 30rem) or (height < 32rem) {
+  body:has(.training-players) {
+    & [data-side][data-slot="tooltip-content"]:has(> .font-tooltip-description) {
+      padding: 0.16rem min(0.75rem, 2.5vw);
+      line-height: 0.9rem;
+      text-wrap: wrap;
+    }
+  }
 }
 
 .training-player {
@@ -252,4 +287,97 @@
 [data-short-positions] .training-code {
   position: static;
   visibility: visible;
+}
+
+/* Use the space left by the dialog padding and scrollbar at the current text size. */
+@container training-list (width < 25rem) {
+  .training-player {
+    grid-template-columns: 1rem minmax(0, 1fr) max-content;
+    row-gap: 0.125rem;
+  }
+
+  .training-identity {
+    grid-column: 2 / -1;
+    align-items: center;
+  }
+
+  .training-rating {
+    grid-column: 2;
+  }
+}
+
+@container training-list (width < 15rem) {
+  .training-player {
+    padding-inline: 0.25rem;
+    column-gap: 0.25rem;
+  }
+
+  .training-identity {
+    grid-template-columns: 3ch minmax(0, 1fr);
+  }
+
+  .training-identity > :first-child {
+    grid-column: 1 / -1;
+  }
+
+  .training-rating {
+    grid-column: 1 / 3;
+    max-width: 100%;
+  }
+
+  .training-rating svg {
+    max-width: 100%;
+  }
+}
+
+/* Use one scroll region when there isn't space for both filters and rows. */
+@media (height < 32rem) {
+  .training-player-list {
+    flex: none;
+    overflow: visible;
+  }
+}
+
+@container training-players (width < 17rem) {
+  .training-player-list {
+    flex: none;
+    overflow: visible;
+  }
+
+  /* Keep the triggers alongside each other so neither menu covers the other trigger. */
+  .training-player-filters {
+    column-gap: 0.125rem;
+  }
+
+  .training-player-filters button {
+    flex-direction: column;
+    justify-content: center;
+    gap: 0.125rem;
+    min-height: 2.5rem;
+    height: auto;
+    padding: 0.25rem 0.125rem;
+  }
+
+  .training-player-filters button span {
+    max-width: 100%;
+    white-space: normal;
+    text-align: center;
+  }
+
+  .training-player-actions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .training-player-actions > button {
+    grid-column: 1;
+  }
+
+  .training-player-actions > div {
+    justify-self: stretch;
+  }
+
+  .training-player-actions > div button {
+    flex: 1;
+    padding-inline: 0.25rem;
+  }
 }

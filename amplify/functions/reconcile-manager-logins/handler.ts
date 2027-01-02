@@ -7,6 +7,7 @@ import { db, key, read, scan, table, valueOf } from "../shared/onboarding-store"
 import type { Row } from "../shared/onboarding-store";
 import { missingLogin, orphanDeletionDate } from "../shared/missing-login";
 import { aliasScanFields, managerIdentityFields } from "./fields";
+import { isClubOwner } from "../shared/club-owner";
 
 const cognito = new CognitoIdentityProviderClient({});
 
@@ -58,8 +59,7 @@ async function reconcile(pool: string, id: string) {
   const revision = Number(profile.deletionRevision?.N ?? 0);
   if (
     profile.id?.S !== id ||
-    !owner ||
-    owner.split("::")[0] !== id ||
+    !isClubOwner(id, owner) ||
     !createdAt ||
     profile.managerProfilePartition?.S !== "GLOBAL" ||
     !Number.isInteger(revision) ||

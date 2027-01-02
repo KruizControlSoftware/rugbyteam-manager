@@ -1,3 +1,4 @@
+import { ownedMatchProfile } from "../shared/match-owners";
 import { opponentOption, verifyOpponent } from "../shared/opponent-reference";
 import { friendlyAllowance, INVALID_FRIENDLY_SLOTS } from "../shared/friendly-allowance";
 import { hasBlockingFixture, readOpponentLineup } from "../shared/match-availability";
@@ -26,29 +27,26 @@ async function teamDetails(teamId: string, now: Date) {
   return { lineup, previousResults };
 }
 
-async function assertOwnProfile(managerProfileId: string, ownerSub: string) {
-  const { data: profile, errors } = await client.models.ManagerProfile.get(
-    { id: managerProfileId },
-    {
-      selectionSet: [
-        "owner",
-        "isSquadInitialized",
-        "deletionDate",
-        "deletionStartedAt",
-        "friendlyMatchGmtWeek",
-        "friendlyMatchClaimsJson",
-      ],
-    },
+async function assertOwnProfile(managerProfileId: string, identity: unknown) {
+  const profile = await ownedMatchProfile(
+    identity,
+    managerProfileId,
+    () =>
+      client.models.ManagerProfile.get(
+        { id: managerProfileId },
+        {
+          selectionSet: [
+            "id",
+            "isSquadInitialized",
+            "deletionDate",
+            "deletionStartedAt",
+            "friendlyMatchGmtWeek",
+            "friendlyMatchClaimsJson",
+          ],
+        },
+      ),
+    "Not authorized to inspect friendly match options.",
   );
-  if (errors?.length) {
-    throw new Error(errors[0]?.message ?? "Could not load your team profile.");
-  }
-  if (
-    !profile ||
-    !(profile.owner === ownerSub || String(profile.owner ?? "").startsWith(`${ownerSub}::`))
-  ) {
-    throw new Error("Not authorized to inspect friendly match options.");
-  }
   return profile;
 }
 
@@ -57,16 +55,6 @@ export const handler = (async (event: {
   arguments: Parameters<Handler>[0]["arguments"];
   identity?: unknown;
 }) => {
-  const identity = event.identity;
-  if (
-    !identity ||
-    typeof identity !== "object" ||
-    !("sub" in identity) ||
-    typeof identity.sub !== "string" ||
-    !identity.sub
-  ) {
-    throw new Error("Unauthorized");
-  }
   const managerProfileId = String(event.arguments.managerProfileId ?? "");
   const mode = event.arguments.mode;
   if (!managerProfileId) {
@@ -75,7 +63,7 @@ export const handler = (async (event: {
   if (mode !== "friendly" && mode !== "challenge") {
     throw new Error("A valid match opponent mode is required.");
   }
-  const profile = await assertOwnProfile(managerProfileId, identity.sub);
+  const profile = await assertOwnProfile(managerProfileId, event.identity);
   const now = new Date();
   if (
     !profile.isSquadInitialized ||

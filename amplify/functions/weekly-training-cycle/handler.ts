@@ -11,16 +11,19 @@ import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { env } from "$amplify/env/weekly-training-cycle";
 import { applyDuePreferredMatchTime } from "../shared/apply-due-preferred-match-time";
 import { readKickoff } from "../shared/kickoff-preference";
+import { checkedOwner } from "../shared/training-ownership";
 import { listAllPages, listPages } from "../shared/list-all-pages";
 import { commit, guardDeletion, key, read, table, valueOf } from "../shared/onboarding-store";
 import {
   bookingCheck,
   changeWeek,
   checkBooking,
+  deleteFutureCopy,
   loadWeek,
   putBooking,
   trainingManager,
 } from "../shared/training-week";
+import type { TrainingManager } from "../shared/training-week";
 import type { Schema } from "../../data/resource";
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
@@ -29,34 +32,17 @@ const client = generateClient<Schema>();
 
 // Only interrupted pre-transaction journals can have partially copied rows.
 // Remove their exact versions and rebuild from the latest committed source.
-async function legacyCopies(managerProfileId: string, week: number) {
+async function legacyCopies(manager: TrainingManager, week: number) {
   const copies = await listAllPages(
     (nextToken) =>
       client.models.TrainingSchedule.listTrainingSchedulesByManagerAndWeek({
-        managerProfileId,
+        managerProfileId: manager.id,
         weekNumber: { eq: week },
         nextToken,
       }),
     "Could not inspect a pending rollover.",
   );
-  return copies.map((copy): TransactWriteItem => {
-    if (!copy.id.startsWith("weekly-" + managerProfileId + "-" + week + "-")) {
-      throw new Error("Unexpected training booking in the next week.");
-    }
-    return {
-      Delete: {
-        TableName: table("TrainingSchedule"),
-        Key: key(copy.id),
-        ConditionExpression:
-          "managerProfileId = :club AND weekNumber = :week AND updatedAt = :version",
-        ExpressionAttributeValues: {
-          ":club": valueOf(managerProfileId),
-          ":week": valueOf(week),
-          ":version": valueOf(copy.updatedAt),
-        },
-      },
-    };
-  });
+  return Promise.all(copies.map((copy) => deleteFutureCopy(manager, copy, week)));
 }
 
 async function rollWeek(managerProfileId: string, weekStartGmt: string) {
@@ -66,6 +52,14 @@ async function rollWeek(managerProfileId: string, weekStartGmt: string) {
     read("WeeklyCycleRun", runId),
   ]);
   const manager = trainingManager(profile);
+  if (
+    profile?.isSquadInitialized?.BOOL &&
+    !profile.deletionDate?.S &&
+    !profile.deletionStartedAt?.S &&
+    manager?.id !== managerProfileId
+  ) {
+    throw new Error("Cannot verify the manager for weekly rollover.");
+  }
   if (
     !manager ||
     run?.status?.S === "completed" ||
@@ -93,7 +87,7 @@ async function rollWeek(managerProfileId: string, weekStartGmt: string) {
     if (planned === manager.week) {
       nextWeek = planned;
     } else if (planned === nextWeek) {
-      items.push(...(await legacyCopies(managerProfileId, nextWeek)));
+      items.push(...(await legacyCopies(manager, nextWeek)));
     } else {
       throw new Error("The weekly training journal refers to a different week.");
     }
@@ -104,10 +98,8 @@ async function rollWeek(managerProfileId: string, weekStartGmt: string) {
     throw new Error("Training plan belongs to a different week.");
   }
   const bookings = nextWeek === manager.week ? sources : nextTrainingEntries(sources, plan);
-  if (nextWeek !== manager.week) {
-    for (const entry of sources) {
-      items.push({ ConditionCheck: bookingCheck(manager, entry) });
-    }
+  for (const entry of sources) {
+    items.push({ ConditionCheck: bookingCheck(manager, entry) });
   }
   for (const [index, entry] of bookings.entries()) {
     if (nextWeek === manager.week) {
@@ -169,6 +161,7 @@ export async function processManager(id: string, weekStartGmt: string) {
   if (!preference) {
     return;
   }
+  checkedOwner(id, preference.owner);
   await applyDuePreferredMatchTime(client, preference, weekStartGmt);
   for (let attempt = 0; ; attempt++) {
     try {

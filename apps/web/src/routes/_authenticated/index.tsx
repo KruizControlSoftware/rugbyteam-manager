@@ -6,7 +6,9 @@ import {
   clubScope,
   invalidateChallengeRanking,
   listManagerRows,
+  ManagerAccessError,
   matchHistoryCache,
+  ownsProfile,
   rankingCache,
   writeManagerCache,
 } from "@/lib/manager-data";
@@ -34,6 +36,7 @@ import {
 import { HomeCards } from "@/components/HomeCards";
 import { useClubHealth } from "@/lib/club-health";
 import { useRecovery } from "@/components/RecoveryProvider";
+import { RecoveryDialog } from "@/components/RecoveryDialog";
 import { watchDashboardMatches } from "@/lib/dashboard-matches";
 import {
   isClubMatchOn,
@@ -497,29 +500,38 @@ export const Route = createFileRoute("/_authenticated/")({
   component: DashboardLayout,
 });
 
+export async function readDashboardRefresh(id: string, createdAt: string, ready: RolloverReady) {
+  const client = await loadAmplifyDataClient();
+  const loadedAt = Date.now();
+  const result = await client.models.ManagerProfile.get({ id }).catch((error: unknown) => {
+    throw new ManagerAccessError(error);
+  });
+  if (
+    result.errors?.length ||
+    !result.data ||
+    !ownsProfile(id, result.data) ||
+    result.data.createdAt !== createdAt ||
+    !result.data.isSquadInitialized
+  ) {
+    throw new ManagerAccessError(result);
+  }
+  return ready(dashboardProgress(result.data), loadedAt)
+    ? loadDashboardData(result.data, loadedAt)
+    : null;
+}
+
 function DashboardLayout() {
+  const { user } = Route.useRouteContext();
   const baseline = Route.useLoaderData();
   const id = baseline.profile.id;
   const createdAt = baseline.profile.createdAt;
   const read = useCallback(
-    async (ready: RolloverReady) => {
-      const client = await loadAmplifyDataClient();
-      const loadedAt = Date.now();
-      const result = await client.models.ManagerProfile.get({ id });
-      if (
-        result.errors?.length ||
-        result.data?.id !== id ||
-        result.data.createdAt !== createdAt ||
-        !result.data.isSquadInitialized
-      ) {
-        throw new Error("Please reload to verify the current manager.", { cause: result });
-      }
-      return ready(dashboardProgress(result.data), loadedAt)
-        ? loadDashboardData(result.data, loadedAt)
-        : null;
-    },
+    (ready: RolloverReady) => readDashboardRefresh(id, createdAt, ready),
     [id, createdAt],
   );
+  if (id !== user.userId) {
+    return <RecoveryDialog sync="reload" />;
+  }
   return (
     <DashboardRefresh key={clubScope(baseline.profile)} baseline={baseline} read={read}>
       {(data, requestRefresh) => (

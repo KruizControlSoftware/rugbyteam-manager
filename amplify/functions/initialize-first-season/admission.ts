@@ -1,3 +1,6 @@
+import { isClubOwner } from "../shared/club-owner";
+import { onboardingPlayerCheck } from "../shared/onboarding-roster";
+import type { OnboardingPlayer } from "../shared/onboarding-roster";
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { z } from "zod";
 import {
@@ -36,12 +39,7 @@ const submission = z.object({
   revision: z.string().min(1),
   skills: TeamChemistryInputSchema,
 });
-type Player = {
-  id: string;
-  updatedAt: string;
-  managerProfileId?: unknown;
-  owner?: unknown;
-  status?: unknown;
+type Player = OnboardingPlayer & {
   lastTrainedAttributes?: unknown;
   lastTrainedSynergies?: unknown;
   playerSynergies?: unknown;
@@ -55,7 +53,7 @@ function frozenProfile(profile: Row) {
     ConditionExpression:
       "#owner = :owner AND " +
       notDeleting +
-      " AND isPlayersLocked = :yes AND isSquadInitialized = :no AND onboardingPlayerDraft = :draft AND lineupEditDraft = :lineup",
+      " AND attribute_not_exists(deletionStartedAt) AND isPlayersLocked = :yes AND isSquadInitialized = :no AND onboardingPlayerDraft = :draft AND lineupEditDraft = :lineup",
     ExpressionAttributeNames: { "#owner": "owner" },
     ExpressionAttributeValues: {
       ":yes": { BOOL: true },
@@ -101,15 +99,18 @@ export function prepareSquad(profile: Row, revision: unknown, players: Array<Pla
   ) {
     throw new Error("Reload to verify the submitted Team Skills.");
   }
+  const club = profile.id?.S;
   const ids = players.map((p) => p.id);
   if (
+    !club ||
+    !isClubOwner(club, profile.owner?.S) ||
     players.filter((p) => p.status === "active").length !== MAX_ACTIVE_PLAYERS ||
     players.filter((p) => p.status === "youth").length !== MAX_YOUTH_PLAYERS ||
     players.length !== MAX_ACTIVE_PLAYERS + MAX_YOUTH_PLAYERS ||
     new Set(ids).size !== players.length ||
     (profile.rosterCount && Number(profile.rosterCount.N) !== players.length) ||
     players.some(
-      (p) => p.managerProfileId !== profile.id.S || p.owner !== profile.owner.S || !p.updatedAt,
+      (p) => !p.id || p.managerProfileId !== club || !isClubOwner(club, p.owner) || !p.updatedAt,
     )
   ) {
     throw new Error("Could not verify the locked squad. Reload before retrying setup.");
@@ -123,17 +124,7 @@ export function prepareSquad(profile: Row, revision: unknown, players: Array<Pla
     TrainableAttributeKeySchema.options.filter((k) => k !== "height").map((k) => [k, { S: now }]),
   );
   return players.map((p): TransactWriteItem => {
-    const check = {
-      TableName: table("Player"),
-      Key: key(p.id),
-      ConditionExpression: "managerProfileId = :club AND #owner = :owner AND updatedAt = :version",
-      ExpressionAttributeNames: { "#owner": "owner" },
-      ExpressionAttributeValues: {
-        ":club": profile.id,
-        ":owner": profile.owner,
-        ":version": { S: p.updatedAt },
-      },
-    };
+    const check = onboardingPlayerCheck(p);
     // The legacy browser wrote each player's balance, timestamps and synergies together.
     // Never reset those values on a partially or fully completed legacy attempt.
     const slot = slots.get(p.id);
@@ -244,7 +235,11 @@ export async function reserveDivision(profile: Row, month: string, highest: numb
   } catch (error) {
     const latest = await read("ManagerProfile", id);
     if (
-      latest?.setupMonth?.S === month &&
+      latest?.id?.S === id &&
+      isClubOwner(id, latest.owner?.S) &&
+      !latest.deletionDate?.S &&
+      !latest.deletionStartedAt?.S &&
+      latest.setupMonth?.S === month &&
       latest.onboardingPlayerDraft?.S === profile.onboardingPlayerDraft.S
     ) {
       return Number(latest.setupLevel.N);
@@ -344,7 +339,13 @@ export async function activate(
     ]);
   } catch (error) {
     const saved = await read("ManagerProfile", id);
-    if (saved?.owner?.S === profile.owner.S && saved?.isSquadInitialized?.BOOL) {
+    if (
+      saved?.id?.S === id &&
+      isClubOwner(id, saved.owner?.S) &&
+      !saved.deletionDate?.S &&
+      !saved.deletionStartedAt?.S &&
+      saved.isSquadInitialized?.BOOL
+    ) {
       return true;
     }
     throw new Error(retry, { cause: error });

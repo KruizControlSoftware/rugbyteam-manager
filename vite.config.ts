@@ -59,7 +59,11 @@ export default defineConfig({
         cache: false,
         // Amplify replaces $amplify/env files during synthesis. Only check the finished types.
         command:
-          "vp run -F @rugbyteam-manager/schemas build && AWS_REGION=eu-central-1 pnpm exec ampx sandbox --identifier rugbytest --profile default --once && vp check",
+          "vp run -F @rugbyteam-manager/schemas build && node scripts/sandbox.mjs deploy && vp check",
+      },
+      "sandbox:verify": {
+        cache: false,
+        command: "node scripts/sandbox.mjs verify",
       },
     },
   },

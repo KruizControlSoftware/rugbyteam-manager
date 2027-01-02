@@ -55,16 +55,32 @@ vi.mock("@aws-sdk/client-s3", () => ({
   },
 }));
 
-const request = { internalCleanup: true, managerProfileId: "club" };
-const empty = async () => ({ data: [] });
 const realSub = "11111111-2222-4333-8444-555555555555";
-function pendingDeletion(id = "club") {
+const request = { internalCleanup: true, managerProfileId: realSub };
+const empty = async () => ({ data: [] });
+const claimedAt = "2020-01-01T10:00:00.000Z";
+const journalAt = "2020-01-01T10:00:01.000Z";
+function stored(row: Record<string, string | number | null | undefined>): Row {
+  return Object.fromEntries(
+    Object.entries(row)
+      .filter(([, v]) => v !== undefined && v !== null)
+      .map(([field, value]) => [
+        field,
+        typeof value === "number" ? { N: String(value) } : { S: String(value) },
+      ]),
+  );
+}
+function pendingDeletion(id = realSub) {
   const owner = id + "::test";
   const run = {
     id,
     owner,
     ownerSub: id,
     managerProfileId: id,
+    status: "deleting",
+    createdAt: journalAt,
+    deletionDate: "2020-01-01",
+    cleanupLeaseToken: null as string | null,
     avatarKey:
       "avatars/eu-central-1:12345678-1234-1234-1234-123456789012/" + id + "/avatar-current.jpg",
   };
@@ -82,15 +98,21 @@ function pendingDeletion(id = "club") {
   ]) {
     vi.stubEnv("ONBOARDING_" + name, name);
   }
-  db.read.mockReset().mockImplementation(async () =>
-    exists
-      ? {
-          owner: { S: owner },
-          alias: { S: "Manager" },
-          deletionStartedAt: { S: "started" },
-        }
-      : undefined,
-  );
+  const profile = {
+    id,
+    owner,
+    alias: "Manager",
+    createdAt: "2019-01-01T00:00:00Z",
+    deletionStartedAt: claimedAt,
+    deletionDate: run.deletionDate,
+  };
+  const state = { journal: true, profile: true };
+  db.read.mockReset().mockImplementation(async (model: string) => {
+    if (model === "ProfileDeletionRun") {
+      return state.journal ? stored(run) : undefined;
+    }
+    return exists && state.profile ? stored(profile) : undefined;
+  });
   const removeProfile = vi.fn<(items: Array<TransactWriteItem>) => void>();
   const removeRun = vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>();
   db.commit.mockReset().mockImplementation(async (items: Array<TransactWriteItem>) => {
@@ -104,16 +126,27 @@ function pendingDeletion(id = "club") {
   const home = vi.fn<() => Promise<{ data: Array<{ id: string }> }>>(empty);
   client.graphql
     .mockReset()
-    .mockImplementation(async ({ variables }: { variables: { input: unknown } }) => ({
-      data: { updateProfileDeletionRun: variables.input },
-    }));
+    .mockImplementation(
+      async ({ variables }: { variables: { input: Record<string, string | null> } }) => {
+        if ("cleanupLeaseToken" in variables.input) {
+          run.cleanupLeaseToken = variables.input.cleanupLeaseToken;
+        }
+        return { data: { updateProfileDeletionRun: variables.input } };
+      },
+    );
   client.removeObject.mockReset();
   client.models = {
     ManagerProfile: {
       get: async () => ({ data: exists ? { id, owner } : null }),
       list: empty,
     },
-    ProfileDeletionRun: { get: async () => ({ data: run }) },
+    ProfileDeletionRun: {
+      create: vi.fn(async (input) => {
+        state.journal = true;
+        Object.assign(run, input);
+        return { data: input };
+      }),
+    },
     Match: {
       listMatchesByHomeTeamAndDate: home,
       listMatchesByAwayTeamAndDate: empty,
@@ -129,7 +162,7 @@ function pendingDeletion(id = "club") {
     GlobalRanking: { delete: async () => ({ data: { id } }) },
     SeasonArchive: { list: empty },
   };
-  return { removeProfile, removeRun, home, run };
+  return { removeProfile, removeRun, home, run, profile, state };
 }
 
 test("a live fixture keeps the profile and deletion journal until the game ends", async () => {
@@ -187,20 +220,20 @@ test("a failed avatar delete preserves the journal and retries even after profil
     {
       ConditionCheck: {
         TableName: "ProfileDeletionRun",
-        ExpressionAttributeValues: { ":sub": { S: "club" } },
+        ExpressionAttributeValues: { ":sub": { S: realSub } },
       },
     },
     {
       Delete: {
         TableName: "ManagerProfile",
-        ExpressionAttributeValues: { ":started": { S: "started" } },
+        ExpressionAttributeValues: { ":started": { S: claimedAt } },
       },
     },
     {
       Delete: {
         TableName: "ManagerAlias",
         Key: { id: { S: "manager" } },
-        ExpressionAttributeValues: { ":manager": { S: "club" } },
+        ExpressionAttributeValues: { ":manager": { S: realSub } },
       },
     },
   ]);
@@ -225,7 +258,7 @@ test.each([true, false])(
   async (list) => {
     pendingDeletion();
     const first = {
-      teamId: "club",
+      teamId: realSub,
       teamName: "Departing",
       rank: 1,
       tablePoints: 4,
@@ -323,10 +356,9 @@ function dueOrphan() {
     deletionDate: "2020-02-01",
     deletionRevision: 3,
   };
-  Object.assign(client.models, {
-    ProfileDeletionRun: { get: async () => ({ data: null }) },
-    ManagerProfile: { get: async () => ({ data: { ...profile } }) },
-  });
+  db.read.mockImplementation(async (model: string) =>
+    model === "ManagerProfile" ? stored(profile) : undefined,
+  );
   return { profile, input: { ...request, managerProfileId: id } };
 }
 test("a present login, verification failure or shortened grace period cannot start cleanup", async () => {
@@ -378,7 +410,9 @@ test("a support deferral between login verification and cleanup blocks the stale
 test("external loss just before a voluntary deadline starts a recovery window instead", async () => {
   const { profile, input } = dueOrphan();
   const old = { ...profile, orphanedAt: undefined };
-  Object.assign(client.models, { ManagerProfile: { get: async () => ({ data: old }) } });
+  db.read.mockImplementation(async (model: string) =>
+    model === "ManagerProfile" ? stored(old) : undefined,
+  );
   client.checkLogin.mockRejectedValueOnce(
     Object.assign(new Error("gone"), { name: "UserNotFoundException" }),
   );
@@ -399,45 +433,44 @@ test("external loss just before a voluntary deadline starts a recovery window in
 test.each([false, true])(
   "capture the latest avatar and complete the existing cleanup journal, orphan %s",
   async (orphan) => {
-    const { run, removeRun } = pendingDeletion(realSub);
+    const { run, removeRun, state, profile } = pendingDeletion(realSub);
     const orphanedAt = orphan ? "2019-12-01T00:00:00Z" : undefined;
     if (orphan) {
       const absent = Object.assign(new Error("gone"), { name: "UserNotFoundException" });
       client.checkLogin.mockRejectedValueOnce(absent);
       client.removeLogin.mockRejectedValueOnce(absent);
     }
-    const fresh = run.avatarKey.replace("current", "new");
-    const deletionDate = "2020-01-01";
-    const create = vi.fn(async (input: unknown) => ({ data: input }));
-    Object.assign(client.models, {
-      ProfileDeletionRun: { get: async () => ({ data: null }), create },
-      ManagerProfile: {
-        get: async () => ({
-          data: {
-            id: run.id,
-            owner: run.owner,
-            createdAt: "2019-01-01T00:00:00Z",
-            deletionDate,
-            orphanedAt,
-            avatarKey: run.avatarKey,
-          },
-        }),
-      },
+    const previous = run.avatarKey;
+    const fresh = previous.replace("current", "new");
+    state.journal = false;
+    const create = vi.fn(async (input: unknown) => {
+      Object.assign(run, input);
+      state.journal = true;
+      return { data: { ...run, owner: "test" } };
     });
-    db.read.mockResolvedValueOnce({
-      owner: { S: run.owner },
-      deletionStartedAt: { S: "started" },
-      deletionDate: { S: deletionDate },
-      avatarKey: { S: fresh },
-      avatarCleanupKey: { S: run.avatarKey },
+    Object.assign(client.models, { ProfileDeletionRun: { create } });
+    Object.assign(profile, { orphanedAt, avatarKey: run.avatarKey, deletionStartedAt: undefined });
+    client.graphql.mockImplementationOnce(async ({ variables }) => {
+      expect(variables.condition.and).toContainEqual({ owner: { eq: run.owner } });
+      Object.assign(profile, {
+        deletionStartedAt: claimedAt,
+        avatarKey: fresh,
+        avatarCleanupKey: run.avatarKey,
+      });
+      return { data: { updateManagerProfile: profile } };
     });
     await expect(handler({ ...request, managerProfileId: realSub })).resolves.toBe("completed");
     expect(client.checkLogin).toHaveBeenCalledTimes(1);
     expect(create).toHaveBeenCalledWith(
-      expect.objectContaining({ avatarKey: fresh, avatarCleanupKey: run.avatarKey }),
+      expect.objectContaining({
+        avatarKey: fresh,
+        avatarCleanupKey: previous,
+        owner: profile.owner,
+        ownerSub: realSub,
+      }),
     );
     expect(client.removeObject).toHaveBeenCalledTimes(2);
-    for (const Key of [fresh, run.avatarKey]) {
+    for (const Key of [fresh, previous]) {
       expect(client.removeObject).toHaveBeenCalledWith(
         expect.objectContaining({ input: expect.objectContaining({ Key }) }),
       );
@@ -451,23 +484,23 @@ test("permanent deletion removes only the original login, then exchanges the lea
   const before = Math.floor(Date.now() / 1000);
   await expect(handler(request)).resolves.toBe("completed");
   expect(client.removeLogin).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ input: { UserPoolId: "test-pool", Username: "club" } }),
+    expect.objectContaining({ input: { UserPoolId: "test-pool", Username: realSub } }),
   );
   expect(client.removeLogin).toHaveBeenCalledBefore(removeRun);
   const [journal, block] = removeRun.mock.calls[0][0];
   expect(journal.Delete).toMatchObject({
     TableName: "ProfileDeletionRun",
-    Key: { id: { S: "club" } },
+    Key: { id: { S: realSub } },
     ConditionExpression: expect.stringContaining("cleanupLeaseToken = :token"),
     ExpressionAttributeValues: {
-      ":sub": { S: "club" },
-      ":id": { S: "club" },
+      ":sub": { S: realSub },
+      ":id": { S: realSub },
       ":token": { S: expect.any(String) },
     },
   });
   expect(block.Put?.TableName).toBe("ClubDraft");
   expect(block.Put?.Item).toEqual({
-    id: { S: "club" },
+    id: { S: realSub },
     retired: { BOOL: true },
     expiresAt: { N: expect.any(String) },
   });
@@ -489,13 +522,13 @@ test("a lost login deletion reply or interrupted final transaction leaves cleanu
   expect(removeProfile).toHaveBeenCalledTimes(1);
   expect(client.removeLogin).toHaveBeenCalledTimes(3);
   for (const [command] of client.removeLogin.mock.calls) {
-    expect(command.input.Username).toBe("club");
+    expect(command.input.Username).toBe(realSub);
   }
 });
 
 test("cleanup refuses a journal targeting a different login even after profile removal", async () => {
-  const { run } = pendingDeletion();
-  Object.assign(client.models, { ManagerProfile: { get: async () => ({ data: null }) } });
+  const { run, state } = pendingDeletion();
+  state.profile = false;
   run.ownerSub = "someone-else";
   run.owner = "someone-else::test";
   await expect(handler(request)).rejects.toThrow("owner");
@@ -508,5 +541,136 @@ test("missing pool configuration stops before deleting data", async () => {
   vi.stubEnv("MANAGER_USER_POOL_ID", undefined);
   await expect(handler(request)).rejects.toThrow("pool");
   expect(db.commit).not.toHaveBeenCalled();
+  expect(client.removeLogin).not.toHaveBeenCalled();
+});
+
+test.each([
+  [realSub, realSub + "::account"],
+  [realSub + "::account", realSub],
+  [realSub + "::account", realSub + "::other-label"],
+])(
+  "resumes a stored %s profile with a %s journal using each exact owner",
+  async (owner, journalOwner) => {
+    const { profile, run, removeProfile, removeRun } = pendingDeletion();
+    profile.owner = owner;
+    run.owner = journalOwner;
+    await expect(handler(request)).resolves.toBe("completed");
+    const [check, del] = removeProfile.mock.calls[0][0];
+    expect(check.ConditionCheck?.ExpressionAttributeValues?.[":owner"]).toEqual({
+      S: journalOwner,
+    });
+    expect(del.Delete?.ExpressionAttributeValues).toMatchObject({
+      ":owner": { S: owner },
+      ":created": { S: profile.createdAt },
+      ":date": { S: profile.deletionDate },
+    });
+    expect(removeRun.mock.calls[0][0][0].Delete?.ExpressionAttributeValues?.[":owner"]).toEqual({
+      S: journalOwner,
+    });
+    expect(client.removeLogin).toHaveBeenCalledWith(
+      expect.objectContaining({ input: { UserPoolId: "test-pool", Username: realSub } }),
+    );
+  },
+);
+
+test.each(["other::" + realSub, realSub + "::", realSub + "::label::extra", "club-more", ""])(
+  "refuses a bad stored profile or journal owner %s before touching club data",
+  async (owner) => {
+    const { profile, run, home } = pendingDeletion();
+    profile.owner = owner;
+    await expect(handler(request)).rejects.toThrow("owner");
+    profile.owner = realSub;
+    run.owner = owner;
+    await expect(handler(request)).rejects.toThrow("owner");
+    expect(home).not.toHaveBeenCalled();
+    expect(db.commit).not.toHaveBeenCalled();
+    expect(client.removeLogin).not.toHaveBeenCalled();
+    expect(client.removeObject).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["new club", "new claim", "unclaimed", "different date"])(
+  "an old journal cannot start cleanup against a %s",
+  async (problem) => {
+    const { profile, home } = pendingDeletion();
+    if (problem === "new club") {
+      profile.createdAt = "2021-01-01T00:00:00Z";
+    }
+    if (problem === "new claim") {
+      profile.deletionStartedAt = "2021-01-01T00:00:00Z";
+    }
+    if (problem === "unclaimed") {
+      profile.deletionStartedAt = "";
+    }
+    if (problem === "different date") {
+      profile.deletionDate = "2099-01-01";
+    }
+    await expect(handler(request)).rejects.toThrow("claimed manager");
+    expect(home).not.toHaveBeenCalled();
+    expect(client.removeLogin).not.toHaveBeenCalled();
+    expect(db.commit).not.toHaveBeenCalled();
+  },
+);
+
+test("a lost lease race cannot remove any club data", async () => {
+  const { run, home } = pendingDeletion();
+  run.cleanupLeaseToken = "another-worker";
+  client.graphql.mockResolvedValueOnce({
+    errors: [{ message: "ConditionalCheckFailedException" }],
+  });
+  await expect(handler(request)).resolves.toBe("busy");
+  expect(home).not.toHaveBeenCalled();
+  expect(db.commit).not.toHaveBeenCalled();
+  expect(client.removeLogin).not.toHaveBeenCalled();
+});
+
+test.each(["alias", "user@example.invalid", realSub + "::alias"])(
+  "cannot resume cleanup using a mutable login identifier %s",
+  async (managerProfileId) => {
+    pendingDeletion();
+    await expect(handler({ ...request, managerProfileId })).rejects.toThrow("owner");
+    expect(db.read).not.toHaveBeenCalled();
+    expect(client.removeLogin).not.toHaveBeenCalled();
+  },
+);
+test("a stale claim cannot start a journal after the profile was replaced", async () => {
+  const { profile, state, home } = pendingDeletion();
+  state.journal = false;
+  db.read
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce(stored(profile))
+    .mockResolvedValueOnce(stored({ ...profile, createdAt: "2026-01-01T00:00:00Z" }));
+  await expect(handler(request)).rejects.toThrow("claimed manager");
+  expect(home).not.toHaveBeenCalled();
+  expect(db.commit).not.toHaveBeenCalled();
+  expect(client.removeLogin).not.toHaveBeenCalled();
+});
+test("no profile or journal remains after a completed cleanup retry", async () => {
+  const { state } = pendingDeletion();
+  state.journal = false;
+  state.profile = false;
+  await expect(handler(request)).resolves.toBe("not-due");
+  expect(db.commit).not.toHaveBeenCalled();
+  expect(client.removeLogin).not.toHaveBeenCalled();
+});
+test("an unclaimed profile cannot be deleted ahead of its scheduled date", async () => {
+  const { state, profile } = pendingDeletion();
+  state.journal = false;
+  Object.assign(profile, { deletionDate: "2099-01-01", deletionStartedAt: undefined });
+  await expect(handler(request)).resolves.toBe("not-due");
+  expect(client.checkLogin).not.toHaveBeenCalled();
+  expect(db.commit).not.toHaveBeenCalled();
+  expect(client.removeLogin).not.toHaveBeenCalled();
+});
+
+test("a malformed date or revision cannot trigger a cleanup claim", async () => {
+  const { profile, state } = pendingDeletion();
+  state.journal = false;
+  profile.deletionDate = "0000-02-31";
+  await expect(handler(request)).rejects.toThrow("date");
+  profile.deletionDate = "2020-01-01";
+  Object.assign(profile, { deletionRevision: "unrecognised" });
+  await expect(handler(request)).rejects.toThrow("revision");
+  expect(client.graphql).not.toHaveBeenCalled();
   expect(client.removeLogin).not.toHaveBeenCalled();
 });

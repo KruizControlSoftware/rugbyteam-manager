@@ -12,6 +12,7 @@ import {
 import { handler } from "./handler";
 
 const mocks = vi.hoisted(() => ({
+  snapshot: vi.fn<() => Promise<Array<Row>>>(),
   get: vi.fn(),
   list: vi.fn(),
   commit: vi.fn<(items: Array<TransactWriteItem>) => Promise<void>>(),
@@ -22,6 +23,7 @@ vi.mock(import("../shared/onboarding-store"), async (original) => ({
   read: mocks.read,
   commit: mocks.commit,
 }));
+vi.mock("../shared/read-together", () => ({ readTogether: mocks.snapshot }));
 vi.mock("aws-amplify", () => ({ Amplify: { configure: vi.fn() } }));
 vi.mock("aws-amplify/data", () => ({
   generateClient: () => ({
@@ -42,14 +44,15 @@ function setup() {
     vi.stubEnv("ONBOARDING_" + table, table);
   }
   const profile: Row = {
-    owner: { S: "owner" },
+    id: { S: "club" },
+    owner: { S: "club" },
     rosterCount: { N: "1" },
     onboardingPlayerDraft: { S: "draft" },
   };
   let saved: Row | undefined;
   mocks.read.mockImplementation(async (model) => (model === "ManagerProfile" ? profile : saved));
   mocks.get.mockImplementation(async ({ id }) => ({
-    data: { owner: "owner", managerProfileId: "club", id },
+    data: { owner: "projected-name", managerProfileId: "club", id, updatedAt: saved?.updatedAt.S },
   }));
   mocks.commit.mockImplementation(async (items) => {
     if (saved) {
@@ -80,9 +83,15 @@ function setup() {
     composure: 20,
     discipline: 20,
   };
-  const save = (changes: Partial<typeof args> = {}) =>
-    handler({ identity: { sub: "owner" }, arguments: { ...args, ...changes } });
-  return { profile, save };
+  const save = (changes: Partial<typeof args> & { playerId?: string } = {}) =>
+    handler({ identity: { sub: "club" }, arguments: { ...args, ...changes } });
+  return {
+    profile,
+    save,
+    setPlayer: (row: Row) => {
+      saved = row;
+    },
+  };
 }
 test("a lost player-save reply and a repeated click resolve to the original slot", async () => {
   const { save } = setup();
@@ -106,7 +115,7 @@ test("stale drafts, excess players, incorrect age groups and locked squads canno
   expect(mocks.commit).not.toHaveBeenCalled();
 });
 
-function generate(sub = "owner") {
+function generate(sub = "club") {
   return handler({
     identity: { sub },
     fieldName: "generateInitialSquad",
@@ -150,7 +159,7 @@ test("Generate All atomically saves the ordered squad and clears the draft witho
     expect(spent).toBeGreaterThan(pool * 0.9 - 10);
     expect(row).toMatchObject({
       id: { S: "initial-club-" + slot },
-      owner: { S: "owner" },
+      owner: { S: "club" },
       managerProfileId: { S: "club" },
       status: { S: status },
       templatePosition: { N: String(order[slot]) },
@@ -196,7 +205,7 @@ test("rollover has time to archive December fixtures before expiration", () => {
   expect(fixtureExpiryEpoch("2026-12")).toBe(Date.UTC(2027, 0, 8) / 1000);
 });
 
-function change(action: string, nextDraft = "null", expectedDraft = "null", sub = "owner") {
+function change(action: string, nextDraft = "null", expectedDraft = "null", sub = "club") {
   return handler({
     fieldName: "saveOnboardingProgress",
     identity: { sub },
@@ -221,12 +230,21 @@ function progressSetup() {
     ...p,
     id: String(i),
     managerProfileId: "club",
-    owner: "owner",
+    owner: "projected-name",
+    updatedAt: "version-" + i,
   }));
+  const rows: Array<Row> = data.map((p, i) => ({
+    id: { S: p.id },
+    managerProfileId: { S: p.managerProfileId },
+    owner: { S: i % 2 ? "club::username" : "club" },
+    status: { S: p.status },
+    updatedAt: { S: p.updatedAt },
+  }));
+  mocks.snapshot.mockResolvedValue(rows);
   mocks.list.mockResolvedValue({ data });
   mocks.commit.mockResolvedValue(undefined);
 
-  return { profile, data };
+  return { profile, data, rows };
 }
 test("a permanent lock requires the owner, a complete roster and a clear draft", async () => {
   const { profile, data } = progressSetup();
@@ -264,4 +282,149 @@ test("submitted skills are server-budgeted, retryable and cannot be reopened", a
   expect(await change("submit", draft(40))).toBe(true);
   await expect(change("chemistry", draft(41, false), draft(40))).rejects.toThrow();
   expect(mocks.commit).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ["club", "club::player"],
+  ["club::manager", "club"],
+  ["club::manager", "club::player"],
+])(
+  "editing a player with profile %s and player %s retains separate conditions after a lost reply",
+  async (managerOwner, playerOwner) => {
+    const { profile, save, setPlayer } = setup();
+    profile.owner = { S: managerOwner };
+    const previous: Row = {
+      id: { S: "legacy" },
+      owner: { S: playerOwner },
+      managerProfileId: profile.id,
+      status: { S: "active" },
+      age: { N: "18" },
+      updatedAt: { S: "old" },
+    };
+    setPlayer(previous);
+    mocks.commit.mockImplementationOnce(async (items) => {
+      const update = items[2].Update!;
+      expect(items[1].Update?.ExpressionAttributeValues?.[":owner"].S).toBe(managerOwner);
+      expect(update.ExpressionAttributeValues).toMatchObject({
+        ":owner": { S: playerOwner },
+        ":club": profile.id,
+        ":version": previous.updatedAt,
+      });
+      expect(update.ConditionExpression).toContain("updatedAt = :version");
+      const changes: Row = {};
+      for (const [k, v] of Object.entries(update.ExpressionAttributeNames!)) {
+        if (k.startsWith("#c")) {
+          changes[v] = update.ExpressionAttributeValues![k.replace("#c", ":v")];
+        }
+      }
+      setPlayer({ ...previous, ...changes });
+      throw new Error("response lost");
+    });
+    const first = await save({ playerId: "legacy" });
+    expect(first).toMatchObject({ id: "legacy", owner: playerOwner });
+    expect(await save({ playerId: "legacy" })).toEqual(first);
+    expect(mocks.commit).toHaveBeenCalledTimes(1);
+  },
+);
+
+test("a stale or unrelated AppSync response cannot confirm a successful player save", async () => {
+  const { save, profile } = setup();
+  profile.owner = { S: "club::name" };
+  mocks.get.mockResolvedValueOnce({
+    data: { id: "initial-club-1", managerProfileId: "club", owner: "club", updatedAt: "older" },
+  });
+  await expect(save()).rejects.toThrow("squad has changed");
+  expect(await save()).toMatchObject({ owner: "club::name" });
+  expect(mocks.commit).toHaveBeenCalledTimes(1);
+});
+
+test.each(["other::club", "club::", "club::name::extra", "club2", ""])(
+  "stored owner %s cannot authorize player edits, generation or Team Skills",
+  async (owner) => {
+    const { profile, save, setPlayer } = setup();
+    setPlayer({
+      id: { S: "existing" },
+      managerProfileId: profile.id,
+      owner: { S: owner },
+      updatedAt: { S: "time" },
+    });
+    await expect(save({ playerId: "existing" })).rejects.toThrow("squad has changed");
+    profile.owner = { S: owner };
+    await expect(generate()).rejects.toThrow("Not authorized");
+    await expect(change("chemistry", draft(40, false))).rejects.toThrow("Not authorized");
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(mocks.get).not.toHaveBeenCalled();
+  },
+);
+
+test("another caller cannot select a club even if its owner field points to the caller", async () => {
+  const { profile, save } = setup();
+  profile.owner = { S: "club::name" };
+  await expect(save({ managerProfileId: "other" })).rejects.toThrow("Not authorized");
+  expect(mocks.read).not.toHaveBeenCalled();
+  expect(mocks.commit).not.toHaveBeenCalled();
+});
+
+test.each(["lock", "submit"])(
+  "%s verifies and freezes each player's stored owner, club and version",
+  async (action) => {
+    const { profile, rows } = progressSetup();
+    profile.owner = { S: "club::manager" };
+    profile.isPlayersLocked = { BOOL: action === "submit" };
+    await change(action, action === "submit" ? draft(41) : "null");
+    const [, manager, ...checks] = mocks.commit.mock.calls[0][0];
+    expect(manager.Update?.ExpressionAttributeValues?.[":owner"]).toEqual(profile.owner);
+    expect(checks).toHaveLength(35);
+    for (const [i, { ConditionCheck: check }] of checks.entries()) {
+      expect(check?.Key?.id).toEqual(rows[i].id);
+      expect(check?.ExpressionAttributeValues).toEqual({
+        ":owner": rows[i].owner,
+        ":club": profile.id,
+        ":version": rows[i].updatedAt,
+        ":status": rows[i].status,
+      });
+    }
+  },
+);
+
+test.each(["owner", "managerProfileId", "id", "status", "updatedAt"])(
+  "a mismatched stored youth %s stops both permanent transitions",
+  async (field) => {
+    const { profile, rows } = progressSetup();
+    rows[34][field] = { S: "other" };
+    await expect(change("lock")).rejects.toThrow("ConditionalCheckFailed");
+    profile.isPlayersLocked = { BOOL: true };
+    await expect(change("submit", draft(40))).rejects.toThrow("ConditionalCheckFailed");
+    expect(mocks.commit).not.toHaveBeenCalled();
+  },
+);
+
+test("bootstrapping a legacy count checks the existing player even when the index owner looks valid", async () => {
+  const { profile, save } = setup();
+  delete profile.rosterCount;
+  mocks.list.mockResolvedValue({
+    data: [
+      {
+        id: "existing",
+        status: "active",
+        owner: "club",
+        managerProfileId: "club",
+        updatedAt: "old",
+      },
+    ],
+  });
+  const row: Row = {
+    id: { S: "existing" },
+    managerProfileId: profile.id,
+    status: { S: "active" },
+    updatedAt: { S: "old" },
+  };
+  mocks.snapshot.mockResolvedValue([row]);
+  await expect(save()).rejects.toThrow("squad has changed");
+  expect(mocks.commit).not.toHaveBeenCalled();
+  row.owner = { S: "club::legacy" };
+  await save();
+  expect(
+    mocks.commit.mock.calls[0][0][3].ConditionCheck?.ExpressionAttributeValues?.[":owner"],
+  ).toEqual(row.owner);
 });

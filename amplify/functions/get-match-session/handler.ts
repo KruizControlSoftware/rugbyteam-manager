@@ -2,7 +2,8 @@ import { latestTactics, SavedTacticSchema } from "@rugbyteam-manager/schemas/mat
 import type { SavedTactic } from "@rugbyteam-manager/schemas/match-tactics";
 import { instructionVersion, savedTactic } from "../shared/match-tactics";
 import { listPages } from "../shared/list-all-pages";
-import { matchSubject, ownsTeam } from "../shared/match-identity";
+import { matchSubject } from "../shared/match-identity";
+import { readMatchControl } from "../shared/match-owners";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -162,22 +163,19 @@ export async function handler(event: {
   const subject = matchSubject(event.identity);
   const matchId = String(event.arguments.matchId ?? "");
   const managerProfileId = String(event.arguments.managerProfileId ?? "");
-  const [matchResult, profileResult, sessionResult] = await Promise.all([
+  if (subject !== managerProfileId) {
+    throw new Error("Not authorized to view this match.");
+  }
+  const [matchResult, profile, sessionResult] = await Promise.all([
     client.models.Match.get({ id: matchId }),
-    client.models.ManagerProfile.get({ id: managerProfileId }),
+    readMatchControl(managerProfileId),
     client.models.MatchSession.get({ id: matchId }),
   ]);
-  if (matchResult.errors?.length || profileResult.errors?.length || sessionResult.errors?.length) {
+  if (matchResult.errors?.length || sessionResult.errors?.length) {
     throw new Error("Could not load the current match session.");
   }
   const match = matchResult.data;
-  const profile = profileResult.data;
-  if (
-    !match ||
-    !profile ||
-    !ownsTeam(subject, profile.owner) ||
-    (match.homeTeamId !== managerProfileId && match.awayTeamId !== managerProfileId)
-  ) {
+  if (!match || (match.homeTeamId !== managerProfileId && match.awayTeamId !== managerProfileId)) {
     throw new Error("Not authorized to view this match.");
   }
   const session = sessionResult.data;

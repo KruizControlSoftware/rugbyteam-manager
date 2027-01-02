@@ -278,3 +278,12 @@ test("a retired subject never receives a setup draft and other subjects can regi
   ).resolves.toBe(true);
   expect(db.commit.mock.calls[0][0][2].Delete?.Key).toEqual({ id: { S: "new-sub" } });
 });
+
+test.each(["owner::", "owner::name::extra", "owner:: "])(
+  "registration rejects malformed owner %s",
+  async (owner) => {
+    db.read.mockResolvedValue({ id: { S: "owner" }, owner: { S: owner } });
+    await expect(register({})).rejects.toThrow("Unauthorized");
+    expect(db.commit).not.toHaveBeenCalled();
+  },
+);

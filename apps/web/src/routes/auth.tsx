@@ -5,9 +5,9 @@ import { signedOutOrThrow } from "@/lib/auth-guard";
 import { useRecovery } from "@/components/RecoveryProvider";
 import { z } from "zod";
 import { ValidatedField } from "@/components/ui/validated-field";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createFileRoute, useNavigate, redirect } from "@tanstack/react-router";
-import { revalidateLogic, useForm, useStore } from "@tanstack/react-form";
+import { revalidateLogic, useForm, useSelector } from "@tanstack/react-form";
 import {
   signIn,
   signUp,
@@ -19,11 +19,14 @@ import {
 } from "aws-amplify/auth";
 import { LoginSchema, RegisterSchema, ResetPasswordSchema } from "@rugbyteam-manager/schemas";
 import {
-  forgetRegistration,
-  pendingRegistrationKey,
+  clearRegistration,
+  maskedRegistrationEmail,
+  notifyRegistrationEnd,
+  watchRegistration,
   readPendingRegistration,
   rememberRegistration,
 } from "@/lib/pending-registration";
+import type { PendingRegistration } from "@/lib/pending-registration";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -36,9 +39,7 @@ export const Route = createFileRoute("/auth")({
   beforeLoad: async () => {
     const user = await getCurrentUser().catch(signedOutOrThrow);
     if (user) {
-      if (user.signInDetails?.loginId) {
-        forgetRegistration(user.signInDetails.loginId);
-      }
+      clearRegistration();
       throw redirect({ to: "/", replace: true });
     }
   },
@@ -61,14 +62,6 @@ function AuthPage() {
   const recover = useRecovery();
   const [serverError, setServerError] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
-
-  // Registration verification step state
-  const verificationRequest = useRef<symbol | null>(null);
-  const [canReturnToLogin, setCanReturnToLogin] = useState(false);
-  const [verificationCode, setVerificationCode] = useState("");
-  const [codeError, setCodeError] = useState<string>();
-  const [codeAttempt, setCodeAttempt] = useState(0);
-  const [busy, setBusy] = useState<"confirm" | "resend" | null>(null);
 
   // Password reset step state ('REQUEST' -> 'CONFIRM')
   const [resetStep, setResetStep] = useState<"REQUEST" | "CONFIRM">("REQUEST");
@@ -115,7 +108,8 @@ function AuthPage() {
         }
 
         if (result.isSignedIn) {
-          forgetRegistration(value.email);
+          clearRegistration();
+          void notifyRegistrationEnd();
           await enterDashboard();
         }
       } catch (error) {
@@ -174,105 +168,13 @@ function AuthPage() {
     setActiveTab("register");
   }
 
-  function returnToLogin() {
-    if (pending) {
-      forgetRegistration(pending.email);
-    }
+  const finishVerification = useCallback((message?: string) => {
+    clearRegistration();
     setPending(null);
-    setCanReturnToLogin(false);
-    setVerificationCode("");
-    setCodeError(undefined);
     setServerError(null);
-    setInfoMessage(null);
+    setInfoMessage(message ?? null);
     setActiveTab("login");
-  }
-
-  useEffect(() => {
-    function syncRegistration(event: StorageEvent) {
-      if (event.key !== pendingRegistrationKey) {
-        return;
-      }
-      // Discard late confirmation or resend results from the previous screen.
-      verificationRequest.current = null;
-      setBusy(null);
-      const next = readPendingRegistration();
-      setPending(next);
-      setVerificationCode("");
-      setCodeError(undefined);
-      setCanReturnToLogin(false);
-      setServerError(null);
-      setInfoMessage(null);
-      setActiveTab(next ? "register" : "login");
-    }
-    window.addEventListener("storage", syncRegistration);
-    return () => window.removeEventListener("storage", syncRegistration);
   }, []);
-
-  async function verifyEmail(action: "confirm" | "resend") {
-    if (!pending || verificationRequest.current) {
-      return;
-    }
-    const confirmationCode = verificationCode.trim();
-    setCodeAttempt((count) => count + 1);
-    setCodeError(undefined);
-    if (action === "confirm" && !codeFormat.test(confirmationCode)) {
-      setCodeError(verificationHint);
-      return;
-    }
-
-    const request = Symbol();
-    verificationRequest.current = request;
-    setBusy(action);
-    setServerError(null);
-    setInfoMessage(null);
-    try {
-      if (action === "resend") {
-        await resendSignUpCode({ username: pending.email });
-        if (verificationRequest.current !== request) {
-          return;
-        }
-        setInfoMessage("A new code was sent. Use the most recent email.");
-      } else {
-        await confirmSignUp({ username: pending.email, confirmationCode });
-        if (verificationRequest.current !== request) {
-          return;
-        }
-        returnToLogin();
-        setInfoMessage("Email verified! You can now sign in to create your rugby club.");
-      }
-      setVerificationCode("");
-      setCodeError(undefined);
-    } catch (error) {
-      if (verificationRequest.current !== request) {
-        return;
-      }
-      if (error instanceof Error && error.name === "NotAuthorizedException") {
-        // Confirmation may have succeeded on another device or before a lost response.
-        setCanReturnToLogin(true);
-        setServerError(
-          "If you already verified this email, return to Login. Otherwise request a new code.",
-        );
-      } else if (error instanceof Error && error.name === "CodeMismatchException") {
-        setCodeError(error.message);
-      } else if (error instanceof Error && error.name === "ExpiredCodeException") {
-        setCodeError(
-          "This code has expired. Select Resend verification code to request a new one.",
-        );
-      } else {
-        if (recover(error, () => verifyEmail(action))) {
-          return;
-        }
-        setServerError(
-          error instanceof Error ? error.message : "Verification failed. Please retry.",
-        );
-      }
-    } finally {
-      if (verificationRequest.current === request) {
-        verificationRequest.current = null;
-        setBusy(null);
-      }
-    }
-  }
 
   // --- 3. FORGOT PASSWORD FORM ---
   const resetForm = useForm({
@@ -330,40 +232,36 @@ function AuthPage() {
     resetForm.reset({ email, code: "", newPassword: "" }, { keepDefaultValues: true });
   }
 
-  const signingIn = useStore(loginForm.store, (state) => state.isSubmitting);
-  const registering = useStore(registerForm.store, (state) => state.isSubmitting);
-  const resetting = useStore(resetForm.store, (state) => state.isSubmitting);
-  const loginAttempt = useStore(loginForm.store, (state) => state.submissionAttempts);
-  const registerAttempt = useStore(registerForm.store, (state) => state.submissionAttempts);
-  const resetAttempt = useStore(resetForm.store, (state) => state.submissionAttempts);
+  const signingIn = useSelector(loginForm.store, (state) => state.isSubmitting);
+  const registering = useSelector(registerForm.store, (state) => state.isSubmitting);
+  const resetting = useSelector(resetForm.store, (state) => state.isSubmitting);
+  const loginAttempt = useSelector(loginForm.store, (state) => state.submissionAttempts);
+  const registerAttempt = useSelector(registerForm.store, (state) => state.submissionAttempts);
+  const resetAttempt = useSelector(resetForm.store, (state) => state.submissionAttempts);
   return (
-    <div className="flex min-h-screen items-center justify-center px-4">
+    <div className="flex min-h-screen items-center justify-center px-[min(1rem,4vw)]">
       <ServerConfirmation
         action={
           settling
             ? "Checking today’s training"
-            : busy === "confirm"
-              ? "Verifying email"
-              : busy === "resend"
-                ? "Sending verification code"
-                : signingIn
-                  ? "Signing in"
-                  : registering
-                    ? "Creating account"
-                    : resetting
-                      ? "Resetting password"
-                      : undefined
+            : signingIn
+              ? "Signing in"
+              : registering
+                ? "Creating account"
+                : resetting
+                  ? "Resetting password"
+                  : undefined
         }
       />
-      <Card className="w-full max-w-md border-slate-800">
-        <CardHeader className="text-center">
+      <Card className="auth-card w-full min-w-0 max-w-md border-slate-800 wrap-anywhere">
+        <CardHeader className="px-[min(1.5rem,3vw)] text-center">
           <CardTitle className="text-2xl font-bold tracking-tight">Robo-Rugby Manager</CardTitle>
           <CardDescription className="text-slate-400">
             Sign in or register your club to enter the competition
           </CardDescription>
         </CardHeader>
 
-        <CardContent>
+        <CardContent className="px-[min(1.5rem,5vw)]">
           {serverError && (
             <FloatingNotice message={serverError} onDismiss={() => setServerError(null)} />
           )}
@@ -375,6 +273,7 @@ function AuthPage() {
           )}
 
           <Tabs
+            className="[&>[data-slot=tabs-content]]:pt-3"
             value={pending ? "register" : activeTab}
             onValueChange={(val) => {
               if (
@@ -392,7 +291,7 @@ function AuthPage() {
               }
             }}
           >
-            <TabsList aria-label="Authentication" className="grid grid-cols-3">
+            <TabsList aria-label="Authentication" className="flex-wrap">
               <TabsTrigger
                 aria-description="Open the sign-in form to access your existing account."
                 value="login"
@@ -437,7 +336,7 @@ function AuthPage() {
                           aria-description="Enter the email address you used to register your account."
                           id="login-email"
                           type="email"
-                          placeholder="manager@club.com"
+                          placeholder="me@club.com"
                           value={field.state.value}
                           onBlur={field.handleBlur}
                           onChange={(e) => field.handleChange(e.target.value)}
@@ -486,75 +385,7 @@ function AuthPage() {
             {/* REGISTER + EMAIL VERIFICATION TAB */}
             <TabsContent value="register">
               {pending ? (
-                <form
-                  noValidate
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void verifyEmail("confirm");
-                  }}
-                  className="space-y-4"
-                >
-                  <p className="text-sm text-slate-200">
-                    {pending.duplicate
-                      ? "If you started this registration, use the code from your latest email. Your original password still applies."
-                      : "Enter the 6-digit verification code sent to your email."}
-                    <span className="block font-medium">{pending.email}</span>
-                  </p>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="verify-code">6-Digit Verification Code</Label>
-                    <ValidatedField message={codeError} attempt={codeAttempt}>
-                      <Input
-                        aria-description="Enter the six-digit code sent to your email address. If you requested a new code, use the most recent one."
-                        id="verify-code"
-                        autoComplete="one-time-code"
-                        disabled={!!busy}
-                        inputMode="numeric"
-                        maxLength={6}
-                        placeholder="123456"
-                        value={verificationCode}
-                        onChange={(e) => {
-                          const next = e.target.value;
-                          setVerificationCode(next);
-                          setCodeError(
-                            codeError && !codeFormat.test(next) ? verificationHint : undefined,
-                          );
-                        }}
-                      />
-                    </ValidatedField>
-                  </div>
-
-                  <Button
-                    aria-description="Submit your code to verify your email address and return to the Login tab."
-                    type="submit"
-                    className="w-full"
-                    disabled={!!busy}
-                  >
-                    {busy === "confirm" ? "Verifying..." : "Confirm Email"}
-                  </Button>
-
-                  <Button
-                    aria-description="Request a new six-digit verification code by email. Please, check first if the current six-digit verification code has  arrived in your spam folder."
-                    type="button"
-                    variant="ghost"
-                    className="w-full text-xs text-slate-400"
-                    disabled={!!busy}
-                    onClick={() => void verifyEmail("resend")}
-                  >
-                    {busy === "resend" ? "Sending…" : "Resend verification code"}
-                  </Button>
-                  {(pending.duplicate || canReturnToLogin) && (
-                    <Button
-                      aria-description="Return to the Login tab if you’ve already verified your email address in another tab or on another device."
-                      type="button"
-                      variant="ghost"
-                      className="w-full text-sm"
-                      disabled={!!busy}
-                      onClick={returnToLogin}
-                    >
-                      Already verified? Return to Login
-                    </Button>
-                  )}
-                </form>
+                <RegistrationVerification pending={pending} finish={finishVerification} />
               ) : (
                 <form
                   noValidate
@@ -576,7 +407,7 @@ function AuthPage() {
                             aria-description="Enter the email address you’ll use to sign in. We’ll send your verification code to this address."
                             id="reg-email"
                             type="email"
-                            placeholder="manager@club.com"
+                            placeholder="me@club.com"
                             value={field.state.value}
                             onBlur={field.handleBlur}
                             onChange={(e) => field.handleChange(e.target.value)}
@@ -598,12 +429,15 @@ function AuthPage() {
                             aria-description="Choose a password with at least 8 characters, including at least one uppercase letter and one number."
                             id="reg-password"
                             type="password"
-                            placeholder="Min 8 chars, 1 uppercase, 1 number"
+                            aria-describedby="reg-password-help"
                             value={field.state.value}
                             onBlur={field.handleBlur}
                             onChange={(e) => field.handleChange(e.target.value)}
                           />
                         </ValidatedField>
+                        <p id="reg-password-help" className="text-xs text-slate-200">
+                          Use at least 8 characters, including an uppercase letter and a number.
+                        </p>
                       </div>
                     )}
                   </registerForm.Field>
@@ -767,5 +601,209 @@ function AuthPage() {
         </CardContent>
       </Card>
     </div>
+  );
+}
+
+const expiredHint =
+  "For privacy, the verification prompt was cleared. Sign in with your original details to continue.";
+
+// Unmounting this form also releases any pending recovery callback and code.
+function RegistrationVerification({
+  pending,
+  finish,
+}: {
+  pending: PendingRegistration;
+  finish: (message?: string) => void;
+}) {
+  const recover = useRecovery();
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
+  const verificationRequest = useRef<symbol | null>(null);
+  const [canReturnToLogin, setCanReturnToLogin] = useState(false);
+  const [verificationCode, setVerificationCode] = useState("");
+  const [codeError, setCodeError] = useState<string>();
+  const [codeAttempt, setCodeAttempt] = useState(0);
+  const [busy, setBusy] = useState<"confirm" | "resend" | null>(null);
+
+  useEffect(() => {
+    const stop = watchRegistration(pending, () => finish());
+    const timer = window.setTimeout(
+      () => finish(expiredHint),
+      Math.max(0, pending.expiresAt - Date.now()),
+    );
+    function checkExpiry(event: PageTransitionEvent) {
+      if (event.persisted || Date.now() >= pending.expiresAt) {
+        finish(expiredHint);
+      }
+    }
+    window.addEventListener("pageshow", checkExpiry);
+    return () => {
+      verificationRequest.current = null;
+      window.clearTimeout(timer);
+      window.removeEventListener("pageshow", checkExpiry);
+      stop?.();
+    };
+  }, [pending, finish]);
+
+  async function verifyEmail(action: "confirm" | "resend") {
+    if (Date.now() >= pending.expiresAt) {
+      finish(expiredHint);
+      return;
+    }
+    if (verificationRequest.current) {
+      return;
+    }
+    const confirmationCode = verificationCode.trim();
+    setCodeAttempt((count) => count + 1);
+    setCodeError(undefined);
+    if (action === "confirm" && !codeFormat.test(confirmationCode)) {
+      setCodeError(verificationHint);
+      return;
+    }
+
+    const request = Symbol();
+    verificationRequest.current = request;
+    setBusy(action);
+    setServerError(null);
+    setInfoMessage(null);
+    try {
+      if (action === "resend") {
+        await resendSignUpCode({ username: pending.email });
+        if (verificationRequest.current !== request) {
+          return;
+        }
+        setInfoMessage("A new code was sent. Use the most recent email.");
+      } else {
+        await confirmSignUp({ username: pending.email, confirmationCode });
+        if (verificationRequest.current !== request) {
+          return;
+        }
+        void notifyRegistrationEnd(pending.email);
+        finish("Email verified! You can now sign in to create your rugby club.");
+      }
+      setVerificationCode("");
+      setCodeError(undefined);
+    } catch (error) {
+      if (verificationRequest.current !== request) {
+        return;
+      }
+      if (error instanceof Error && error.name === "NotAuthorizedException") {
+        // Confirmation may have succeeded on another device or before a lost response.
+        setCanReturnToLogin(true);
+        setServerError(
+          "If you already verified this email, return to Login. Otherwise request a new code.",
+        );
+      } else if (error instanceof Error && error.name === "CodeMismatchException") {
+        setCodeError("Invalid verification code provided, please try again.");
+      } else if (error instanceof Error && error.name === "ExpiredCodeException") {
+        setCodeError(
+          "This code has expired. Select Resend verification code to request a new one.",
+        );
+      } else {
+        if (recover(error, () => verifyEmail(action))) {
+          return;
+        }
+        setServerError("Verification failed. Please retry.");
+      }
+    } finally {
+      if (verificationRequest.current === request) {
+        verificationRequest.current = null;
+        setBusy(null);
+      }
+    }
+  }
+
+  return (
+    <>
+      <ServerConfirmation
+        action={
+          busy === "confirm"
+            ? "Verifying email"
+            : busy === "resend"
+              ? "Sending verification code"
+              : undefined
+        }
+      />
+      {serverError && (
+        <FloatingNotice message={serverError} onDismiss={() => setServerError(null)} />
+      )}
+      {infoMessage && (
+        <div className="mb-4 rounded-md border border-emerald-500/40 bg-emerald-950/50 p-3 text-sm text-emerald-300">
+          {infoMessage}
+        </div>
+      )}
+      <form
+        noValidate
+        onSubmit={(e) => {
+          e.preventDefault();
+          void verifyEmail("confirm");
+        }}
+        className="space-y-4"
+      >
+        <p className="text-sm text-slate-200">
+          {pending.duplicate
+            ? "If you started this registration, use the code from your latest email. Your original password still applies."
+            : "Enter the 6-digit verification code sent to your email."}
+          <span className="block font-medium">{maskedRegistrationEmail(pending.email)}</span>
+        </p>
+        <div className="space-y-1.5">
+          <Label htmlFor="verify-code">6-Digit Verification Code</Label>
+          <ValidatedField message={codeError} attempt={codeAttempt}>
+            <Input
+              aria-description="Enter the six-digit code sent to your email address. If you requested a new code, use the most recent one."
+              id="verify-code"
+              autoComplete="one-time-code"
+              disabled={!!busy}
+              inputMode="numeric"
+              maxLength={6}
+              placeholder="123456"
+              value={verificationCode}
+              onChange={(e) => {
+                const next = e.target.value;
+                setVerificationCode(next);
+                setCodeError(codeError && !codeFormat.test(next) ? verificationHint : undefined);
+              }}
+            />
+          </ValidatedField>
+        </div>
+
+        <Button
+          aria-description="Submit your code to verify your email address and return to the Login tab."
+          type="submit"
+          className="w-full"
+          disabled={!!busy}
+        >
+          {busy === "confirm" ? "Verifying..." : "Confirm Email"}
+        </Button>
+
+        <Button
+          aria-description="Request a new six-digit verification code by email. Please, check first if the current six-digit verification code has  arrived in your spam folder."
+          type="button"
+          variant="ghost"
+          className="w-full text-xs text-slate-400"
+          disabled={!!busy}
+          onClick={() => void verifyEmail("resend")}
+        >
+          {busy === "resend" ? "Sending…" : "Resend verification code"}
+        </Button>
+
+        <Button
+          aria-description={
+            pending.duplicate || canReturnToLogin
+              ? "Return to the Login tab if you’ve already verified your email address in another tab or on another device."
+              : "Clear this verification prompt and return to Login. Sign in with your original details to continue later."
+          }
+          type="button"
+          variant="ghost"
+          className="w-full text-sm"
+          disabled={!!busy}
+          onClick={() => finish()}
+        >
+          {pending.duplicate || canReturnToLogin
+            ? "Already verified? Return to Login"
+            : "Return to Login"}
+        </Button>
+      </form>
+    </>
   );
 }

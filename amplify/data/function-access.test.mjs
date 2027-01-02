@@ -75,7 +75,7 @@ test("each worker has exactly the AppSync operations used by its entry point", (
   }
 }, 30_000);
 
-function policyFixture() {
+function policyFixture(numbered = false) {
   const stack = new Stack(new App(), "Access");
   const api = GraphqlApi.fromGraphqlApiAttributes(stack, "Api", {
     graphqlApiId: "example",
@@ -83,12 +83,13 @@ function policyFixture() {
   });
   const functions = {};
   // Deliberately attach grants in a different order than the allowlist.
+  let index = 0;
   for (const name of Object.keys(dataFields).reverse()) {
     const role = new Role(stack, name, { assumedBy: new ServicePrincipal("lambda.amazonaws.com") });
     functions[name] = { resources: { lambda: { role } } };
-    new Policy(stack, "GraphqlAccessPolicy" + name, {
+    new Policy(stack, "GraphqlAccessPolicy" + (numbered ? ++index : name), {
       roles: [role],
-      policyName: name,
+      policyName: numbered ? undefined : name,
       statements: [
         new PolicyStatement({
           actions: ["appsync:GraphQL"],
@@ -122,6 +123,24 @@ test("synthesized grants follow the role and preserve only named fields and sche
     expect(PolicyDocument.Statement).toEqual([
       { Action: "appsync:GraphQL", Effect: "Allow", Resource: resources },
       { Action: "s3:GetObject", Effect: "Allow", Resource: "arn:aws:s3:::example/schema.json" },
+    ]);
+  }
+});
+
+test("removing the heartbeat grant keeps numbered inline policies on their original roles", () => {
+  const { stack, api, functions } = policyFixture(true);
+  restrictDataAccess(api, functions);
+  const policies = Template.fromStack(stack).findResources("AWS::IAM::Policy");
+  expect(policies).not.toHaveProperty("GraphqlAccessPolicy18FCD93E11");
+  for (const [id, name] of [
+    ["GraphqlAccessPolicy17AAB787CC", "initializeFirstSeason"],
+    ["GraphqlAccessPolicy1918E4C6AC", "simulateSingleMatch"],
+    ["GraphqlAccessPolicy2335B71D75", "deleteManagerProfile"],
+    ["GraphqlAccessPolicy301764015A", "updateTrainingParticipants"],
+  ]) {
+    expect(policies[id].Properties.PolicyName).toBe(id);
+    expect(policies[id].Properties.Roles).toEqual([
+      stack.resolve(functions[name].resources.lambda.role.roleName),
     ]);
   }
 });

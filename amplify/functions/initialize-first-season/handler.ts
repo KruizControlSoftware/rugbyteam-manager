@@ -1,3 +1,5 @@
+import { isClubOwner } from "../shared/club-owner";
+import { verifyOnboardingPlayers } from "../shared/onboarding-roster";
 import { Amplify } from "aws-amplify";
 import { generateClient } from "aws-amplify/data";
 import { getAmplifyDataClientConfig } from "@aws-amplify/backend/function/runtime";
@@ -72,15 +74,14 @@ export const handler = (async (event: {
   const managerProfileId = rawId;
   const callerSub = getCallerSub(event.identity);
 
-  const stored = await read("ManagerProfile", managerProfileId);
-  if (
-    !callerSub ||
-    !stored ||
-    !(stored.owner?.S === callerSub || stored.owner?.S?.startsWith(callerSub + "::"))
-  ) {
+  if (callerSub !== managerProfileId) {
     throw new Error("Not authorized to initialize this manager profile.");
   }
-  if (stored.deletionDate?.S) {
+  const stored = await read("ManagerProfile", managerProfileId);
+  if (stored?.id?.S !== managerProfileId || !isClubOwner(managerProfileId, stored.owner?.S)) {
+    throw new Error("Not authorized to initialize this manager profile.");
+  }
+  if (stored.deletionDate?.S || stored.deletionStartedAt?.S) {
     throw new Error("A profile scheduled for deletion is managed as a bot.");
   }
   if (stored.isSquadInitialized?.BOOL) {
@@ -100,7 +101,11 @@ export const handler = (async (event: {
   const playerWrites = prepareSquad(
     stored,
     event.arguments.submittedRevision,
-    roster,
+    await verifyOnboardingPlayers(
+      managerProfileId,
+      roster,
+      "Could not verify the locked squad. Reload before retrying setup.",
+    ),
     new Date().toISOString(),
   );
   const profile = {

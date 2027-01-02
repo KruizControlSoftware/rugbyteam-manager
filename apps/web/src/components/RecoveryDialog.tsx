@@ -1,3 +1,4 @@
+import { createContext, useContext } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -8,21 +9,32 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 
+// Only the session prompt may own focus while the manager is unverified.
+export const SessionRecoveryActive = createContext(false);
+
 export function RecoveryDialog({
   sync,
   retrying = false,
   onRetry,
   message,
+  warning,
+  sessionCheck,
 }: {
   sync: "conflict" | "connection" | "reload";
   retrying?: boolean;
   onRetry?: () => Promise<void>;
   message?: string;
+  warning?: string;
+  sessionCheck?: boolean;
 }) {
+  if (useContext(SessionRecoveryActive)) {
+    return null;
+  }
   const reload = sync !== "connection" || !onRetry;
   return (
     <Dialog open>
       <DialogContent
+        data-session-recovery={sessionCheck || undefined}
         overlayClassName="z-[200]"
         showCloseButton={false}
         className="z-[201] max-h-[90dvh] overflow-y-auto border-slate-700 bg-slate-900 p-5 text-slate-100 sm:max-w-md"
@@ -32,6 +44,7 @@ export function RecoveryDialog({
         <DialogHeader className="text-left">
           <DialogTitle>{reload ? "Please Reload" : "Connection Error"}</DialogTitle>
           <DialogDescription className="whitespace-pre-line leading-relaxed text-slate-300">
+            {warning && <span className="mb-3 block font-semibold text-amber-200">{warning}</span>}
             {message ??
               (sync === "conflict"
                 ? "Your window showed incorrect data, because some values already have been updated elsewhere.\n\nBefore making any changes, please refresh the data in this window with the button reload button first."

@@ -11,13 +11,21 @@ import {
   snapshotKey,
 } from "../shared/championship";
 import { handler } from "./handler";
+import {
+  backfillScheduleExpiry,
+  beginRoster,
+  removeObsoleteBooking,
+  updateMonthlyProfile,
+} from "./roster";
 
+type BatchRead = (command: BatchGetItemCommand) => Promise<DynamoDB.BatchGetItemOutput>;
 const client = vi.hoisted(() => ({
   models: {},
   read: vi.fn(),
   commit: vi.fn(),
   invoke: vi.fn(),
-  batch: vi.fn(),
+  batch: vi.fn<BatchRead>(),
+  playersBatch: vi.fn<BatchRead>(),
   listInitialized: vi.fn(),
   listMatches: vi.fn(),
   deleteMatch: vi.fn(),
@@ -30,7 +38,8 @@ vi.mock(import("../shared/onboarding-store"), async (original) => ({
 vi.mock("@aws-sdk/client-dynamodb", async (actual) => ({
   ...(await actual<typeof DynamoDB>()),
   DynamoDBClient: class {
-    send = client.batch;
+    send = (command: BatchGetItemCommand) =>
+      command.input.RequestItems?.Player ? client.playersBatch(command) : client.batch(command);
   },
 }));
 vi.mock("@aws-sdk/client-lambda", () => ({
@@ -136,7 +145,7 @@ function mockSeason(divisionOneMatches: Array<Partial<ReturnType<typeof game>>> 
   const faults = { stop: "", drop: "", stale: false };
   const updateProfile = vi.fn(async (row: RecordInput) => {
     if (row.lastMonthlyRolloverMonth && faults.stop === "manager") {
-      return { data: null, errors: [{ message: "profile failure" }] };
+      throw new Error("profile failure");
     }
     Object.assign(
       profiles.find((p) => p.id === row.id)!,
@@ -146,8 +155,24 @@ function mockSeason(divisionOneMatches: Array<Partial<ReturnType<typeof game>>> 
   });
   const run: Row = { phase: valueOf("started"), managerIndexBackfilledAt: valueOf(1) };
   const clubs = new Map<string, Row>(
-    profiles.map((p) => [p.id, { owner: valueOf(p.owner), isSquadInitialized: valueOf(true) }]),
+    profiles.map((p) => [
+      p.id,
+      { id: valueOf(p.id), owner: valueOf(p.owner), isSquadInitialized: valueOf(true) },
+    ]),
   );
+  const players = new Map<string, Row>();
+  const bookings = new Map<string, Row>();
+  for (const profile of profiles) {
+    for (const suffix of ["", "-youth", "-already", "-turned19"]) {
+      const id = profile.id + suffix;
+      players.set(id, {
+        id: valueOf(id),
+        managerProfileId: valueOf(profile.id),
+        owner: valueOf(profile.id),
+        updatedAt: valueOf("prior"),
+      });
+    }
+  }
   const snapshots = new Map<string, Row>();
   const fixtures = new Map<string, RecordInput>();
 
@@ -165,10 +190,21 @@ function mockSeason(divisionOneMatches: Array<Partial<ReturnType<typeof game>>> 
   }
   vi.stubEnv("RECOVERY_DISPATCHER_NAME", "recover");
   client.batch.mockReset().mockResolvedValue({ Responses: { MatchSession: [] } });
+  client.playersBatch.mockReset().mockImplementation(async (command: BatchGetItemCommand) => ({
+    Responses: {
+      Player: (command.input.RequestItems?.Player.Keys ?? [])
+        .map(({ id }) => players.get(id.S!))
+        .filter((row) => row !== undefined)
+        .reverse(),
+    },
+  }));
   client.invoke.mockReset().mockResolvedValue({ StatusCode: 200 });
   client.read.mockReset().mockImplementation(async (model: string, id: string) => {
     if (model === "MonthlyRolloverRun") {
       return id.startsWith("standings:") ? snapshots.get(id) : { ...run };
+    }
+    if (model === "TrainingSchedule") {
+      return bookings.get(id);
     }
     if (model === "Match") {
       return {
@@ -194,6 +230,17 @@ function mockSeason(divisionOneMatches: Array<Partial<ReturnType<typeof game>>> 
         Object.assign(run, changes);
       }
       if (update?.TableName === "ManagerProfile") {
+        if (!changes.playersRolledMonth) {
+          await updateProfile({
+            id,
+            ...Object.fromEntries(
+              Object.entries(changes).map(([field, value]) => [
+                field,
+                value.N ? Number(value.N) : value.S,
+              ]),
+            ),
+          });
+        }
         Object.assign(clubs.get(id)!, changes);
       }
       if (update?.TableName === "Player") {
@@ -235,7 +282,6 @@ function mockSeason(divisionOneMatches: Array<Partial<ReturnType<typeof game>>> 
     ManagerProfile: {
       listManagersByPartitionAndDeletionDate: empty,
       listManagersBySquadState: client.listInitialized,
-      update: updateProfile,
     },
     DailySettlement: {
       listDailySettlementsByStatusAndDate: empty,
@@ -321,6 +367,8 @@ function mockSeason(divisionOneMatches: Array<Partial<ReturnType<typeof game>>> 
     faults,
     transactions,
     clubs,
+    bookings,
+    players,
     createFixture,
   };
 }
@@ -681,7 +729,9 @@ test("an active reservation holds a due deletion even before fixture indexes are
 });
 
 test("retirement, promotion, player links and training participants share one write", async () => {
-  const { transactions, profiles } = mockSeason();
+  const { transactions, profiles, players: stored, bookings, clubs } = mockSeason();
+  profiles[0].owner = "shortened";
+  clubs.get("champion")!.owner = valueOf("champion::shortened");
   client.listInitialized.mockResolvedValue({ data: [profiles[0]] });
   const club = { managerProfileId: "champion", owner: "champion", updatedAt: "prior" };
   const players = [
@@ -695,6 +745,15 @@ test("retirement, promotion, player links and training participants share one wr
       lastTrainedSynergies: { retire: "2026-12-01T10:00:00Z" },
     },
   ];
+  for (const p of players) {
+    stored.set(p.id, {
+      id: valueOf(p.id),
+      managerProfileId: valueOf("champion"),
+      owner: valueOf(p.id === "promote" ? "champion::youth" : "champion"),
+      updatedAt: valueOf("prior"),
+    });
+  }
+  bookings.set("drill", bookingRow("drill", 1, "champion::drill"));
   Object.assign(client.models, {
     Player: {
       listPlayersByManagerProfileId: async () => ({
@@ -726,6 +785,27 @@ test("retirement, promotion, player links and training participants share one wr
   expect(change("champion").lineupRevision.N).toBe("1");
   expect(change("champion").trainingRevision.S).toBeTruthy();
   expect(change("champion").playersRolledCount.N).toBe("2");
+  const guards = Object.fromEntries(
+    items.flatMap((item) => {
+      const operation = item.Update ?? item.Delete;
+      if (!operation) {
+        return [];
+      }
+      expect(operation.ConditionExpression).toContain("#owner = :owner");
+      if (operation.TableName !== "ManagerProfile") {
+        expect(operation.ExpressionAttributeValues?.[":version"]).toEqual(valueOf("prior"));
+        expect(operation.ExpressionAttributeValues?.[":club"]).toEqual(valueOf("champion"));
+      }
+      return [[operation.Key!.id.S, operation.ExpressionAttributeValues?.[":owner"]?.S]];
+    }),
+  );
+  expect(guards).toEqual({
+    champion: "champion::shortened",
+    promote: "champion::youth",
+    retire: "champion",
+    stay: "champion",
+    drill: "champion::drill",
+  });
 });
 
 test("a missing roster page stops aging but an already empty roster can roll forward", async () => {
@@ -1190,3 +1270,166 @@ test.each(["fixtures", "prepared totals"])(
     }
   },
 );
+
+function bookingRow(id: string, week: number, owner?: string): Row {
+  return {
+    id: valueOf(id),
+    managerProfileId: valueOf("champion"),
+    weekNumber: valueOf(week),
+    ...(owner !== undefined && { owner: valueOf(owner) }),
+    updatedAt: valueOf("prior"),
+  };
+}
+
+test("plain managers roll combined player owners even when AppSync exposes only aliases", async () => {
+  const { players, profiles, transactions } = mockSeason();
+  client.listInitialized.mockResolvedValue({ data: [{ ...profiles[0], owner: null }] });
+  players.get("champion")!.owner = valueOf("champion::alias");
+  await handler();
+  const update = transactions[0].find((x) => x.Update?.TableName === "Player")?.Update;
+  expect(update?.ExpressionAttributeValues?.[":owner"]).toEqual(valueOf("champion::alias"));
+  const request = client.playersBatch.mock.calls[0][0].input.RequestItems?.Player;
+  expect(request?.ConsistentRead).toBe(true);
+  expect(Object.values(request?.ExpressionAttributeNames ?? {})).toEqual([
+    "id",
+    "owner",
+    "managerProfileId",
+    "updatedAt",
+  ]);
+});
+
+test.each(["other::champion", "champion::", "champion::name::other", "", undefined])(
+  "a malformed or unrelated stored manager %s blocks rollover and final retries",
+  async (owner) => {
+    const { clubs, run, profiles, updateProfile } = mockSeason();
+    client.listInitialized.mockResolvedValue({ data: [profiles[0]] });
+    clubs.get("champion")!.owner = valueOf(owner);
+    await expect(beginRoster({ id: "champion" }, "2027-01")).rejects.toThrow("Club changed");
+    await expect(handler()).rejects.toThrow("another club");
+    run.phase = valueOf("cup-fixtures");
+    await expect(handler()).rejects.toThrow("another club");
+    expect(updateProfile).not.toHaveBeenCalled();
+  },
+);
+
+test.each([
+  ["owner", "other::champion"],
+  ["owner", "champion::"],
+  ["managerProfileId", "other"],
+  ["updatedAt", "new"],
+])("a changed player %s blocks aging and schedule cleanup", async (field, value) => {
+  const { players, profiles, transactions } = mockSeason();
+  client.listInitialized.mockResolvedValue({ data: [profiles[0]] });
+  players.get("champion-youth")![field] = valueOf(value);
+  await expect(handler()).rejects.toThrow(/another club|verify|updated elsewhere/);
+  expect(transactions).toHaveLength(0);
+});
+
+test("index, division and completion updates check the exact stored owner", async () => {
+  const { clubs } = mockSeason();
+  clubs.get("champion")!.owner = valueOf("champion::alias");
+  await updateMonthlyProfile("champion", { squadState: "active" });
+  await updateMonthlyProfile("champion", {
+    division: 2,
+    previousDivision: 1,
+    previousDivisionSeasonMonth: "2027-01",
+  });
+  await updateMonthlyProfile("champion", { lastMonthlyRolloverMonth: "2027-01" });
+  for (const [items] of client.commit.mock.calls) {
+    expect(items[0].Update).toMatchObject({
+      ConditionExpression: "#owner = :owner",
+      ExpressionAttributeValues: { ":owner": valueOf("champion::alias") },
+    });
+    expect(fields(items[0])).not.toHaveProperty("owner");
+  }
+});
+
+const monthlyManager = { id: "champion", owner: "champion::manager", week: 3 };
+function indexed(id: string, weekNumber: number) {
+  return { id, managerProfileId: "champion", weekNumber, updatedAt: "prior" };
+}
+
+test("obsolete weekly copies and old bookings recheck the manager week and their own version on delete", async () => {
+  const { bookings, transactions } = mockSeason();
+  const future = indexed("weekly-champion-4-copy", 4);
+  bookings.set(future.id, bookingRow(future.id, 4));
+  bookings.set("old", bookingRow("old", 2, "champion::booking"));
+  await removeObsoleteBooking(monthlyManager, indexed("old", 2), "lt");
+  await removeObsoleteBooking(monthlyManager, future, "gt");
+  bookings.delete(future.id);
+  await removeObsoleteBooking(monthlyManager, future, "gt");
+  expect(transactions).toHaveLength(2);
+  for (const [, manager, booking] of transactions) {
+    expect(manager.ConditionCheck?.ConditionExpression).toContain("currentWeek = :week");
+    expect(manager.ConditionCheck?.ExpressionAttributeValues).toMatchObject({
+      ":week": valueOf(3),
+      ":owner": valueOf("champion::manager"),
+    });
+    expect(booking.Delete?.ConditionExpression).toContain(
+      "weekNumber = :week AND updatedAt = :version",
+    );
+    expect(booking.Delete?.ExpressionAttributeValues?.[":version"]).toEqual(valueOf("prior"));
+  }
+  expect(transactions[0][2].Delete?.ExpressionAttributeValues).toMatchObject({
+    ":week": valueOf(2),
+    ":owner": valueOf("champion::booking"),
+  });
+  expect(transactions[1][2].Delete?.ConditionExpression).toContain("attribute_not_exists(#owner)");
+  expect(transactions[1][2].Delete?.ExpressionAttributeValues).not.toHaveProperty(":owner");
+});
+
+test.each<Row>([
+  { owner: valueOf("other::champion") },
+  { owner: valueOf("champion::") },
+  { owner: valueOf(null) },
+  { managerProfileId: valueOf("other") },
+  { id: valueOf("other") },
+  { weekNumber: valueOf(3) },
+  { updatedAt: valueOf("stale") },
+  { cleanupStartedAt: valueOf("started") },
+])("expiry, roster and delete reject conflicting booking fields %j", async (conflict) => {
+  const { bookings, profiles, transactions } = mockSeason();
+  client.listInitialized.mockResolvedValue({ data: [profiles[0]] });
+  const row = indexed("booking", 1);
+  bookings.set(row.id, { ...bookingRow(row.id, 1, "champion"), ...conflict });
+  Object.assign(client.models, {
+    TrainingSchedule: { listTrainingSchedulesByManagerAndWeek: async () => ({ data: [row] }) },
+  });
+  await expect(removeObsoleteBooking(monthlyManager, row, "lt")).rejects.toThrow();
+  await expect(backfillScheduleExpiry(row, 123)).rejects.toThrow();
+  expect(client.commit).not.toHaveBeenCalled();
+  await expect(handler()).rejects.toThrow("updated elsewhere");
+  expect(transactions).toHaveLength(0);
+});
+
+test("expiry backfill binds the exact booking identity and version", async () => {
+  const { bookings } = mockSeason();
+  bookings.set("booking", bookingRow("booking", 1, "champion::alias"));
+  await backfillScheduleExpiry(indexed("booking", 1), 123);
+  const item = client.commit.mock.calls[0][0][0];
+  expect(item.Update.ExpressionAttributeValues).toMatchObject({
+    ":week": valueOf(1),
+    ":club": valueOf("champion"),
+    ":owner": valueOf("champion::alias"),
+    ":version": valueOf("prior"),
+  });
+  expect(fields(item).expiresAt).toEqual(valueOf(123));
+});
+
+test("only legacy weekly keys may lack owners and future cleanup never removes a regular booking", async () => {
+  const { bookings } = mockSeason();
+  bookings.set("regular", bookingRow("regular", 2));
+  await expect(
+    removeObsoleteBooking(monthlyManager, indexed("regular", 2), "lt"),
+  ).rejects.toThrow();
+  await expect(
+    removeObsoleteBooking(monthlyManager, indexed("regular", 4), "gt"),
+  ).rejects.toThrow();
+  await expect(
+    removeObsoleteBooking(monthlyManager, indexed("weekly-champion-3-x", 3), "lt"),
+  ).rejects.toThrow();
+  await expect(
+    removeObsoleteBooking(monthlyManager, indexed("weekly-champion-5-x", 4), "gt"),
+  ).rejects.toThrow();
+  expect(client.commit).not.toHaveBeenCalled();
+});

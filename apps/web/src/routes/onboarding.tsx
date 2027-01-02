@@ -11,6 +11,7 @@ import { OnboardingLogout } from "@/components/OnboardingLogout";
 import { createClubDraft, fetchClubDraft } from "@/lib/club-draft";
 import { draftFailure } from "@/lib/onboarding-draft";
 import { RecoveryDialog } from "@/components/RecoveryDialog";
+import { ManagerSession } from "@/components/ManagerSession";
 import type { ChangeEvent } from "react";
 import { useEffect, useState } from "react";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
@@ -98,15 +99,18 @@ export const Route = createFileRoute("/onboarding")({
 function OnboardingPage() {
   const { userId, savedDraft } = Route.useRouteContext();
   // Never treat a failed read as permission to publish a blank or stale local form.
-  if (savedDraft === undefined) {
-    return (
-      <RecoveryDialog
-        sync="reload"
-        message="Your club draft could not be loaded. Check your connection and reload this window to restore your saved details."
-      />
-    );
-  }
-  return <ClubForm key={userId} userId={userId} savedDraft={savedDraft} />;
+  return (
+    <ManagerSession key={userId} userId={userId}>
+      {savedDraft === undefined ? (
+        <RecoveryDialog
+          sync="reload"
+          message="Your club draft could not be loaded. Check your connection and reload this window to restore your saved details."
+        />
+      ) : (
+        <ClubForm userId={userId} savedDraft={savedDraft} />
+      )}
+    </ManagerSession>
+  );
 }
 
 function ClubForm({ userId, savedDraft }: { userId: string; savedDraft: string | null }) {

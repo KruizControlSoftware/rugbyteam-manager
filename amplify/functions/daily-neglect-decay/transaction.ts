@@ -120,7 +120,7 @@ export function effectValues(fields: Record<string, number | string>): Row {
 export function effectUpdate(
   model: "Player" | "TrainingSchedule",
   profile: Manager,
-  record: { id: string; updatedAt: string },
+  record: { id: string; updatedAt: string; owner: string },
   changes: Row,
   now: string,
 ): TransactWriteItem {
@@ -141,7 +141,7 @@ export function effectUpdate(
       ExpressionAttributeValues: {
         ...update.ExpressionAttributeValues,
         ":club": valueOf(profile.id),
-        ":owner": valueOf(profile.owner),
+        ":owner": valueOf(record.owner),
         ":version": valueOf(record.updatedAt),
       },
     },

@@ -1,4 +1,5 @@
 import { MAX_ACTIVE_PLAYERS, TOTAL_INITIAL_SQUAD_SIZE } from "@rugbyteam-manager/schemas";
+import { isClubOwner } from "./club-owner";
 import { lineupClubFields, lineupPlayerFields } from "./lineup-fields";
 import { readTogether } from "./read-together";
 
@@ -61,11 +62,11 @@ async function snapshot<T extends { id: string }>(
   ]);
   const owner = club?.owner?.S;
   if (
-    !owner ||
-    club.id?.S !== clubId ||
+    club?.id?.S !== clubId ||
+    !isClubOwner(clubId, owner) ||
     !club.isSquadInitialized?.BOOL ||
     club.deletionStartedAt?.S ||
-    (dashboardOwner && owner !== dashboardOwner)
+    (dashboardOwner !== undefined && !isClubOwner(clubId, dashboardOwner))
   ) {
     throw new Error("This squad is unavailable. Please reload.");
   }
@@ -79,17 +80,20 @@ async function snapshot<T extends { id: string }>(
   if (!Number.isSafeInteger(revision) || revision < 0) {
     throw new Error("Invalid lineup revision.");
   }
+  // Keep the exact condition values separate from the public player data.
+  const playerOwners = new Map<string, string>();
   const published = players.map((player, index) => {
     const row = rows[index];
     const status = row?.status?.S;
     if (
       row?.id?.S !== player.id ||
       row.managerProfileId?.S !== clubId ||
-      row.owner?.S !== owner ||
+      !isClubOwner(clubId, row.owner?.S) ||
       (status !== "active" && status !== "youth")
     ) {
       throw new RosterChanged();
     }
+    playerOwners.set(player.id, row.owner.S);
     const value = row.lineupSlot;
     const lineupSlot = !value || value.NULL ? null : Number(value.N);
     if (
@@ -102,6 +106,8 @@ async function snapshot<T extends { id: string }>(
   });
   return {
     players: published,
+    owner,
+    playerOwners,
     revision,
     draft: dashboardOwner ? (club.lineupEditDraft?.S ?? null) : null,
   };

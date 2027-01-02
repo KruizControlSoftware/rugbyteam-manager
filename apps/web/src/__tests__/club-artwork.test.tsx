@@ -1,6 +1,7 @@
 import { renderWithTooltips } from "./render-with-tooltips";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { BOT_AVATAR, BotAvatar, TeamName } from "../components/BotAvatar";
+import * as session from "../components/ManagerSession";
 import { TeamKitPicker } from "../components/TeamKitPicker";
 import { DEFAULT_AVATAR_128 } from "../lib/avatar";
 import { Route } from "../routes/onboarding";
@@ -14,8 +15,18 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-test("club setup keeps its original manager placeholder", () => {
+test("club setup renders no private form before the browser verifies the manager", () => {
   vi.spyOn(Route, "useRouteContext").mockReturnValue({ userId: "test", savedDraft: null });
+  const ClubSetup = Route.options.component!;
+  expect(renderWithTooltips(<ClubSetup />)).toBe("");
+});
+
+test("verified club setup keeps its original manager placeholder", () => {
+  vi.spyOn(Route, "useRouteContext").mockReturnValue({ userId: "test", savedDraft: null });
+  vi.spyOn(session, "ManagerSession").mockImplementation(({ userId, children }) => {
+    expect(userId).toBe("test");
+    return <>{children}</>;
+  });
   const ClubSetup = Route.options.component!;
   const html = renderWithTooltips(<ClubSetup />);
   expect(decodeURIComponent(DEFAULT_AVATAR_128)).toContain("Robo-Rugby robot");
